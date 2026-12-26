@@ -87,3 +87,7 @@ DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh <版本>   # 建置、掃
 
 後端：Python 3.11、FastAPI、SQLAlchemy 2（async）、Pydantic 2、MariaDB、Alembic
 前端：Vue 3、Vite、Tailwind CSS
+
+## 授權
+
+[MIT](LICENSE)

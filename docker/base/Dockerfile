@@ -1,5 +1,5 @@
 # =============================================================================
-# 基礎映像檔：Python 3.11 + Node.js 18 + 依賴套件
+# App 映像檔：Python 3.11（Alpine）+ 依賴套件 + 建好的前端
 # 平台：linux/amd64 (x86_64)
 #
 # 建構指令：
@@ -33,93 +33,71 @@ RUN npm run build
 # -----------------------------------------------------------------------------
 # Stage 2: Python 依賴安裝
 # -----------------------------------------------------------------------------
-FROM --platform=$TARGETPLATFORM python:3.11-slim-trixie AS python-deps
+FROM --platform=$TARGETPLATFORM python:3.11-alpine AS python-deps
 
-# 設定環境變數
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# 安裝編譯依賴（包含 bcrypt 需要的 libffi）
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    default-libmysqlclient-dev \
-    libpq-dev \
-    libffi-dev \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+# 編譯工具只留在這個階段：多數套件有現成的 wheel，沒有的才會用到
+RUN apk add --no-cache build-base libffi-dev openssl-dev cargo
 
 WORKDIR /app
 
-# 複製依賴定義檔
 COPY pyproject.toml ./
 
-# 建立虛擬環境並安裝依賴
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 RUN pip install --upgrade pip && \
-    # 升級 setuptools 到最新版本以修復 vendored 依賴的 CVE
     pip install --upgrade "setuptools>=75.0.0" "wheel>=0.46.2" && \
     pip install . && \
-    # 升級有 CVE 的套件到修復版本
     pip install --upgrade "jaraco.context>=6.1.0" "wheel>=0.46.2" \
         "pyasn1>=0.6.3" && \
-    # 驗證關鍵模組安裝成功
-    python -c "import bcrypt; import jwt; print('bcrypt and jwt OK')"
+    python -c "import bcrypt; import jwt; print('bcrypt and jwt OK')" && \
+    # 執行時不會再裝套件：venv 裡的 pip 拿掉（它內含一份舊的 setuptools 元件）
+    rm -rf /opt/venv/lib/python3.11/site-packages/pip \
+           /opt/venv/lib/python3.11/site-packages/pip-*.dist-info \
+           /opt/venv/bin/pip /opt/venv/bin/pip3 /opt/venv/bin/pip3.11
 
 # -----------------------------------------------------------------------------
-# Stage 3: 最終基礎映像檔
+# Stage 3: 最終映像檔
+#
+# 基底用 Alpine：系統套件少，掃描時不會帶出一長串「還沒有修補版」的項目。
 # -----------------------------------------------------------------------------
-FROM --platform=$TARGETPLATFORM python:3.11-slim-trixie AS final
+FROM --platform=$TARGETPLATFORM python:3.11-alpine AS final
 
-# 標籤資訊
-LABEL maintainer="network-dashboard@example.com" \
-      version="2.3.0" \
-      description="Network Dashboard Base Image - Python 3.11 + Dependencies"
+LABEL description="NETMON - Python 3.11 + dependencies"
 
-# 設定環境變數
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONFAULTHANDLER=1 \
     APP_HOME=/app \
     USE_MOCK=false \
+    # 容器的系統時區固定 UTC（畫面顯示用的時區由 TIMEZONE 設定決定）
+    TZ=UTC \
     PATH="/opt/venv/bin:$PATH"
 
-# 安裝執行時期必要的系統函式庫（僅 runtime，不含 dev）
-RUN apt-get update && \
-    # 升級所有套件以修復 CVE（Debian trixie 有更新的安全補丁）
-    apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends \
-    # MySQL/MariaDB client runtime library
-    libmariadb3 \
-    # PostgreSQL client runtime library
-    libpq5 \
-    # 其他必要工具
-    curl \
+RUN apk upgrade --no-cache && \
+    apk add --no-cache \
+    # init 程序
     tini \
+    # 蒐集用的 snmpget / snmpbulkwalk
+    net-snmp-tools \
+    # scripts/ 與 Makefile 會用到
+    bash \
     make \
-    # SNMP 除錯工具（snmpwalk / snmpget，公司環境無法 apt-get）
-    snmp \
-    && rm -rf /var/lib/apt/lists/* \
-    && apt-get clean \
-    # 建立非 root 使用者
-    && groupadd --gid 1000 appgroup \
-    && useradd --uid 1000 --gid appgroup --shell /bin/bash --create-home appuser
-
-# 從 python-deps 階段複製虛擬環境
-COPY --from=python-deps /opt/venv /opt/venv
-
-# 清除 base image 自帶的有 CVE 的系統 wheel（venv 裡已有安全版本）
-RUN pip install --no-cache-dir --upgrade "wheel>=0.46.2" "pyasn1>=0.6.3" && \
-    # 執行時不會再裝套件：venv 裡的 pip 也拿掉（它內含一份舊的 setuptools 元件，有 CVE）
-    rm -rf /opt/venv/lib/python3.11/site-packages/pip \
-           /opt/venv/lib/python3.11/site-packages/pip-*.dist-info \
-           /opt/venv/bin/pip /opt/venv/bin/pip3 /opt/venv/bin/pip3.11 && \
-    # base image 自帶的打包工具（pip / setuptools / wheel）版本舊、有 CVE，
-    # 執行時用的是 venv 裡的那一份，這一份用不到：整個拿掉
-    rm -rf /usr/local/lib/python3.11/site-packages/pip \
+    # 編譯過的 Python 套件需要
+    libgcc \
+    libstdc++ \
+    && mkdir -p /etc/snmp \
+    # 不載入 MIB：輸出一律是數字 OID 與原始值，解析才一致
+    && printf 'mibs :\n' > /etc/snmp/snmp.conf \
+    && addgroup -g 1000 appgroup \
+    && adduser -u 1000 -G appgroup -s /bin/bash -D appuser \
+    # base image 自帶的打包工具執行時用不到（用的是 venv 那一份）：整個拿掉
+    && rm -rf /usr/local/lib/python3.11/site-packages/pip \
            /usr/local/lib/python3.11/site-packages/pip-*.dist-info \
            /usr/local/lib/python3.11/site-packages/setuptools \
            /usr/local/lib/python3.11/site-packages/setuptools-*.dist-info \
@@ -130,8 +108,9 @@ RUN pip install --no-cache-dir --upgrade "wheel>=0.46.2" "pyasn1>=0.6.3" && \
            /usr/local/lib/python3.11/site-packages/wheel-*.dist-info \
            /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.11 \
            /usr/local/bin/wheel \
-           /usr/local/lib/python3.11/ensurepip/_bundled \
-           /usr/lib/python3/dist-packages/wheel*
+           /usr/local/lib/python3.11/ensurepip/_bundled
+
+COPY --from=python-deps /opt/venv /opt/venv
 
 WORKDIR $APP_HOME
 
@@ -182,13 +161,13 @@ print('All modules loaded successfully')"
 
 # 健康檢查
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=5).status == 200 else 1)" || exit 1
 
 # 暴露埠號
 EXPOSE 8000
 
 # 使用 tini 作為 init 程序，透過 entrypoint.sh 自動跑 alembic migrate
-ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]
+ENTRYPOINT ["/sbin/tini", "--", "/app/entrypoint.sh"]
 
 # 啟動指令
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
