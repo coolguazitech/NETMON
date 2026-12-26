@@ -45,14 +45,14 @@ services:
 
   # 主應用程式 (Backend + Frontend)
   app:
-    image: ${APP_IMAGE:-coolguazi/network-dashboard-base:v2.21.8}
+    image: ${APP_IMAGE:-netmon-base:v0.1.0}
     container_name: netmon_app
     restart: unless-stopped
     env_file:
       - .env
     environment:
       # 應用程式版本（對應 image tag）
-      APP_VERSION: ${APP_VERSION:-v2.22.5}
+      APP_VERSION: ${APP_VERSION:-v0.1.0}
       # 資料庫連線（覆寫 .env 中的設定，使用 docker 網路）
       DB_HOST: db
       DB_PORT: 3306

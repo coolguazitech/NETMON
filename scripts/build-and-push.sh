@@ -2,7 +2,7 @@
 # =============================================================================
 # 一鍵：原始碼掃描 → Build (linux/amd64) → Image 掃描 → Push
 #
-#   DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh v2.23.0            # app
+#   DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh v0.1.0             # app
 #   DOCKERHUB_USER=<帳號> TARGET=db bash scripts/build-and-push.sh 10.11    # 資料庫
 #
 # 任何一關沒過都不會 push：
@@ -22,7 +22,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${1:?用法：DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh <版本，例如 v2.23.0>}"
+VERSION="${1:?用法：DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh <版本，例如 v0.1.0>}"
 DOCKERHUB_USER="${DOCKERHUB_USER:?請設定 DOCKERHUB_USER}"
 TARGET="${TARGET:-app}"
 case "$TARGET" in

@@ -31,7 +31,7 @@
 ### 2.2 一鍵打包
 
 ```bash
-DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh <版本，例如 v2.23.0>
+DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh <版本，例如 v0.1.0>
 ```
 
 腳本依序做四件事，任何一關沒過都不會推送：
@@ -247,7 +247,7 @@ curl http://localhost:8000/health
 
 資料庫升級失敗時 app 不會啟動（容器會一直重啟），日誌裡有一行 `ERROR` 說明原因；修好資料庫後重啟容器即可。看到 `Alembic migration completed` 或 `already at latest migration` 才算成功。
 
-從 v2.22.x 以前的版本更新上來時，另外注意兩件事：
+從改用 `netmon-base` 這個 image 名稱之前的舊版更新上來時，另外注意兩件事：
 
 - 這次升級會刪掉十一張已經沒有任何功能使用的舊資料表，刪了就回不來，所以第 1 步的備份不能省。
 - 物件儲存服務已經移除。舊主機上會留下一個沒人用的 volume（名稱以 `s3_data` 結尾），確認不需要後可用 `docker volume rm <名稱>` 清掉；不清也不影響運作。
