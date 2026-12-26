@@ -1,0 +1,428 @@
+# NETMON 部署手冊
+
+這份文件說明怎麼把 NETMON 裝到內網（一台 Docker 主機，或 Kubernetes）、怎麼更新版本、出問題時怎麼查。
+文件裡所有 `<…>` 都是佔位，請換成你環境的實際值；實際值只寫在主機上的 `.env`，不要寫回任何文件或程式碼。
+
+## 1. 整體流程
+
+內網主機不能上網，所以部署分成「外部」和「內網」兩段：
+
+| 階段 | 在哪裡做 | 做什麼 |
+|------|---------|--------|
+| 打包 | 可上網的開發機 | 掃描原始碼 → 建 image → 掃描 image → 推到外部 registry |
+| 送審 | 內部流程 | 把 image 送進內部 registry 並通過掃描 |
+| 部署 | 內網主機或叢集 | 填設定、啟動（Docker Compose 見 3.2，Kubernetes 見 3.6） |
+
+服務由兩個容器組成：
+
+| 容器 | 用途 | 預設埠 |
+|------|------|-------|
+| `netmon_app` | 網頁與 API、排程撈取 | 8000 |
+| `netmon_db` | MariaDB | 不對外（只有 `netmon_app` 連得到） |
+
+## 2. 打包 image（開發機）
+
+### 2.1 前置條件
+
+- Docker（含 buildx）與 Trivy。
+- 本機敏感字串黑名單：`~/.config/netmon/denylist.txt`，每行一個正規表示式。
+  這個檔案不在專案裡，也不可以放進專案。找不到它時掃描會直接失敗，不會放行。
+
+### 2.2 一鍵打包
+
+```bash
+DOCKERHUB_USER=<帳號> bash scripts/build-and-push.sh <版本，例如 v2.23.0>
+```
+
+腳本依序做四件事，任何一關沒過都不會推送：
+
+1. 掃描原始碼，不得含敏感字串。
+2. 建 image，平台固定 `linux/amd64`。
+3. 掃描 image：平台、每一層的敏感字串、CVE 與金鑰。報告存成 `trivy-report-app-<版本>.txt`。
+4. 推送 `<帳號>/netmon-base:<版本>`。
+
+請一律用這支腳本推送，不要手動 `docker push`，否則會跳過掃描。
+
+可調整的環境變數：
+
+| 變數 | 預設 | 說明 |
+|------|------|------|
+| `IMAGE_NAME` | `netmon-base` | image 名稱 |
+| `CVE_SEVERITY` | 全部等級 | 要擋下的 CVE 等級 |
+| `CVE_IGNORE_UNFIXED` | `true` | 只擋已有修補版的 CVE；設 `false` 時連基底映像裡還沒有修補版的也擋 |
+| `PUSH_LATEST` | `false` | 設 `true` 時同時推 `latest` |
+
+注意：預設只擋「已有修補版」的 CVE。基底映像裡還沒有修補版的漏洞會通過本機這一關（掃描時會印出 HIGH / CRITICAL 的數量供參考），內部 registry 的掃描仍可能把它們標出來。
+
+映像裡沒有 `pip`：執行中的容器不能再裝套件或臨時修補，要改就重新打包。
+
+### 2.3 資料庫的 image
+
+資料庫用的 image 也走同一支腳本（同樣會掃描），只需要在第一次部署或要更新資料庫版本時做：
+
+```bash
+DOCKERHUB_USER=<帳號> TARGET=db bash scripts/build-and-push.sh 10.11
+```
+
+### 2.4 要帶進內網的東西
+
+程式碼、前端和資料庫升級腳本都在 image 裡，內網主機上**不需要原始碼**。要帶進去的只有兩個檔案：
+
+- `docker-compose.production.yml`
+- `.env.example`（進去後複製成 `.env` 再填）
+
+## 3. 首次部署（內網主機）
+
+### 3.1 主機需求
+
+| 項目 | 需求 |
+|------|------|
+| Docker Engine | 20.10 以上 |
+| Docker Compose | v2（`docker compose`） |
+| 磁碟 | 至少 10 GB（image 加資料庫） |
+| 網路 | 連得到內部 registry、要驗收的設備（SNMP）、Ping 服務；有用 AI 時還要連得到 AI 服務 |
+
+### 3.2 步驟
+
+```bash
+# 1. 建一個目錄，把 docker-compose.production.yml 和 .env.example 放進去
+mkdir -p /opt/netmon && cd /opt/netmon
+
+# 2. 建立設定檔
+cp .env.example .env
+```
+
+編輯 `.env`。下面是必填的項目，其餘可以先用預設值：
+
+```ini
+# image：指向內部 registry 掃描通過的版本（沒填不會啟動）
+APP_IMAGE=<內部 registry>/<路徑>/netmon-base:<版本>
+DB_IMAGE=<內部 registry>/<路徑>/netmon-mariadb:10.11
+
+# 資料庫與登入：一定要換成自己的強密碼／隨機字串（沒填不會啟動）
+DB_PASSWORD=<強密碼>
+DB_ROOT_PASSWORD=<強密碼>
+# 少於 32 個字元或沿用範例值，正式環境會拒絕啟動。產生方式：openssl rand -hex 32
+JWT_SECRET=<至少 32 字元的隨機字串>
+
+# 正式環境
+APP_ENV=production
+APP_DEBUG=false
+
+# 設備資料來源：SNMP 為主
+SNMP_COMMUNITIES=<community，多個用逗號分隔>
+SNMP_MOCK=false
+
+# 設備 API：只用在 SNMP 拿不到的三項（版本、ACL、光模組）
+FETCHER_SOURCE__FAPI__BASE_URL=http://<設備 API 位址>
+FETCHER_SOURCE__FAPI__TOKEN=<token>
+FETCHER_SOURCE__FAPI__TIMEOUT=<秒，比設備 API 自己的等待上限略長>
+
+# Ping 服務（每個區域一個網址）
+NMSPING__TOKEN=<token>
+NMSPING__BASE_URLS__<區域代碼>=http://<ping 服務位址>
+
+# AI（選填；留空就不使用 AI，版本比對改由規則判定與人工確認）
+# 也可以不寫在這裡，啟動後由管理員在畫面右上角選單的「AI 設定」填（見 3.5）
+AI__BASE_URL=http://<AI 服務位址>/v1
+AI__API_KEY=<金鑰，不需要就留空>
+AI__MODEL=<模型名稱>
+```
+
+```bash
+# 3. 啟動
+docker compose -f docker-compose.production.yml up -d
+
+# 4. 確認容器狀態（app、db 應為 healthy）
+docker compose -f docker-compose.production.yml ps
+
+# 5. 健康檢查
+curl http://localhost:8000/health
+```
+
+第一次啟動時，`netmon_app` 會等資料庫就緒、自動建表，大約需要 30 秒。
+
+### 3.3 首次登入
+
+1. 瀏覽器開 `http://<主機位址>:8000`。
+2. 用預設管理員帳號 `root` / `admin123` 登入。畫面會直接要求改密碼（至少 8 個字元），改完才能繼續操作。
+3. 建立歲修。新建的歲修是暫停的，要由管理員按「啟用」，系統才會開始 Ping 和撈取。
+4. 到「設備」按「加入 IP」→ 貼上設備 IP（閘道另外貼進「閘道 IP 清單」）→ 按「撈取全部」。
+
+`docker-compose.production.yml` 已經固定 `APP_ENV=production`，不用（也不能）在 `.env` 改掉。
+
+版本、ACL、光模組這三項 SNMP 拿不到，由設備 API 撈：`.env` 的 `FETCHER_SOURCE__FAPI__BASE_URL` 和 `FETCHER_SOURCE__FAPI__TOKEN` 要照實填，主機也要連得到它。其餘項目全部走 SNMP。
+
+設備 API 是替系統登入設備下指令，設備沒回應時它會一直等到逾時。所以系統對同一台設備一次只送一個請求；有一個請求逾時，這一輪就不再對那台送。`FETCHER_SOURCE__FAPI__TIMEOUT` 請設得比設備 API 自己的等待上限略長。
+
+### 3.4 上線前檢查
+
+- [ ] `.env` 權限設成只有部署帳號可讀：`chmod 600 .env`
+- [ ] `root` 密碼已改
+- [ ] 主機只有 8000 對使用者開放（資料庫不開任何埠）
+- [ ] `curl http://localhost:8000/health` 回傳排程執行中
+- [ ] 加一台測試設備，撈取後看得到資料
+
+### 3.5 AI 設定（在畫面上填）
+
+管理員登入後，右上角使用者選單 →「AI 設定」。
+
+| 欄位 | 說明 |
+|------|------|
+| 網址 | AI 服務的位址（OpenAI 格式）。可以填到 `/v1`，也可以填完整的 `/chat/completions`。留空 = 不使用 AI |
+| 模型名稱 | 對方指定的模型名稱，照填 |
+| 金鑰 | 對方有要求才填。存了之後畫面上不會再顯示內容 |
+| 兩次請求至少隔幾秒、同時最多幾個請求 | 對方限制「一次不能發太多」時，把間隔調大、同時數量調成 1 |
+| 一次請求最多打包幾份、最多幾個字 | 同一種設備輸出會合併成一次請求，減少發問次數 |
+
+- 「測試連線」會用畫面上填的值實際問一句話，不會存任何東西；結果會顯示對方回的是標準格式還是純文字（兩種系統都讀得懂）。
+- 「儲存」後馬上生效，不必重啟。之後以畫面上存的為準，`.env` 裡的 `AI__*` 只在還沒存過時使用。
+- 對方回「太頻繁」（HTTP 429）時系統會自己等一下再送，最多再試兩次。
+- 設定存在資料庫裡（含金鑰），所以資料庫備份檔要放在有權限控管的位置。
+
+### 3.6 用 Kubernetes 部署
+
+範例在 [deploy/k8s/netmon.example.yaml](../deploy/k8s/netmon.example.yaml)，可以直接 `kubectl apply`，也可以當成轉寫成 Helm / Kustomize 的依據。設定項目和 3.2 的 `.env` 完全相同，只是分成兩份：
+
+| 物件 | 放什麼 |
+|------|--------|
+| ConfigMap `netmon-config` | 不是機密的設定：產品名稱、時區、資料庫位址、設備 API 與 Ping 服務的網址、AI 的網址與模型 |
+| Secret `netmon-secret` | `DB_PASSWORD`、`DB_ROOT_PASSWORD`、`JWT_SECRET`、`SNMP_COMMUNITIES`、`FETCHER_SOURCE__FAPI__TOKEN`、`NMSPING__TOKEN`、`AI__API_KEY` |
+
+範例裡的 Secret 只是列出需要哪些 key。實際的值不要寫進檔案，改由叢集的機密管理機制（Vault、External Secrets 等）產生同名的 Secret。
+
+轉成自己的格式時，這三件事不能改：
+
+1. **app 只能跑 1 份，更新策略用 `Recreate`。** 排程（Ping、定時撈取）在 app 的行程裡，同時有兩份就會每件事做兩次；滾動更新會讓新舊兩份短暫並存，也是同樣的問題。
+2. **啟動檢查要給足時間。** app 啟動時會先等資料庫、再自動升級資料庫結構，範例的 `startupProbe` 給 5 分鐘。存活檢查只看連接埠有沒有在聽，不要用 `/health`：它在資料庫連不上時回 503，會讓 app 跟著被重啟。
+3. **Pod 要連得到四個方向**：設備的 UDP 161（SNMP）、設備 API、Ping 服務、AI 服務。有 NetworkPolicy 或防火牆時都要開。
+
+```bash
+# 套用
+kubectl -n <namespace> apply -f netmon.example.yaml
+
+# 確認
+kubectl -n <namespace> get pods
+kubectl -n <namespace> logs deploy/netmon-app --tail 50
+kubectl -n <namespace> port-forward svc/netmon-app 8000:80 &
+curl http://localhost:8000/health
+```
+
+其餘章節的指令換成 `kubectl` 的寫法：
+
+| 這份文件裡的指令 | Kubernetes 上的寫法 |
+|------|------|
+| `docker logs netmon_app` | `kubectl -n <namespace> logs deploy/netmon-app` |
+| `docker exec netmon_app <指令>` | `kubectl -n <namespace> exec deploy/netmon-app -- <指令>` |
+| `docker exec netmon_db <指令>` | `kubectl -n <namespace> exec netmon-db-0 -- <指令>` |
+| 改 `.env` 後重啟 | 改 ConfigMap / Secret 後 `kubectl -n <namespace> rollout restart deploy/netmon-app` |
+| 更新版本（改 `APP_IMAGE`） | 先備份資料庫，再改 Deployment 的 image 版本後 `apply` |
+
+資料庫也可以不用範例裡的 StatefulSet，改接現成的 MariaDB / MySQL：拿掉 `netmon-db` 那兩個物件，把 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER` 和 `DB_PASSWORD` 指過去即可（帳號需要建表的權限，升級資料庫結構時會用到）。
+
+前面有 Ingress 時，把 `FORWARDED_ALLOW_IPS` 設成 Ingress controller 的來源網段，登入失敗的鎖定和操作紀錄才會記到真正的使用者 IP。
+
+## 4. 更新版本
+
+### 4.1 步驟
+
+每一次更新都是換一個新版本的 image（外網照第 2 節建好、掃描、推送）。
+
+```bash
+cd /opt/netmon
+
+# 1. 先備份資料庫（見第 5 節）
+
+# 2. 改 .env 的 APP_IMAGE 版本號
+
+# 3. 重新啟動；資料庫升級會在 app 啟動時自動執行
+docker compose -f docker-compose.production.yml up -d
+
+# 4. 確認升級成功、版本是新的
+docker logs netmon_app 2>&1 | grep -iE "migration|alembic|database"
+curl http://localhost:8000/health
+```
+
+從舊的部署方式（主機上掛著 `app/` 和 `frontend/dist/`）換過來時：換上新的 `docker-compose.production.yml` 後照上面做即可，主機上原本的程式碼目錄不再使用，確認正常後可以移走。
+
+資料庫升級失敗時 app 不會啟動（容器會一直重啟），日誌裡有一行 `ERROR` 說明原因；修好資料庫後重啟容器即可。看到 `Alembic migration completed` 或 `already at latest migration` 才算成功。
+
+從 v2.22.x 以前的版本更新上來時，另外注意兩件事：
+
+- 這次升級會刪掉十一張已經沒有任何功能使用的舊資料表，刪了就回不來，所以第 1 步的備份不能省。
+- 物件儲存服務已經移除。舊主機上會留下一個沒人用的 volume（名稱以 `s3_data` 結尾），確認不需要後可用 `docker volume rm <名稱>` 清掉；不清也不影響運作。
+
+更新後請使用者重新整理瀏覽器（Ctrl+F5），避免還在用舊的前端檔案。
+
+### 4.2 退回上一版
+
+```bash
+# 1. .env 的 APP_IMAGE 改回上一個版本號
+# 2. 這次更新有動到資料庫結構時，一定要先還原更新前的備份（見第 5 節）：
+#    舊版的 image 不認得新版的資料庫結構，會直接拒絕啟動並在日誌裡說明
+# 3. 重新啟動
+docker compose -f docker-compose.production.yml up -d
+```
+
+## 5. 備份與還原
+
+```bash
+# 備份
+docker exec netmon_db sh -c 'mysqldump -u root -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' \
+  > netmon_$(date +%Y%m%d_%H%M).sql
+
+# 還原
+docker exec -i netmon_db sh -c 'mysql -u root -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"' \
+  < netmon_<日期>.sql
+```
+
+備份檔含有設備與客戶端資料，請放在有權限控管的位置。
+
+### 需要直接查資料庫時
+
+系統不附網頁版的資料庫管理工具。要看資料或下 SQL，在主機上進資料庫容器：
+
+```bash
+docker exec -it netmon_db sh -c 'mariadb -u root -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"'
+```
+
+```sql
+SHOW TABLES;
+SELECT * FROM devices LIMIT 20;     -- 看某張表
+\G                                  -- 接在查詢後面，改成一筆一筆直式顯示，方便複製
+exit
+```
+
+只要一次查詢、把結果存成文字：
+
+```bash
+docker exec netmon_db sh -c 'mariadb -u root -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" -e "SELECT COUNT(*) FROM devices"'
+```
+
+修改資料前先備份。一般的問題排查不需要進資料庫，用系統「日誌」頁的問題診斷文字即可。
+
+資料庫不對主機外開埠，所以自己電腦上的資料庫工具連不進來；需要看資料就用上面的指令。
+
+從舊版更新上來的主機，phpMyAdmin 的容器還會留著，請移除：
+
+```bash
+docker rm -f netmon_pma
+```
+
+## 6. 日常操作
+
+```bash
+# 看日誌
+docker logs netmon_app -f --tail 100
+
+# 重啟 app（改了 .env 之後）
+docker compose -f docker-compose.production.yml up -d app
+
+# 停止（資料保留）
+docker compose -f docker-compose.production.yml down
+```
+
+`down -v` 會連同資料庫一起刪除，而且無法復原。除非確定要整個重來，否則不要加 `-v`。
+
+## 7. 故障排查
+
+| 症狀 | 常見原因 | 怎麼查 |
+|------|---------|--------|
+| app 一直重啟 | 資料庫連不上，或 `.env` 有誤 | `docker logs netmon_app --tail 50` |
+| `docker compose` 說缺少 `APP_IMAGE` / `DB_PASSWORD` 之類的變數 | `.env` 沒填 | 照 3.2 把必填的項目填好 |
+| 設備撈不到資料 | SNMP community 不對，或主機到設備的 UDP 161 不通 | 在容器內測試：`docker exec netmon_app snmpget -v2c -c <community> <設備 IP> 1.3.6.1.2.1.1.5.0` |
+| 客戶端都沒有 IP | 閘道還沒標 | 到「設備」把閘道標出來再撈一次 |
+| Ping 全部沒有結果 | Ping 服務網址或 token 不對 | 檢查 `.env` 的 `NMSPING__*`，從主機 `curl` 該網址 |
+| 版本一直停在「等 AI 判定」 | AI 服務連不上 | 管理員開「AI 設定」按「測試連線」看原因；不用 AI 就把網址清空後儲存 |
+| AI 設定的測試連線說「HTTP 429」 | 對方限制發問頻率 | 在「AI 設定」把間隔秒數調大、同時請求數調成 1 |
+| AI 設定的測試連線說「看不懂 AI 服務的回應」 | 網址指到的不是發問用的位址（例如登入頁） | 確認網址；可以填到 `/v1` 或完整的 `/chat/completions` |
+| app 起不來，日誌寫模擬資料或資料庫密碼 | 正式環境不允許開模擬資料（`SNMP_MOCK=true`），也不允許資料庫密碼留空或沿用範例值 | 改 `.env` 後重啟 |
+| 版本、ACL、光模組一直沒有資料 | 這三項由設備 API 撈，`FETCHER_SOURCE__FAPI__*` 沒填、不通，或路徑和內建的不同 | 從主機 `curl` 該網址確認連得到；路徑不同時用 `FETCHER_ENDPOINT__*` 覆寫（見 `.env.example`） |
+| 某台設備的版本、ACL、光模組寫「這一輪不再送出」 | 設備 API 等那台設備等到逾時，系統這一輪就不再對它送請求 | 先確認設備 API 連得到那台設備；下一輪撈取會再試 |
+| 更新後 db 一直不是 healthy | 資料目錄是舊版資料庫 image 建的，缺少健康檢查用的帳號 | 在 db 服務加上環境變數 `MARIADB_AUTO_UPGRADE=1` 後重啟一次 |
+| app 起不來，日誌寫 `JWT_SECRET` | 正式環境沒設、沿用範例值，或少於 32 個字元 | 在 `.env` 填一組夠長的隨機字串後重啟 |
+| 登入後馬上被登出 | `JWT_SECRET` 變了、密碼被改過，或帳號被停用 | 重新登入；登不進去請找管理員 |
+| 登入顯示「登入失敗太多次」 | 同一個來源對同一個帳號連續打錯 5 次密碼 | 等 5 分鐘再試 |
+| 一個人打錯密碼，所有人都被鎖 | 前面有反向代理，系統看到的來源都是代理 | 在 `.env` 設 `FORWARDED_ALLOW_IPS=<代理的 IP>` 後重啟 |
+| 更新後畫面還是舊的 | 瀏覽器快取，或 `APP_IMAGE` 沒改到 | Ctrl+F5；`curl http://localhost:8000/health` 看版本 |
+
+## 8. 回報問題：診斷報告
+
+內網的東西只能用複製文字的方式帶出來，所以系統把「現況加上最近的錯誤」整理成一段純文字，並且先把認得出現場的資訊換成代號。
+
+### 8.1 報告裡有什麼
+
+- 程式版本、資料庫版本是否一致、主要設定的開關（不含任何網址與密碼）。
+- 每個歲修的設備數、各驗收項目的通過／不通過／待處理數，以及每種原因的一個例子。
+- 最近的撈取紀錄：有沒有跑完、花多久、錯在哪。
+- 錯誤與警告：同樣的錯誤合併成一組並寫出次數，只附最後一筆的錯誤細節。
+- 檔案日誌最後的錯誤與警告。
+
+被換成代號的資訊：設備名稱（`dev-12`）、IP（`ip-3`）、MAC（`mac-5`）、帳號（`user-2`）、歲修名稱（`mnt-1`）、網址（`http://host-1/…`）、電子郵件、網域，以及 `.env` 裡所有密碼和 token。同一個東西在整份報告裡代號相同，所以仍然看得出是不是同一台設備。
+
+### 8.2 取得報告
+
+**畫面能開時**：用 `root` 登入 →「日誌」→ 右上角「診斷報告」→ 選時間範圍 →「複製全部」。
+文字框可以直接編輯，看到不想帶走的字就先改掉再複製。
+
+**畫面開不了時**：在主機上執行，輸出的文字一樣已經換過代號。
+
+```bash
+# 診斷報告（後面的數字是往回看幾小時，預設 72）
+docker exec netmon_app python -m app.services.diagnostics 24
+
+# 容器的啟動日誌：先過一次同樣的代號替換再看
+docker logs netmon_app --tail 200 2>&1 \
+  | docker exec -i netmon_app python -m app.services.diagnostics --scrub-stdin
+```
+
+資料庫連不上時這兩個指令都跑不起來，因為代號要從資料庫查。那種情況請不要複製原始日誌，改成用自己的話描述錯誤訊息的英文部分（例如 `Can't connect to MySQL server`）。
+
+### 8.3 現場黑名單（建議設定）
+
+自動替換認不出「只有現場才知道」的字，例如專案代號或內部系統名稱。把這些字寫成黑名單，報告裡出現時會換成 `<redacted>`：
+
+```bash
+docker exec -i netmon_app sh -c 'cat > /app/data/diag_denylist.txt' <<'LIST'
+# 每行一個正規表示式，不分大小寫
+<內部網域>
+<專案代號>
+LIST
+```
+
+這個檔案放在資料 volume 裡，只留在內網主機上。報告最後一段會寫出各類資訊各換掉幾處，以及有沒有讀到黑名單。
+
+### 8.4 帶走之前
+
+- [ ] 從頭到尾看過一遍，沒有公司名稱、網域、真實的設備名稱或 IP。
+- [ ] 報告最後有「去識別化」那一段（沒有的話代表報告不完整）。
+- [ ] 另外用自己的話補充：做了什麼操作、預期看到什麼、實際看到什麼、大約幾點發生。
+
+### 8.5 日誌放在哪裡
+
+| 種類 | 位置 | 保留多久 |
+|------|------|---------|
+| 操作紀錄（畫面上「日誌」的第一個分頁：誰做了什麼） | 資料庫 | 180 天（`.env` 的 `LOG_RETENTION_DAYS_OPERATIONS`） |
+| 系統訊息（「日誌」的第二個分頁：錯誤與警告） | 資料庫 | 14 天（`.env` 的 `LOG_RETENTION_DAYS_SYSTEM`） |
+| 檔案日誌 | 容器內 `/app/data/logs/netmon.log`（在資料 volume 裡，重啟後還在） | 每個檔案 10 MB，保留 5 個 |
+| 容器輸出 | `docker logs netmon_app` | 依 Docker 設定 |
+
+檔案日誌是原始內容，沒有換過代號，不要直接複製帶走。
+
+## 9. 資安注意事項
+
+- 內部網域、主機名稱、SNMP community、token 這類資訊只存在內網主機的 `.env`，不寫進程式碼、文件、commit 訊息或 image。
+- `.env` 不帶出內網。
+- image 只透過 `scripts/build-and-push.sh` 推送；掃描沒過就不推。
+- 在開發機上要把東西送出去之前（commit、push、打包），先跑：
+
+  ```bash
+  bash scripts/security_scan.sh tree
+  ```
+
+## 10. 小助手
+
+畫面右下角的小助手有兩個功能：
+
+- **提醒**：有還沒看過的狀況時，圖示上會亮紅點；點開是清單，點一則會跳到對應的畫面。提醒是照固定規則算的，不需要 AI。「看過了沒」記在各人的瀏覽器裡，換瀏覽器會再亮一次。
+- **問答**：需要先完成 AI 設定（見 3.5）。送給 AI 的只有「哪個項目、幾台」這類數字和使用者打的問題；問題裡的設備名稱、IP、MAC 會先換成代號，回覆再換回來。每人每分鐘最多問 10 次。

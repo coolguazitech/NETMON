@@ -1,0 +1,99 @@
+# =============================================================================
+# 採集項目設定
+# =============================================================================
+#
+# 這個檔案只描述「有哪些採集項目」以及「走 API 時用哪個來源（FAPI / DAPI）」。
+#
+# 沒有連續輪詢。設備資料只在三種時候撈：
+#   - 使用者按下撈取          → 全部項目
+#   - 歲修啟動時              → 全部項目（當作基準）
+#   - 定時自動（預設 20 分鐘）→ 只撈 Client 相關項目
+#
+# 哪些項目屬於「Client 相關」定義在 app/services/device_collection.py
+# （CLIENT_ITEMS / STATIC_ITEMS）。定時的間隔由
+# AUTO_COLLECT_INTERVAL_SECONDS 設定。
+#
+# 設備清單有異動（新增、移除、改閘道）時也會馬上全部重撈一次。
+#
+# 每種資料只走一種方式，撈不到不會改用另一種：
+#   - API（這裡設定的來源）：版本、光模組、ACL
+#   - SNMP：其餘全部（身分、MAC 表、ARP、介面、風扇、電源、鄰居、Port-Channel、錯誤計數）
+#
+# Ping 是獨立的定時工作：
+#   - 設備：DEVICE_PING_INTERVAL_SECONDS（預設 30 秒），只在狀態改變時寫入
+#   - Client：下方 nms_ping 的 interval
+#
+# =============================================================================
+
+fetchers:
+  # ── Client 相關：定時自動撈 + 手動撈 ──
+  get_mac_table:
+    source: DAPI
+    description: "MAC 位址表（Client 介面匹配來源）"
+
+  get_interface_status:
+    source: DAPI
+    description: "Interface 狀態（速率/雙工，Client 連線狀態）"
+
+  get_arp_table:
+    source: FAPI
+    description: "ARP 表（只撈閘道設備，用來把 Client 的 MAC 配上 IP）"
+
+  get_static_acl:
+    source: FAPI
+    description: "Static ACL 綁定（Client 認證狀態）"
+
+  get_dynamic_acl:
+    source: FAPI
+    description: "Dynamic ACL 綁定（Client 認證狀態）"
+
+  # ── 幾乎不變的項目：只在手動撈取或歲修啟動時撈 ──
+  get_fan:
+    source: DAPI
+    description: "風扇狀態"
+
+  get_power:
+    source: DAPI
+    description: "電源供應器狀態"
+
+  get_version:
+    source: FAPI
+    description: "韌體版本（show install active）"
+
+  get_gbic_details:
+    source: FAPI
+    description: "光模組 Tx/Rx 功率"
+
+  get_error_count:
+    source: FAPI
+    description: "Interface 錯誤計數"
+
+  get_channel_group:
+    source: FAPI
+    description: "Port-Channel 狀態及成員"
+
+  get_uplink_lldp:
+    source: DAPI
+    description: "Uplink 鄰居拓撲 (LLDP)"
+
+  get_uplink_cdp:
+    source: DAPI
+    description: "Uplink 鄰居拓撲 (CDP，僅 Cisco IOS/NXOS)"
+
+  # ---------------------------------------------------------------------------
+  # 設備身分（序號 / hostname / 型號）— SNMP 取不到身分時的 API 後備。
+  # scheduled: false → 只註冊 fetcher，不建立排程；由採集流程在需要時呼叫。
+  # 端點由 FETCHER_ENDPOINT__GET_DEVICE_IDENTITY 設定，未設定則不啟用。
+  # ---------------------------------------------------------------------------
+  get_device_identity:
+    source: FAPI
+    scheduled: false
+    description: "設備身分（序號 / hostname / 型號）"
+
+  # ---------------------------------------------------------------------------
+  # NMSPING: ICMP 連通性測試（獨立排程，不走 SNMP 輪次）
+  # ---------------------------------------------------------------------------
+  nms_ping:
+    source: NMSPING
+    interval: 15
+    description: "Ping（設備 / Client IP 獨立排程，按 tenant_group 分組）"

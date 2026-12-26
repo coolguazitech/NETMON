@@ -1,0 +1,241 @@
+# =============================================================================
+# Kubernetes 部署範例
+#
+# 這是可以直接 kubectl apply 的最小版本，用來說明需要哪些東西；
+# 尖括號 <...> 的地方換成你環境的值，再轉成你們的格式（Helm / Kustomize 等）。
+#
+# 組成：
+#   netmon-app   Deployment（1 份）  網頁、API、排程
+#   netmon-db    StatefulSet（1 份） MariaDB
+#   netmon-config ConfigMap          不是機密的設定
+#   netmon-secret Secret             密碼與 token（建議改由 Vault 之類的機制注入）
+#
+# 三件不能改的事：
+#   1. app 只能跑 1 份、用 Recreate 更新。排程（Ping、定時撈取）在 app 的行程裡，
+#      跑兩份就會每件事做兩次；滾動更新時新舊兩份會同時存在，也是一樣的問題。
+#   2. 資料庫結構升級在 app 啟動時自動執行，所以 startupProbe 要給足時間。
+#   3. app 的 Pod 要連得到：設備的 UDP 161（SNMP）、設備 API、Ping 服務、AI 服務。
+#      有 NetworkPolicy 或防火牆的話這四個方向都要開。
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: netmon-config
+data:
+  APP_ENV: "production"
+  APP_DEBUG: "false"
+  APP_NAME: "<畫面上顯示的產品名稱>"
+  TIMEZONE: "Asia/Taipei"
+  FORCE_DEFAULT_PASSWORD_CHANGE: "true"
+
+  DB_HOST: "netmon-db"
+  DB_PORT: "3306"
+  DB_NAME: "netmon"
+  DB_USER: "admin"
+
+  SNMP_MOCK: "false"
+
+  # 設備 API：只用在版本、ACL、光模組。TIMEOUT 設得比它自己等設備的上限略長。
+  FETCHER_SOURCE__FAPI__BASE_URL: "http://<設備 API 位址>"
+  FETCHER_SOURCE__FAPI__TIMEOUT: "<秒>"
+  COLLECTION_API_CONCURRENCY: "10"
+
+  # Ping 服務：每個區域一行
+  NMSPING__BASE_URLS__<區域代碼>: "http://<ping 服務位址>"
+
+  # AI（選填；也可以啟動後在畫面的「AI 設定」填）
+  AI__BASE_URL: "http://<AI 服務位址>/v1"
+  AI__MODEL: "<模型名稱>"
+
+  # Ingress 會在前面代轉：讓 app 相信它帶來的來源 IP（稽核紀錄用）
+  FORWARDED_ALLOW_IPS: "<Ingress controller 的 Pod 網段>"
+---
+# 這一份只是列出需要哪些 key。實際的值不要寫進任何檔案，
+# 由 Vault / External Secrets 之類的機制產生同名的 Secret。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: netmon-secret
+type: Opaque
+stringData:
+  DB_PASSWORD: "<強密碼>"
+  DB_ROOT_PASSWORD: "<強密碼>"
+  JWT_SECRET: "<至少 32 字元的隨機字串：openssl rand -hex 32>"
+  SNMP_COMMUNITIES: "<community，多組用逗號分隔>"
+  FETCHER_SOURCE__FAPI__TOKEN: "<token>"
+  NMSPING__TOKEN: "<token>"
+  AI__API_KEY: "<金鑰；不需要就留空字串>"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: netmon-db
+spec:
+  clusterIP: None
+  selector:
+    app: netmon-db
+  ports:
+    - name: mysql
+      port: 3306
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: netmon-db
+spec:
+  serviceName: netmon-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: netmon-db
+  template:
+    metadata:
+      labels:
+        app: netmon-db
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: mariadb
+          image: <內部 registry>/<路徑>/netmon-mariadb:10.11
+          ports:
+            - containerPort: 3306
+          env:
+            - name: MYSQL_DATABASE
+              valueFrom: { configMapKeyRef: { name: netmon-config, key: DB_NAME } }
+            - name: MYSQL_USER
+              valueFrom: { configMapKeyRef: { name: netmon-config, key: DB_USER } }
+            - name: MYSQL_PASSWORD
+              valueFrom: { secretKeyRef: { name: netmon-secret, key: DB_PASSWORD } }
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: netmon-secret, key: DB_ROOT_PASSWORD } }
+          readinessProbe:
+            exec:
+              command: ["healthcheck.sh", "--connect", "--innodb_initialized"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["healthcheck.sh", "--connect"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: <storage class>
+        resources:
+          requests:
+            storage: 20Gi
+---
+# 檔案日誌放這裡（/app/data/logs），Pod 重建後還在
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: netmon-app-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: <storage class>
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: netmon-app
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: netmon-app
+  template:
+    metadata:
+      labels:
+        app: netmon-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: app
+          image: <內部 registry>/<路徑>/netmon-base:<版本>
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef: { name: netmon-config }
+            - secretRef: { name: netmon-secret }
+          # 啟動時先等資料庫、再升級資料庫結構：最多給 5 分鐘
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # /health 在資料庫連不上時回 503。存活檢查只看行程有沒有在聽，
+          # 資料庫短暫斷線時才不會連 app 一起被重啟。
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { memory: 2Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: netmon-app-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: netmon-app
+spec:
+  selector:
+    app: netmon-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: netmon
+spec:
+  ingressClassName: <ingress class>
+  tls:
+    - hosts: ["<對內網址>"]
+      secretName: <TLS 憑證的 Secret>
+  rules:
+    - host: <對內網址>
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: netmon-app
+                port:
+                  name: http

@@ -1,0 +1,304 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ═══════════════════════════════════════════════════════════
+   NETMON — 介面樣式
+   原則：中性灰底、平面、一條細邊框；顏色只用來表示狀態；
+   不用漸層、光暈、毛玻璃。色票在 tailwind.config.js。
+   ═══════════════════════════════════════════════════════════ */
+
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang TC',
+    'Noto Sans TC', 'Microsoft JhengHei', Roboto, sans-serif;
+  font-feature-settings: 'tnum', 'cv11';
+  -webkit-font-smoothing: antialiased;
+  @apply bg-slate-950 text-slate-200;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+.animate-fade-in-up,
+.animate-fade-in {
+  animation: fade-in 0.15s ease-out both;
+}
+
+/* ── 卡片 ─────────────────────────────────────────── */
+.card,
+.holo-card {
+  @apply relative bg-slate-900 rounded-lg overflow-hidden border border-slate-800;
+}
+
+.card {
+  @apply p-5;
+}
+
+.card-title {
+  @apply relative text-base font-semibold text-slate-100 mb-4;
+}
+
+/* ── 狀態標籤 ──────────────────────────────────────── */
+.badge {
+  @apply inline-flex items-center px-2 py-0.5 rounded text-xs font-medium;
+}
+
+.badge-success {
+  @apply bg-emerald-500/10 text-emerald-300 border border-emerald-500/25;
+}
+
+.badge-warning {
+  @apply bg-amber-500/10 text-amber-300 border border-amber-500/25;
+}
+
+.badge-danger {
+  @apply bg-red-500/10 text-red-300 border border-red-500/25;
+}
+
+/* ── 表格 ──────────────────────────────────────────── */
+.data-table {
+  @apply min-w-full divide-y divide-slate-800;
+}
+
+.data-table th {
+  @apply px-4 py-2.5 text-left text-xs font-medium text-slate-400 bg-slate-900;
+}
+
+.data-table td {
+  @apply px-4 py-2.5 whitespace-nowrap text-sm text-slate-200;
+}
+
+.data-table tbody tr {
+  @apply border-b border-slate-800 transition-colors duration-100;
+}
+
+.data-table tbody tr:hover {
+  @apply bg-slate-800/60;
+}
+
+/* ── 按鈕 ──────────────────────────────────────────── */
+.btn {
+  @apply inline-flex items-center px-3.5 py-1.5 border border-transparent text-sm font-medium
+         rounded-md transition-colors duration-100
+         focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/60;
+}
+
+.btn-primary {
+  @apply text-white bg-cyan-600 hover:bg-cyan-500 active:bg-cyan-700;
+}
+
+.btn-secondary {
+  @apply text-slate-200 bg-slate-800 border-slate-700 hover:bg-slate-700 hover:text-white;
+}
+
+/* 列裡面的小按鈕：有框才看得出可以按 */
+.btn-mini {
+  @apply inline-flex items-center px-2 py-0.5 text-[11px] leading-4 rounded border border-slate-600
+         text-slate-200 whitespace-nowrap hover:bg-slate-700 hover:border-slate-500
+         disabled:opacity-50 transition-colors;
+}
+.btn-mini.danger { @apply border-red-500/40 text-red-300 hover:bg-red-500/10; }
+
+/* ── 統計卡片 ──────────────────────────────────────── */
+.stat-card {
+  @apply relative overflow-hidden rounded-lg bg-slate-900 border border-slate-800;
+}
+
+.stat-card-body {
+  @apply relative px-4 py-4;
+}
+
+.stat-value {
+  @apply mt-1 text-3xl font-semibold text-slate-50 tabular-nums;
+}
+
+.stat-label {
+  @apply text-sm font-medium text-slate-400 truncate;
+}
+
+.chart-container {
+  @apply w-full h-80;
+}
+
+/* 舊樣式留下的名稱：現在都是平面的 */
+.neon-border {
+  @apply border border-slate-700;
+}
+
+.scan-effect {
+  @apply relative overflow-hidden;
+}
+
+/* ── 表單控件 ──────────────────────────────────────── */
+.form-input,
+.form-select {
+  @apply w-full px-3 py-1.5 bg-slate-950 rounded-md border border-slate-700
+         text-sm text-slate-100 placeholder-slate-500
+         focus:outline-none focus:border-cyan-500 transition-colors duration-100;
+}
+
+.form-label {
+  @apply block text-xs font-medium text-slate-400 mb-1.5;
+}
+
+.gradient-border-l {
+  @apply border-l-2 border-cyan-500;
+}
+
+/* ── 載入骨架 ──────────────────────────────────────── */
+@keyframes skeleton-pulse {
+  50% { opacity: 0.5; }
+}
+
+.skeleton {
+  @apply rounded-md bg-slate-800;
+  animation: skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+/* ── 滾動條 ──────────────────────────────────────── */
+::-webkit-scrollbar {
+  @apply w-2 h-2;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply rounded-full bg-slate-700;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-slate-600;
+}
+
+::selection {
+  @apply bg-cyan-500/30 text-white;
+}
+
+/* ── Modal 過渡動畫 ─────────────────────────────────── */
+.modal-enter-active {
+  transition: opacity 0.25s ease-out;
+}
+.modal-enter-active .modal-content {
+  transition: transform 0.15s ease-out, opacity 0.15s ease-out;
+}
+.modal-leave-active {
+  transition: opacity 0.2s ease-in;
+}
+.modal-leave-active .modal-content {
+  transition: transform 0.2s ease-in, opacity 0.2s ease-in;
+}
+
+.modal-enter-from {
+  opacity: 0;
+}
+.modal-enter-from .modal-content {
+  opacity: 0;
+  transform: translateY(4px);
+}
+.modal-leave-to {
+  opacity: 0;
+}
+.modal-leave-to .modal-content {
+  opacity: 0;
+  transform: scale(0.95) translateY(5px);
+}
+
+/* ── 進度條展開動畫 ─────────────────────────────────── */
+@keyframes bar-grow {
+  from { width: 0%; }
+}
+
+.bar-animate {
+  animation: bar-grow 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ── 環形進度動畫 ─────────────────────────────────── */
+@keyframes ring-draw {
+  from { stroke-dashoffset: 87.96; }
+}
+
+.ring-progress {
+  animation: ring-draw 1s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ── 下拉選單動畫 ─────────────────────────────────── */
+.dropdown-enter-active {
+  transition: opacity 0.15s ease-out, transform 0.15s ease-out;
+}
+.dropdown-leave-active {
+  transition: opacity 0.1s ease-in, transform 0.1s ease-in;
+}
+.dropdown-enter-from,
+.dropdown-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.95);
+}
+
+/* ── 頁面路由切換動畫 ─────────────────────────────────── */
+.page-enter-active {
+  transition: opacity 0.25s ease-out, transform 0.25s ease-out;
+}
+.page-leave-active {
+  transition: opacity 0.15s ease-in, transform 0.15s ease-in;
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(8px);
+}
+.page-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* ── 錯誤訊息搖晃動畫 ─────────────────────────────────── */
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  15% { transform: translateX(-6px); }
+  30% { transform: translateX(5px); }
+  45% { transform: translateX(-4px); }
+  60% { transform: translateX(3px); }
+  75% { transform: translateX(-2px); }
+}
+
+.shake {
+  animation: shake 0.4s ease-out;
+}
+
+/* ── 待送達脈衝動畫 ─────────────────────────────────── */
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6); }
+  70% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+}
+
+.pulse-pending {
+  animation: pulse-ring 1.5s ease-out infinite;
+}
+
+/* ── 成功訊息滑入動畫 ─────────────────────────────────── */
+.slide-down-enter-active {
+  transition: opacity 0.3s ease-out, transform 0.3s ease-out;
+}
+.slide-down-leave-active {
+  transition: opacity 0.2s ease-in, transform 0.2s ease-in;
+}
+.slide-down-enter-from {
+  opacity: 0;
+  transform: translateY(-8px);
+}
+.slide-down-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* ── Ping 燈號 ─────────────────────────────────── */
+.ping-dot-green {
+  @apply bg-emerald-500;
+}
+.ping-dot-red {
+  @apply bg-red-500;
+}

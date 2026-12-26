@@ -1,0 +1,67 @@
+# =============================================================================
+# Production Docker Compose - 一鍵起服務
+#
+# 真實模式：
+#   1. cp .env.example .env → 填入 image、密碼、JWT_SECRET、SNMP、Ping 服務（見 docs/DEPLOYMENT.md）
+#   2. APP_IMAGE / DB_IMAGE 指向公司 registry 掃描通過的版本
+#   3. docker compose -f docker-compose.production.yml up -d
+#
+# 程式碼只在 image 裡，主機上不需要原始碼：跑的一定是掃描過的那一版。
+# image 和密碼沒有預設值，.env 沒填就不會啟動。
+#   4. 等 30 秒（alembic 遷移自動執行）
+#   5. 開瀏覽器 http://localhost:8000 → root/admin123 登入（會要求先改密碼）
+# =============================================================================
+
+services:
+  app:
+    image: ${APP_IMAGE:?請在 .env 設定 APP_IMAGE（掃描通過的 image）}
+    container_name: netmon_app
+    restart: unless-stopped
+    # 容器日誌有上限，不會把磁碟寫滿（時間是 UTC）
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      - DB_HOST=db
+      - DB_PORT=3306
+      # 正式環境的啟動檢查（預設的 JWT 密鑰、模擬資料）只在這個值是 production 時才擋
+      - APP_ENV=production
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - app_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+  db:
+    image: ${DB_IMAGE:?請在 .env 設定 DB_IMAGE}
+    container_name: netmon_db
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?請在 .env 設定 DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME:-netmon}
+      MYSQL_USER: ${DB_USER:-admin}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?請在 .env 設定 DB_PASSWORD}
+    # 不對主機外開放：app 走容器內部網路連線，備份與查詢用 docker exec
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mariadb_data:
+  app_data:

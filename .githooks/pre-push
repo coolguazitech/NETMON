@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# 推送前掃描「即將推出去」的所有 commit（含作者與訊息）。啟用：make hooks
+set -euo pipefail
+remote="$1"
+scan="$(git rev-parse --show-toplevel)/scripts/security_scan.sh"
+zero=0000000000000000000000000000000000000000
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue            # 刪除遠端分支
+    if [ "$remote_sha" = "$zero" ]; then
+        bash "$scan" history "$local_sha" --not --remotes="$remote"
+    else
+        bash "$scan" history "$remote_sha..$local_sha"
+    fi
+done
