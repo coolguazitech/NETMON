@@ -5,15 +5,15 @@
       <div v-if="maintenanceId" class="flex gap-2">
         <button data-test="export" :class="btn.plain" :disabled="!shown.length" @click="exportCsv">匯出 CSV</button>
         <template v-if="canWrite">
-          <button v-if="isRoot" data-test="open-copy" :class="btn.plain" @click="openCopy">從其他歲修複製</button>
+          <button v-if="isRoot" data-test="open-copy" :class="btn.plain" @click="openCopy">從其他專案複製</button>
           <button data-test="open-import" :class="btn.plain" @click="openImport">匯入 CSV</button>
           <button data-test="add-contact" :class="btn.primary" @click="openContact(null)">新增聯絡人</button>
         </template>
       </div>
     </div>
 
-    <div v-if="!maintenanceId" class="bg-slate-800/60 rounded-xl border border-slate-600/40 p-8 text-center">
-      <p class="text-slate-400 text-lg">請先在上方選擇歲修</p>
+    <div v-if="!maintenanceId" class="bg-slate-900 rounded-xl border border-slate-700 p-8 text-center">
+      <p class="text-slate-400 text-lg">請先在上方選擇專案</p>
     </div>
 
     <template v-else>
@@ -24,13 +24,13 @@
         :class="notice.bad ? 'border-red-500/40 bg-red-500/10 text-red-200' : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'"
       >
         <span>{{ notice.text }}</span>
-        <button class="text-slate-400 hover:text-white" @click="notice = null">關閉</button>
+        <button class="text-slate-400 hover:text-slate-50" @click="notice = null">關閉</button>
       </div>
 
       <div class="flex gap-4">
         <!-- 分類 -->
         <div class="w-56 flex-shrink-0">
-          <div class="bg-slate-800/60 rounded-xl border border-slate-600/40 overflow-hidden">
+          <div class="bg-slate-900 rounded-xl border border-slate-700 overflow-hidden">
             <div class="flex justify-between items-center px-3 py-2 border-b border-slate-700">
               <h3 class="text-xs font-semibold text-slate-400">分類</h3>
               <button v-if="canWrite" data-test="add-category" class="text-cyan-400 hover:text-cyan-300 text-xs" @click="openCategory(null, null)">新增分類</button>
@@ -47,8 +47,8 @@
                   <span class="text-xs text-slate-500">{{ countIn(category) }}</span>
                   <span v-if="canWrite" class="ml-2 flex gap-1.5 text-xs text-slate-500">
                     <button class="hover:text-cyan-400" title="新增子分類" :data-test="`add-sub-${category.name}`" @click.stop="openCategory(null, category)">＋</button>
-                    <button class="hover:text-cyan-400" title="改名或換顏色" :data-test="`edit-category-${category.name}`" @click.stop="openCategory(category, null)">改</button>
-                    <button class="hover:text-red-400" title="刪除分類" :data-test="`delete-category-${category.name}`" @click.stop="askDeleteCategory(category)">刪</button>
+                    <button class="hover:text-cyan-400" title="改名或換顏色" aria-label="改名或換顏色" :data-test="`edit-category-${category.name}`" @click.stop="openCategory(category, null)"><i class="ico edit"></i></button>
+                    <button class="hover:text-red-400" title="刪除分類" aria-label="刪除分類" :data-test="`delete-category-${category.name}`" @click.stop="askDeleteCategory(category)"><i class="ico trash"></i></button>
                   </span>
                 </div>
                 <div
@@ -62,8 +62,8 @@
                   <span class="flex-1 truncate" :title="child.name">{{ child.name }}</span>
                   <span class="text-xs text-slate-500">{{ countIn(child) }}</span>
                   <span v-if="canWrite" class="ml-2 flex gap-1.5 text-xs text-slate-500">
-                    <button class="hover:text-cyan-400" title="改名或換顏色" @click.stop="openCategory(child, null)">改</button>
-                    <button class="hover:text-red-400" title="刪除分類" @click.stop="askDeleteCategory(child)">刪</button>
+                    <button class="hover:text-cyan-400" title="改名或換顏色" aria-label="改名或換顏色" @click.stop="openCategory(child, null)"><i class="ico edit"></i></button>
+                    <button class="hover:text-red-400" title="刪除分類" aria-label="刪除分類" @click.stop="askDeleteCategory(child)"><i class="ico trash"></i></button>
                   </span>
                 </div>
               </template>
@@ -82,7 +82,7 @@
             data-test="search"
             type="text"
             placeholder="搜尋姓名、分類、角色、部門、公司、電話、手機、分機、備註"
-            class="mb-3 w-full px-3 py-1.5 bg-slate-900 border border-slate-600/40 rounded-lg text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
+            class="mb-3 w-full px-3 py-1.5 bg-slate-900 border border-slate-600 rounded-lg text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
           />
 
           <div v-if="canWrite && selected.length" data-test="bulk-bar" class="mb-3 flex items-center gap-3 bg-cyan-500/10 border border-cyan-500/30 rounded-xl px-3 py-2 text-sm">
@@ -103,16 +103,16 @@
             {{ loadError }}
             <button :class="btn.plain" class="ml-3" @click="load">再試一次</button>
           </div>
-          <div v-else-if="!shown.length" data-test="empty" class="bg-slate-800/60 rounded-xl border border-slate-600/40 p-8 text-center text-sm text-slate-400">
-            {{ contacts.length ? '沒有符合的聯絡人' : '這場歲修還沒有聯絡人' }}
+          <div v-else-if="!shown.length" data-test="empty" class="bg-slate-900 rounded-xl border border-slate-700 p-8 text-center text-sm text-slate-400">
+            {{ contacts.length ? '沒有符合的聯絡人' : '這個專案還沒有聯絡人' }}
             <p v-if="!contacts.length && canWrite" class="mt-2 text-xs text-slate-500">
-              可以{{ isRoot ? '從其他歲修複製、' : '' }}匯入 CSV，或一位一位新增。
+              可以{{ isRoot ? '從其他專案複製、' : '' }}匯入 CSV，或一位一位新增。
             </p>
           </div>
 
-          <div v-else class="bg-slate-800/60 rounded-xl border border-slate-600/40 overflow-x-auto">
-            <table class="w-full text-sm">
-              <thead class="bg-slate-900/50 text-xs text-slate-400 text-left">
+          <div v-else class="bg-slate-900 rounded-xl border border-slate-700 overflow-x-auto">
+            <table class="tbl w-full text-sm">
+              <thead>
                 <tr>
                   <th v-if="canWrite" class="px-3 py-2 w-8">
                     <input type="checkbox" data-test="select-all" :checked="allSelected" @change="toggleAll" />
@@ -126,7 +126,7 @@
                   <th v-if="canWrite" class="px-3 py-2 w-20"></th>
                 </tr>
               </thead>
-              <tbody class="divide-y divide-slate-700/50">
+              <tbody>
                 <tr
                   v-for="contact in shown"
                   :key="contact.id"
@@ -138,7 +138,7 @@
                     <input type="checkbox" :data-test="`select-${contact.name}`" :checked="selected.includes(contact.id)" @change="toggle(contact.id)" />
                   </td>
                   <td class="px-3 py-2">
-                    <div class="text-white font-medium">{{ contact.name }}</div>
+                    <div class="text-slate-50 font-medium">{{ contact.name }}</div>
                     <div v-if="contact.notes" class="text-xs text-slate-500 whitespace-pre-line">{{ contact.notes }}</div>
                   </td>
                   <td class="px-3 py-2 text-xs text-slate-400">{{ pathOf(contact.category_id) || '—' }}</td>
@@ -153,8 +153,8 @@
                   </td>
                   <td class="px-3 py-2 text-cyan-300 whitespace-nowrap">{{ contact.mobile || '—' }}</td>
                   <td v-if="canWrite" class="px-3 py-2 text-xs text-right whitespace-nowrap">
-                    <button class="text-slate-400 hover:text-cyan-400 mr-2" :data-test="`edit-${contact.name}`" @click="openContact(contact)">編輯</button>
-                    <button class="text-slate-400 hover:text-red-400" :data-test="`delete-${contact.name}`" @click="askDeleteContact(contact)">刪除</button>
+                    <button class="btn-mini icon mr-1" title="編輯" aria-label="編輯" :data-test="`edit-${contact.name}`" @click="openContact(contact)"><i class="ico edit"></i></button>
+                    <button class="btn-mini icon danger" title="刪除" aria-label="刪除" :data-test="`delete-${contact.name}`" @click="askDeleteContact(contact)"><i class="ico trash"></i></button>
                   </td>
                 </tr>
               </tbody>
@@ -167,7 +167,7 @@
     <!-- 聯絡人 -->
     <div v-if="contactForm" :class="overlay" @mousedown.self="contactForm = null">
       <form data-test="contact-dialog" :class="dialog" class="w-[520px]" @submit.prevent="saveContact">
-        <h3 class="text-lg font-bold text-white mb-4">{{ contactForm.id ? '編輯聯絡人' : '新增聯絡人' }}</h3>
+        <h3 class="text-lg font-bold text-slate-50 mb-4">{{ contactForm.id ? '編輯聯絡人' : '新增聯絡人' }}</h3>
         <div class="grid grid-cols-2 gap-3">
           <label :class="label">姓名 *
             <input v-model="contactForm.name" data-test="contact-name" maxlength="100" :class="field" />
@@ -196,7 +196,7 @@
     <!-- 分類 -->
     <div v-if="categoryForm" :class="overlay" @mousedown.self="categoryForm = null">
       <form data-test="category-dialog" :class="dialog" class="w-96" @submit.prevent="saveCategory">
-        <h3 class="text-lg font-bold text-white mb-4">
+        <h3 class="text-lg font-bold text-slate-50 mb-4">
           {{ categoryForm.id ? '修改分類' : categoryForm.parent ? `在「${categoryForm.parent.name}」底下新增子分類` : '新增分類' }}
         </h3>
         <label :class="label">名稱 *
@@ -225,7 +225,7 @@
     <!-- 確認 -->
     <div v-if="asking" :class="overlay" @mousedown.self="asking = null">
       <div data-test="confirm-dialog" :class="dialog" class="w-[420px]">
-        <h3 class="text-lg font-bold text-white mb-3">{{ asking.title }}</h3>
+        <h3 class="text-lg font-bold text-slate-50 mb-3">{{ asking.title }}</h3>
         <p v-for="line in asking.lines" :key="line" class="text-sm text-slate-300 mb-1">{{ line }}</p>
         <p v-if="formError" data-test="form-error" class="mt-3 text-sm text-red-300">{{ formError }}</p>
         <div class="flex justify-end gap-2 mt-4">
@@ -238,7 +238,7 @@
     <!-- 匯入 -->
     <div v-if="importing" :class="overlay" @mousedown.self="importing = null">
       <div data-test="import-dialog" :class="dialog" class="w-[520px]">
-        <h3 class="text-lg font-bold text-white mb-3">匯入 CSV</h3>
+        <h3 class="text-lg font-bold text-slate-50 mb-3">匯入 CSV</h3>
 
         <template v-if="!importing.result">
           <ul class="text-xs text-slate-400 list-disc pl-5 space-y-1 mb-4">
@@ -276,12 +276,12 @@
       </div>
     </div>
 
-    <!-- 從其他歲修複製 -->
+    <!-- 從其他專案複製 -->
     <div v-if="copying" :class="overlay" @mousedown.self="copying = null">
       <div data-test="copy-dialog" :class="dialog" class="w-[460px]">
-        <h3 class="text-lg font-bold text-white mb-3">從其他歲修複製通訊錄</h3>
+        <h3 class="text-lg font-bold text-slate-50 mb-3">從其他專案複製通訊錄</h3>
         <p v-if="copying.sources === null" class="text-sm text-slate-400">載入中…</p>
-        <p v-else-if="!copying.sources.length" data-test="copy-none" class="text-sm text-slate-400">其他歲修都還沒有通訊錄。</p>
+        <p v-else-if="!copying.sources.length" data-test="copy-none" class="text-sm text-slate-400">其他專案都還沒有通訊錄。</p>
         <template v-else>
           <label :class="label">要複製哪一場
             <select v-model="copying.source" data-test="copy-source" :class="field">
@@ -322,15 +322,11 @@ const textFields = [
   { key: 'mobile', label: '手機', max: 50 },
 ]
 
-const btn = {
-  plain: 'px-3 py-1.5 bg-slate-600 hover:bg-slate-500 text-white rounded-lg text-sm transition disabled:opacity-50 disabled:cursor-not-allowed',
-  primary: 'px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-sm transition disabled:opacity-50 disabled:cursor-not-allowed',
-  danger: 'px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded-lg text-sm transition disabled:opacity-50 disabled:cursor-not-allowed',
-}
-const field = 'mt-1 w-full px-3 py-2 bg-slate-700 border border-slate-600/40 rounded-lg text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400'
+const btn = { plain: 'btn-secondary btn-sm', primary: 'btn-primary btn-sm', danger: 'btn-danger btn-sm' }
+const field = 'mt-1 w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded-lg text-slate-50 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400'
 const label = 'block text-xs text-slate-400'
 const overlay = 'fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4'
-const dialog = 'bg-slate-800 border border-slate-600/40 rounded-2xl shadow-2xl p-5 max-w-full max-h-[90vh] overflow-y-auto'
+const dialog = 'bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-5 max-w-full max-h-[90vh] overflow-y-auto'
 const rowClass = (active) => [
   'flex items-center px-3 py-2 cursor-pointer border-l-2 transition',
   active ? 'bg-cyan-500/10 text-cyan-300 border-cyan-400' : 'text-slate-300 hover:bg-slate-700/50 border-transparent',
@@ -414,7 +410,7 @@ async function load() {
   const id = maintenanceId.value
   try {
     const { data } = await api.get(base())
-    if (id !== maintenanceId.value) return // 中途切換了歲修
+    if (id !== maintenanceId.value) return // 中途切換了專案
     categories.value = data.categories || []
     contacts.value = data.contacts || []
     if (filter.value !== null && filter.value !== NONE && !paths.value.has(filter.value)) filter.value = null
@@ -577,7 +573,7 @@ async function openCopy() {
   } catch (error) {
     if (!copying.value) return
     copying.value.sources = []
-    formError.value = reason(error, '讀不到其他歲修的通訊錄')
+    formError.value = reason(error, '讀不到其他專案的通訊錄')
   }
 }
 

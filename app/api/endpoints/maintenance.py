@@ -1,4 +1,4 @@
-"""歲修：建立、啟用 / 暫停、刪除。"""
+"""專案：建立、刪除。建好就會自動撈取和 Ping，沒有暫停。"""
 from __future__ import annotations
 
 import logging
@@ -12,6 +12,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.endpoints.auth import get_current_user, require_root
+from app.core.config import settings
 from app.core.enums import TenantGroup, UserRole
 from app.db.base import get_async_session
 from app.services.maintenance_time import _compute
@@ -47,23 +48,22 @@ from app.db.models import (
     # Cases (案件)
     Case,
     CaseNote,
-    # Meals (餐點)
-    MealZone,
 )
 
 
+# 每個專案都會一直自動撈取和 Ping，所以限制同時有幾個（設定檔的 MAX_MAINTENANCES）
 
 router = APIRouter(prefix="/maintenance", tags=["maintenance"])
 logger = logging.getLogger(__name__)
 
-# 歲修 ID 會出現在網址和檔名裡
+# 專案 ID 會出現在網址和檔名裡
 _ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,49}")
 
 
 class MaintenanceCreate(BaseModel):
     id: str
     name: str | None = None
-    # 廠區：一次歲修只有一個，決定 Ping 服務要打哪個廠區
+    # 廠區：一次專案只有一個，決定 Ping 服務要打哪個廠區
     tenant_group: TenantGroup | None = None
 
     @field_validator("id")
@@ -72,7 +72,7 @@ class MaintenanceCreate(BaseModel):
         value = value.strip()
         if not _ID_PATTERN.fullmatch(value):
             raise ValueError(
-                "歲修 ID 只能用英文、數字和 - _ .，以英數字開頭，最長 50 個字"
+                "專案 ID 只能用英文、數字和 - _ .，以英數字開頭，最長 50 個字"
             )
         return value
 
@@ -89,7 +89,7 @@ class MaintenanceResponse(BaseModel):
     is_active: bool
     created_at: datetime
     tenant_group: TenantGroup | None = None
-    # 累計啟用了多久（暫停期間不算）
+    # 建立到現在多久
     active_seconds: float = 0.0
 
 
@@ -117,7 +117,7 @@ async def _get(session: AsyncSession, maintenance_id: str) -> MaintenanceConfig:
         )
     ).scalar_one_or_none()
     if config is None:
-        raise HTTPException(status_code=404, detail="歲修不存在")
+        raise HTTPException(status_code=404, detail="專案不存在")
     return config
 
 
@@ -126,14 +126,8 @@ async def list_maintenances(
     user: Annotated[dict[str, Any], Depends(get_current_user)],
     session: AsyncSession = Depends(get_async_session),
 ) -> list[dict]:
-    """歲修列表。管理員看得到全部，其他人只看得到被指派的那一場。"""
+    """專案列表：誰都看得到全部（訪客也是）。"""
     stmt = select(MaintenanceConfig).order_by(MaintenanceConfig.created_at.desc())
-    if user.get("role") != UserRole.ROOT.value:
-        if not user.get("maintenance_id"):
-            return []
-        stmt = stmt.where(
-            MaintenanceConfig.maintenance_id == user["maintenance_id"]
-        )
     return [_out(c) for c in (await session.execute(stmt)).scalars().all()]
 
 
@@ -143,7 +137,13 @@ async def create_maintenance(
     session: AsyncSession = Depends(get_async_session),
     user: dict = Depends(require_root),
 ) -> dict:
-    """建立歲修（建好是暫停的）。僅限管理員。"""
+    """建立專案，建好就開始自動撈取和 Ping。僅限管理員。"""
+    count = await session.scalar(select(func.count()).select_from(MaintenanceConfig))
+    if (count or 0) >= settings.max_maintenances:
+        raise HTTPException(
+            status_code=400,
+            detail=f"最多同時 {settings.max_maintenances} 個專案，請先刪除一個",
+        )
     existing = (
         await session.execute(
             select(MaintenanceConfig.id).where(
@@ -152,14 +152,14 @@ async def create_maintenance(
         )
     ).first()
     if existing:
-        raise HTTPException(status_code=400, detail="這個歲修 ID 已經有了")
+        raise HTTPException(status_code=400, detail="這個專案 ID 已經有了")
 
     config = MaintenanceConfig(
         maintenance_id=maintenance.id,
         name=maintenance.name,
         tenant_group=maintenance.tenant_group,
-        is_active=False,
-        last_activated_at=None,
+        is_active=True,
+        last_activated_at=datetime.now(timezone.utc),
     )
     session.add(config)
     await session.commit()
@@ -167,60 +167,8 @@ async def create_maintenance(
 
     await write_log(
         level="INFO", source="user", username=user.get("username"),
-        user_id=user.get("user_id"), summary=f"建立歲修「{maintenance.id}」",
+        user_id=user.get("user_id"), summary=f"建立專案「{maintenance.id}」",
         module="maintenance", maintenance_id=maintenance.id,
-    )
-    return _out(config)
-
-
-@router.patch("/{maintenance_id}/toggle-active", response_model=MaintenanceResponse)
-async def toggle_maintenance_active(
-    maintenance_id: str,
-    session: AsyncSession = Depends(get_async_session),
-    user: dict = Depends(require_root),
-) -> dict:
-    """啟用 / 暫停。啟用中才會自動撈取和 Ping；不會自動停止。僅限管理員。"""
-    config = await _get(session, maintenance_id)
-    now = datetime.now(timezone.utc)
-
-    if config.is_active:
-        if config.last_activated_at:
-            last = config.last_activated_at
-            if last.tzinfo is None:
-                last = last.replace(tzinfo=timezone.utc)
-            config.active_seconds_accumulated = (
-                (config.active_seconds_accumulated or 0)
-                + int((now - last).total_seconds())
-            )
-        config.last_activated_at = None
-        config.is_active = False
-    else:
-        config.last_activated_at = now
-        config.is_active = True
-
-    await session.commit()
-    await session.refresh(config)
-
-    if config.is_active and config.tenant_group is not None:
-        # 啟用時自動完整撈一次，當作歲修前的基準。
-        # 失敗不影響啟用本身；使用者隨時可以手動再撈。
-        try:
-            from app.services.device_collection import SCOPE_FULL
-            from app.services.discovery import get_discovery_service
-
-            await get_discovery_service().start(
-                maintenance_id, trigger="activation", scope=SCOPE_FULL,
-            )
-        except Exception as e:
-            logger.warning(
-                "Could not start baseline collection for %s: %s", maintenance_id, e,
-            )
-
-    await write_log(
-        level="INFO", source="user", username=user.get("username"),
-        user_id=user.get("user_id"), module="maintenance",
-        summary=f"{'啟用' if config.is_active else '暫停'}歲修「{maintenance_id}」",
-        maintenance_id=maintenance_id,
     )
     return _out(config)
 
@@ -257,10 +205,10 @@ async def delete_maintenance(
     session: AsyncSession = Depends(get_async_session),
     user: dict = Depends(require_root),
 ) -> dict:
-    """刪除歲修和它所有的資料（含指派給它的使用者帳號）。僅限管理員。"""
+    """刪除專案和它所有的資料（含指派給它的使用者帳號）。僅限管理員。"""
     config = await _get(session, maintenance_id)
 
-    # 還在跑的撈取先停掉，不然它會繼續往已經刪掉的歲修寫資料
+    # 還在跑的撈取先停掉，不然它會繼續往已經刪掉的專案寫資料
     from app.services.discovery import get_discovery_service
 
     await get_discovery_service().cancel(maintenance_id)
@@ -430,16 +378,8 @@ async def delete_maintenance(
     )
     deleted_counts["contact_categories"] = result_child.rowcount + result_parent.rowcount
 
-    # === 8. 刪除餐點狀態 (Meals) ===
-    result = await session.execute(
-        delete(MealZone).where(
-            MealZone.maintenance_id == maintenance_id
-        )
-    )
-    deleted_counts["meal_zones"] = result.rowcount
-
-    # === 9. 刪除該歲修的非 ROOT 使用者 ===
-    # 每個歲修的使用者是一次性的，歲修結束後一併刪除
+    # === 9. 刪除該專案的非 ROOT 使用者 ===
+    # 每個專案的使用者是一次性的，專案結束後一併刪除
     from app.db.models import User
     result = await session.execute(
         delete(User).where(
@@ -470,7 +410,7 @@ async def delete_maintenance(
         )
         deleted_counts[name] = result.rowcount
 
-    # === 10. 最後刪除歲修配置本身 ===
+    # === 10. 最後刪除專案配置本身 ===
     await session.delete(config)
 
     await session.commit()
@@ -479,12 +419,12 @@ async def delete_maintenance(
     await write_log(
         level="WARNING",
         source="user", username=user.get("username"), user_id=user.get("user_id"),
-        summary=f"刪除歲修「{maintenance_id}」和它所有的資料",
+        summary=f"刪除專案「{maintenance_id}」和它所有的資料",
         module="maintenance",
         maintenance_id=maintenance_id,
     )
 
     return {
-        "message": f"歲修 {maintenance_id} 及相關資料已刪除",
+        "message": f"專案 {maintenance_id} 及相關資料已刪除",
         "deleted_counts": deleted_counts,
     }

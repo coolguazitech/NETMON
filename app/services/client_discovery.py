@@ -205,7 +205,7 @@ async def load_sightings(session: AsyncSession, maintenance_id: str) -> Sighting
                 )
             )
         ).all()
-        # 已經下線的舊閘道還留著歲修前的 ARP 表：「現在誰在用哪個 IP」只看
+        # 已經下線的舊閘道還留著維修前的 ARP 表：「現在誰在用哪個 IP」只看
         # 這一輪有跟上的；完全沒有的時候才退回全部。
         if not fresh_arp:
             fresh_arp = None

@@ -1,5 +1,5 @@
 """
-Client Ping：定時 Ping 歲修 MAC 清單裡有 IP 的 Client，結果存入 ping 紀錄。
+Client Ping：定時 Ping 專案 MAC 清單裡有 IP 的 Client，結果存入 ping 紀錄。
 
 只負責採集。案件上的 Ping 狀態由 Client 拼裝統一更新。
 """
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 async def ping_clients(maintenance_id: str) -> int:
-    """Ping 一個歲修的所有 Client IP。回傳取得結果的 IP 數。"""
+    """Ping 一個專案的所有 Client IP。回傳取得結果的 IP 數。"""
     from app.db.base import get_session_context
     from app.db.models import MaintenanceMacList
     from app.repositories.typed_records import get_typed_repo

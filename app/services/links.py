@@ -1,12 +1,15 @@
 """
-每台設備的 Uplink（含 Port-Channel）：照實列出、標出可疑的地方，由使用者判定。
+每台設備的 UPLINK（含 Port-Channel）：照實列出、標出可疑的地方，由使用者判定。
 
 做法：系統撈鄰居與 Port-Channel，把每台設備「往上游的連線」以 Port-Channel
-為單位列出來（成員介面、各自接到對端哪台的哪個介面）。使用者先確認哪些設備是
-「上游對」（集結層的一對，或單獨一台）；系統再依固定的規則替每台設備列出可疑
-的地方（見 `_assess`），分成可疑 / 留意 / 正常三級，分數只用來排序。
+為單位列出來（成員介面、各自接到對端哪台的哪個介面）。哪些設備是「上游對」
+（集結層的一對，或單獨一台）由系統依連線推測，使用者覺得不對再改；使用者確認
+過的優先。系統再依固定的規則替每台設備列出可疑的地方（見 `_assess`），分成
+可疑 / 留意 / 正常三級，分數只用來排序。
 通過或不通過都由使用者按；按下時把當時看到的內容存成快照，之後只要撈到的
 內容和快照不一樣（少一條、多一條、成員或對端換了），就退回待確認並列出差異。
+判不通過時，使用者替每一組 UPLINK 選「應該接到哪一台」（或「目前都沒看到
+正確的鄰居」）；之後那一台出現在那一組裡，會在退回待確認時一併說明。
 
 - 這次沒撈到的設備（Ping 不到、或鄰居項目撈取失敗）不拿舊資料來比。
 - 最上層的設備沒有上游，不列入。
@@ -18,7 +21,7 @@
    那一端是上游。MLAG 的兩台（別台設備的同一組 Port-Channel 同時接到它們）
    是同一層，當成同一個節點來算距離。
 3. 輔助：上游不在清冊裡、也看不出角色時，對端接在「這台學到最多 MAC 的
-   介面」上的連線推測是 Uplink。
+   介面」上的連線推測是 UPLINK。
 4. 沒有 Gateway 可以算距離時，對端是使用者確認過的上游對、自己不是，
    對端就是上游。
 """
@@ -181,7 +184,7 @@ def _pairs(parent: dict[int, int]) -> Any:
 
 
 class _Topology:
-    """這場歲修目前撈到的鄰居與 Port-Channel，只含這次有撈到的資料。"""
+    """這個專案目前撈到的鄰居與 Port-Channel，只含這次有撈到的資料。"""
 
     def __init__(self) -> None:
         self.devices: dict[int, Device] = {}
@@ -196,10 +199,15 @@ class _Topology:
         self.pair_of: Any = None
         self.distance: dict[int, int] = {}
         self.group_of: dict[int, int] = {}      # 使用者確認過的上游對
+        # 判定時採用的上游對：確認過的，加上系統推測的
+        self.trusted: dict[int, int] = {}
         self.partial: set[int] = set()          # 這次鄰居 / Port-Channel 沒撈齊
 
     def group_members(self, group: int) -> list[int]:
         return sorted(d for d, g in self.group_of.items() if g == group)
+
+    def trusted_members(self, group: int) -> list[int]:
+        return sorted(d for d, g in self.trusted.items() if g == group)
 
     def label(self, device_id: int) -> str:
         return device_label(self.devices[device_id])
@@ -516,42 +524,42 @@ def _names(values: Any) -> str:
 
 
 def _group_label(t: _Topology, group: int) -> str:
-    return " / ".join(t.label(d) for d in t.group_members(group))
+    return " / ".join(t.label(d) for d in t.trusted_members(group))
 
 
 def _assess(
     t: _Topology, device_id: int, groups: list[dict[str, Any]], channel_data: bool,
 ) -> list[dict[str, Any]]:
-    """這台設備的 Uplink 有哪些地方值得看。規則是固定的，同樣的資料結果一樣。
+    """這台設備的 UPLINK 有哪些地方值得看。規則是固定的，同樣的資料結果一樣。
 
     可疑：接到兩個不同的上游對、Port-Channel 裡有成員接到不是上游的設備、
           對面看得到別台卻沒回報這條。
-    留意：上游還沒被確認成上游對（含串接）、上游不在清冊裡、只有一條、
+    留意：上游不在任何上游對裡（含串接）、上游不在清冊裡、只有一條、
           成員沒連上或沒看到鄰居、沒綁 Port-Channel、對面回報的埠不一樣。
     """
     members = [m for g in groups for m in g["members"]]
     uplinks = [m for m in members if m["uplink"]]
     if not uplinks:
-        return [_finding("no_uplink", WATCH, "沒有看到任何 Uplink")]
+        return [_finding("no_uplink", WATCH, "沒有看到任何 UPLINK")]
     found: list[dict[str, Any]] = []
 
-    confirmed = {t.group_of[m["peer_id"]] for m in uplinks if m["peer_id"] in t.group_of}
+    confirmed = {t.trusted[m["peer_id"]] for m in uplinks if m["peer_id"] in t.trusted}
     others = [
-        m for m in uplinks if m["peer_id"] is not None and m["peer_id"] not in t.group_of
+        m for m in uplinks if m["peer_id"] is not None and m["peer_id"] not in t.trusted
     ]
     outside = [m for m in uplinks if m["peer_id"] is None]
     if len(confirmed) > 1:
         # 標少數的那一邊；兩邊一樣多就都標
-        sides = Counter(t.group_of[m["peer_id"]] for m in uplinks if m["peer_id"] in t.group_of)
+        sides = Counter(t.trusted[m["peer_id"]] for m in uplinks if m["peer_id"] in t.trusted)
         most = max(sides.values())
         usual = [g for g, n in sides.items() if n == most]
         odd = [
-            m for m in uplinks if m["peer_id"] in t.group_of
-            and (len(usual) > 1 or t.group_of[m["peer_id"]] != usual[0])
+            m for m in uplinks if m["peer_id"] in t.trusted
+            and (len(usual) > 1 or t.trusted[m["peer_id"]] != usual[0])
         ]
         found.append(_finding(
             "split", SUSPECT,
-            f"Uplink 接到 {len(confirmed)} 個不同的上游對："
+            f"UPLINK 接到 {len(confirmed)} 個不同的上游對："
             + "；".join(_group_label(t, g) for g in sorted(confirmed)),
             odd, "peer",
         ))
@@ -559,7 +567,7 @@ def _assess(
             # 另外還接到沒確認過的設備：一樣標出來
             found.append(_finding(
                 "unconfirmed", WATCH,
-                f"上游 {_names(m['peer'] for m in others)} 還沒被確認成上游對",
+                f"上游 {_names(m['peer'] for m in others)} 不在任何上游對裡",
                 others, "peer",
             ))
     elif confirmed and others:
@@ -572,7 +580,7 @@ def _assess(
     elif others:
         found.append(_finding(
             "unconfirmed", WATCH,
-            f"上游 {_names(m['peer'] for m in others)} 還沒被確認成上游對"
+            f"上游 {_names(m['peer'] for m in others)} 不在任何上游對裡"
             "（如果是串接，核對後按通過即可）",
             others, "peer",
         ))
@@ -620,7 +628,7 @@ def _assess(
         ))
 
     if len(uplinks) == 1:
-        found.append(_finding("single", WATCH, "只有一條 Uplink"))
+        found.append(_finding("single", WATCH, "只有一條 UPLINK"))
     down = [m for m in members if not m["up"]]
     if down or any(g["port_channel"] and g["status"] not in ("up", "") for g in groups):
         found.append(_finding(
@@ -636,7 +644,7 @@ def _assess(
             silent, "peer",
         ))
     if channel_data and any(g["port_channel"] is None for g in groups):
-        found.append(_finding("no_channel", WATCH, "有 Uplink 沒綁進 Port-Channel"))
+        found.append(_finding("no_channel", WATCH, "有 UPLINK 沒綁進 Port-Channel"))
     return found
 
 
@@ -673,6 +681,33 @@ def _grade(entry: dict[str, Any]) -> None:
     entry["score"] = min(100, sum(_WEIGHT[f["level"]] for f in entry["findings"]))
 
 
+def _arrived(expected: list[dict[str, Any]], groups: list[dict[str, Any]]) -> list[str]:
+    """使用者指定「應該接到」的鄰居裡，現在已經出現在那一組的。"""
+    seen: dict[str | None, set[str]] = {}
+    on_port: dict[str, str] = {}
+    for group in groups:
+        seen.setdefault(group["port_channel"], set()).update(
+            (m["peer"] or "").lower() for m in group["members"] if m["peer"]
+        )
+        on_port.update({_norm(m["local"]): (m["peer"] or "").lower() for m in group["members"]})
+    everywhere = set().union(*seen.values()) if seen else set()
+    arrived: list[str] = []
+    for want in expected:
+        if not want.get("peer"):
+            continue
+        peer = want["peer"].lower()
+        port = _norm(want.get("local"))
+        if port and port in on_port:
+            # 指定到埠的：那個埠接上了才算
+            here = on_port[port] == peer
+        else:
+            # 只指定到組的（或那個埠已經不在了）：那一組裡出現就算；組也不在了就看全部
+            here = peer in seen.get(want.get("port_channel"), everywhere)
+        if here and want["peer"] not in arrived:
+            arrived.append(want["peer"])
+    return arrived
+
+
 def _review_key(entry: dict[str, Any]) -> str:
     """AI 說明對應的內容；內容變了，舊的說明就不再顯示。"""
     content = json.dumps(
@@ -686,9 +721,11 @@ def _upstream_pairs(t: _Topology) -> list[dict[str, Any]]:
     """上游對：使用者確認過的，加上系統依連線提出的候選。
 
     候選的依據：下游設備的同一組 Port-Channel 同時接到這兩台（幾台下游這樣接
-    就有幾票），票數多的先配對；有下游、卻配不到另一台的列成單獨一台。
+    就有幾票）；沒綁在同一組、但某台下游的上游剛好就是這兩台，算半票。
+    票數多的先配對；有下游、卻配不到另一台的列成單獨一台。
     """
     votes: Counter[tuple[int, int]] = Counter()
+    loose: Counter[tuple[int, int]] = Counter()
     below: dict[int, set[int]] = {}
     for device_id, found in t.neighbors.items():
         per_channel: dict[str, set[int]] = {}
@@ -700,9 +737,17 @@ def _upstream_pairs(t: _Topology) -> list[dict[str, Any]]:
             channel = t.channel_of(device_id, neighbor["local"])
             if channel is not None:
                 per_channel.setdefault(_norm(channel.interface_name), set()).add(peer_id)
+        bundled = set()
         for ends in per_channel.values():
             if len(ends) == 2:
                 votes[tuple(sorted(ends))] += 1  # type: ignore[arg-type]
+                bundled.add(tuple(sorted(ends)))
+        above = {
+            n["peer_id"] for n in found
+            if n["peer_id"] is not None and t.is_upstream(device_id, n)
+        }
+        if len(above) == 2 and tuple(sorted(above)) not in bundled:
+            loose[tuple(sorted(above))] += 1  # type: ignore[arg-type]
 
     def describe(ids: list[int], confirmed: bool, shared: int) -> dict[str, Any]:
         return {
@@ -723,11 +768,12 @@ def _upstream_pairs(t: _Topology) -> list[dict[str, Any]]:
         shared = votes.get((ids[0], ids[1]), 0) if len(ids) == 2 else 0
         result.append(describe(ids, True, shared))
     taken = set(t.group_of)
-    for (a, b), shared in sorted(votes.items(), key=lambda v: (-v[1], v[0])):
+    weight = {pair: votes[pair] * 2 + loose[pair] for pair in set(votes) | set(loose)}
+    for (a, b), _ in sorted(weight.items(), key=lambda v: (-v[1], v[0])):
         if a in taken or b in taken or a not in t.in_scope or b not in t.in_scope:
             continue
         taken |= {a, b}
-        result.append(describe([a, b], False, shared))
+        result.append(describe([a, b], False, votes[(a, b)]))
     for device_id in sorted((set(below) | t.seeds) & t.in_scope - taken):
         result.append(describe([device_id], False, 0))
     return result
@@ -736,7 +782,7 @@ def _upstream_pairs(t: _Topology) -> list[dict[str, Any]]:
 async def uplink_overview(
     session: AsyncSession, maintenance_id: str,
 ) -> dict[str, Any]:
-    """每台設備目前的 Uplink 與確認狀態。
+    """每台設備目前的 UPLINK 與確認狀態。
 
     Returns:
         {"devices": [...], "gateways": n, "unmarked_gateways": [名稱, ...],
@@ -751,6 +797,11 @@ async def uplink_overview(
         tracked, ai (AI 的白話說明或 None)
     """
     t = await _topology(session, maintenance_id)
+    pairs = _upstream_pairs(t)
+    t.trusted = dict(t.group_of)
+    for pair in pairs:
+        if not pair["confirmed"]:
+            t.trusted.update({d: pair["key"] for d in pair["device_ids"]})
     top = {t.pair_of(seed) for seed in t.seeds}
     listed = []
     for device_id in sorted(t.in_scope):
@@ -766,6 +817,7 @@ async def uplink_overview(
         changes: list[str] = []
         removed: list[dict[str, Any]] = []
         state, reason = PENDING, ""
+        recheck = False
         if device.is_reachable is False:
             reason = "設備連不到，無法判定"
         elif not collected:
@@ -794,6 +846,13 @@ async def uplink_overview(
                 reason = "跟確認時不一樣：" + "；".join(changes[:3]) + (
                     f"…等 {len(changes)} 處" if len(changes) > 3 else ""
                 )
+                arrived = _arrived(saved.get("expected") or [], groups)
+                if saved.get("verdict") == FAIL and arrived:
+                    reason = f"你指定的鄰居 {_names(arrived)} 出現了，請重新核對"
+                elif saved.get("verdict") == FAIL and not saved.get("expected"):
+                    # 沒指定正確的鄰居、直接判不通過的（例如埠 down）：線路變了也還是不通過，
+                    # 直到系統自己看不出任何問題 —— 那時直接通過，不用再核對一次
+                    state, reason, recheck = FAIL, "你判定不通過", True
             elif saved.get("verdict") == FAIL:
                 state, reason = FAIL, "你判定不通過"
             else:
@@ -801,7 +860,7 @@ async def uplink_overview(
         elif not uplink_count:
             reason = (
                 "還沒指定閘道，無法判斷它的上游" if role is None and not t.seeds
-                else "沒有看到任何 Uplink：請確認線路，或把它的上游設備加進設備清單"
+                else "沒有看到任何 UPLINK：請確認線路，或把它的上游設備加進設備清單"
             )
         elif device_id in t.partial:
             reason = "這次鄰居或 Port-Channel 資料沒撈齊，撈齊後才能核對"
@@ -813,16 +872,27 @@ async def uplink_overview(
                 _assess(t, device_id, groups, device_id in t.channels) if collected else []
             ),
             "tracked": bool(review.get("tracked")),
+            "_recheck": recheck,
             "ai": review.get("ai"),
             "device_id": device_id, "device": device_label(device),
             "ip": device.ip_address, "role": role,
             "collected": collected, "channel_data": device_id in t.channels,
             "groups": groups, "uplink_count": uplink_count,
             "state": state, "reason": reason, "changes": changes, "removed": removed,
-            # 使用者說這台的 Uplink 不用驗收（例如本來就沒有上游的獨立設備）
+            # 使用者說這台的 UPLINK 不用驗收（例如本來就沒有上游的獨立設備）
             "ignored": "uplink" in (device.ignored_checks or []),
             "confirmed": (
                 {"by": saved.get("by"), "at": saved.get("at")} if saved else None
+            ),
+            # 判不通過時指定的：每一組應該接到哪一台（peer 是 None = 還沒看到正確的）
+            "expected": (
+                (saved.get("expected") or []) if saved and saved.get("verdict") == FAIL
+                else []
+            ),
+            # 這台看得到的所有鄰居（選「應該接到哪一台」時優先列出）
+            "neighbors": sorted(
+                {n["peer"] for n in t.neighbors.get(device_id, []) if n["peer"]},
+                key=str.lower,
             ),
             # 資料沒撈齊時不能按通過：存下來的會是缺一塊的樣子，撈齊後又變成「不一樣」
             "confirmable": collected and uplink_count > 0 and device_id not in t.partial,
@@ -831,6 +901,17 @@ async def uplink_overview(
     _compare_with_peers(listed)
     for entry in listed:
         _grade(entry)
+        # 系統看不出任何問題、資料也撈齊的：自動通過，不用一台一台按。
+        # 沒有存起來，所以之後變得可疑就會自己回到待確認；使用者按過的照他按的。
+        entry["auto"] = (
+            entry["state"] == PENDING and entry["confirmed"] is None
+            and entry["confirmable"] and entry["level"] == OK
+        )
+        # 直接判不通過的那種：線路變過、系統現在看不出問題 → 也自動通過
+        if entry.pop("_recheck") and entry["confirmable"] and entry["level"] == OK:
+            entry["auto"] = True
+        if entry["auto"]:
+            entry["state"], entry["reason"] = PASS, ""
         note = entry["ai"] or {}
         entry["ai"] = note.get("text") if note.get("key") == _review_key(entry) else None
 
@@ -851,19 +932,27 @@ async def uplink_overview(
         ),
         "gateways": len(t.seeds),
         "unmarked_gateways": unmarked,
-        "pairs": _upstream_pairs(t),
+        "pairs": pairs,
+        # 判不通過時「應該接到哪一台」的選項
+        "inventory": sorted(
+            (t.label(d) for d in t.in_scope), key=str.lower,
+        ),
     }
 
 
 async def confirm_uplinks(
     session: AsyncSession, maintenance_id: str,
     device_ids: list[int], confirmed: bool, username: str | None,
-    verdict: str = PASS,
+    verdict: str = PASS, expected: list[dict[str, Any]] | None = None,
 ) -> int:
-    """把這幾台設備目前的 Uplink 判成通過 / 不通過（或取消）。回傳更動的台數。
+    """把這幾台設備目前的 UPLINK 判成通過 / 不通過（或取消）。回傳更動的台數。
 
-    這次沒撈到資料的設備不能判 — 沒有東西可以核對；沒有任何 Uplink 的
+    這次沒撈到資料的設備不能判 — 沒有東西可以核對；沒有任何 UPLINK 的
     不能判通過，但可以判不通過。
+
+    expected：判不通過時，每一個埠（或每一組）應該接到哪一台
+    （[{port_channel, local, peer}]，local 是本機的埠，沒給就是整組，peer 是 None = 目前都沒看到正確的鄰居）；
+    只在一次判一台時採用。
     """
     wanted = set(device_ids)
     devices = {
@@ -895,6 +984,22 @@ async def confirm_uplinks(
                 "links": _snapshot(entry["groups"]), "by": username, "at": now,
                 "verdict": FAIL if verdict == FAIL else PASS,
             }
+            if verdict == FAIL and expected and len(wanted) == 1:
+                # 只記「現在接的不是它」的：指定的和現在一樣的埠沒有東西要等
+                current = {
+                    _norm(m["local"]): (m["peer"] or "").lower()
+                    for g in entry["groups"] for m in g["members"]
+                }
+                device.uplink_confirmed["expected"] = [
+                    {
+                        "port_channel": want.get("port_channel") or None,
+                        "peer": (want.get("peer") or "").strip() or None,
+                        **({"local": want["local"]} if want.get("local") else {}),
+                    }
+                    for want in expected
+                    if not want.get("local")
+                    or current.get(_norm(want["local"])) != (want.get("peer") or "").strip().lower()
+                ]
             updated += 1
     if updated:
         await session.commit()
@@ -1079,7 +1184,7 @@ def build_explain_prompt(
                     if m["peer"] else "沒有鄰居"
                 )
                 lines.append(
-                    f"    {_port_only(m['local'])} → {peer}" + ("" if m["up"] else "（沒連上）")
+                    f"    {_port_only(m['local'])} → {peer}" + ("" if m["up"] else "（埠 Down）")
                 )
         lines.append("  系統標出：")
         lines.extend(

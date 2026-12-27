@@ -13,6 +13,10 @@ vi.mock('@/utils/auth', () => ({
   isAuthenticated: ref(true),
   currentUser: ref({ username: 'root', display_name: 'Root', must_change_password: false }),
   isRoot: ref(true),
+  isLoggedIn: ref(true),
+  guestName: ref(''),
+  canWrite: ref(true),
+  setCurrentMaintenance: vi.fn(),
   logout: vi.fn(),
 }))
 vi.mock('@/composables/usePendingUsersBadge', () => ({
@@ -31,7 +35,7 @@ async function mountApp() {
       stubs: {
         'router-link': { template: '<a><slot /></a>' },
         'router-view': true,
-        MealStatus: true, Assistant: true, MeteorShower: true, ToastContainer: true,
+        Assistant: true, MeteorShower: true, ToastContainer: true,
         ChangePassword: { template: '<div data-test="password-stub" :data-forced="String(forced)" />', props: ['forced'] },
         MaintenanceManager: {
           template: '<div data-test="manager-stub" />', emits: ['created', 'changed', 'close'],
@@ -50,7 +54,7 @@ beforeEach(() => {
   currentUser.value = { username: 'root', display_name: 'Root', must_change_password: false }
   globalThis.fetch = vi.fn().mockResolvedValue({ ok: false })
   server = [
-    { id: 'M-1', name: '年度歲修', is_active: false, created_at: '2026-12-01T00:00:00', active_seconds: 0 },
+    { id: 'M-1', name: '年度專案', is_active: false, created_at: '2026-12-01T00:00:00', active_seconds: 0 },
     { id: 'M-2', name: null, is_active: true, created_at: '2026-12-02T00:00:00', active_seconds: 60 },
   ]
   api.get.mockImplementation(async () => ({ data: structuredClone(server) }))
@@ -61,41 +65,23 @@ beforeEach(() => {
   })
 })
 
-describe('App — 歲修', () => {
-  it('warns on every page while the selected maintenance is paused, and root can start it there', async () => {
+describe('App — 專案', () => {
+  it('never shows a paused warning: every maintenance is always running', async () => {
     const wrapper = await mountApp()
-    const banner = wrapper.find('[data-test="paused-banner"]')
-    expect(banner.text()).toContain('這場歲修已暫停')
-
-    await wrapper.find('[data-test="paused-activate"]').trigger('click')
-    await flushPromises()
-    expect(api.patch).toHaveBeenCalledWith('/maintenance/M-1/toggle-active')
     expect(wrapper.find('[data-test="paused-banner"]').exists()).toBe(false)
-  })
-
-  it('shows no warning for an active maintenance, and no button to people who cannot start it', async () => {
-    localStorage.setItem('selectedMaintenanceId', 'M-2')
-    const active = await mountApp()
-    expect(active.find('[data-test="paused-banner"]').exists()).toBe(false)
-
-    isRoot.value = false
-    localStorage.setItem('selectedMaintenanceId', 'M-1')
-    const guest = await mountApp()
-    expect(guest.find('[data-test="paused-banner"]').text()).toContain('要啟用請找管理員')
-    expect(guest.find('[data-test="paused-activate"]').exists()).toBe(false)
+    expect(wrapper.find('select').text()).not.toContain('已暫停')
   })
 
   it('selects a maintenance as soon as it is created', async () => {
     localStorage.setItem('selectedMaintenanceId', 'M-2')
     const wrapper = await mountApp()
-    await wrapper.find('button[title="管理歲修"]').trigger('click')
+    await wrapper.find('button[title="管理專案"]').trigger('click')
     server.unshift({ id: 'NEW', name: null, is_active: false, created_at: '2026-12-20T00:00:00', active_seconds: 0 })
     wrapper.findComponent('[data-test="manager-stub"]').vm.$emit('created', 'NEW')
     await flushPromises()
 
     expect(wrapper.find('select').element.value).toBe('NEW')
     expect(localStorage.getItem('selectedMaintenanceId')).toBe('NEW')
-    expect(wrapper.find('[data-test="paused-banner"]').exists()).toBe(true)
   })
 })
 

@@ -14,7 +14,7 @@
     </div>
 
     <!-- 分頁 -->
-    <div class="flex gap-1 border-b border-slate-700/60">
+    <div class="flex gap-1 border-b border-slate-700">
       <button
         v-for="tab in TABS"
         :key="tab.kind"
@@ -47,7 +47,7 @@
         </select>
       </div>
       <div>
-        <label class="block text-xs text-slate-400 mb-1">歲修</label>
+        <label class="block text-xs text-slate-400 mb-1">專案</label>
         <select v-model="filters.maintenance_id" data-test="filter-maintenance" :class="field">
           <option value="">全部</option>
           <option v-for="m in maintenances" :key="m.id" :value="m.id">{{ m.name && m.name !== m.id ? `${m.id}（${m.name}）` : m.id }}</option>
@@ -57,15 +57,19 @@
         <input v-model="filters.hideLogins" type="checkbox" data-test="hide-logins" class="accent-cyan-500" />
         隱藏登入
       </label>
+      <label v-if="kind === 'operations'" class="flex items-center gap-1.5 pb-2 text-sm text-slate-300 cursor-pointer select-none" title="只列出大家從 Ora 送出的「給開發者建議」">
+        <input v-model="filters.feedbackOnly" type="checkbox" data-test="feedback-only" class="accent-cyan-500" />
+        只看建議
+      </label>
       <div>
         <label class="block text-xs text-slate-400 mb-1">時間</label>
-        <div class="flex rounded-lg overflow-hidden border border-slate-600/40">
+        <div class="seg">
           <button
             v-for="option in DAYS"
             :key="option.value"
             :data-test="`days-${option.value}`"
-            class="px-3 py-1.5 text-sm transition"
-            :class="filters.days === option.value ? 'bg-cyan-600 text-white' : 'bg-slate-900 text-slate-300 hover:bg-slate-700'"
+            class="!py-1.5 !px-3"
+            :class="{ on: filters.days === option.value }"
             @click="filters.days = option.value"
           >{{ option.label }}</button>
         </div>
@@ -78,13 +82,13 @@
         v-for="option in LEVELS"
         :key="option.value"
         :data-test="`level-${option.value || 'all'}`"
-        class="px-3 py-1.5 rounded-lg border text-sm transition"
-        :class="filters.level === option.value ? option.on : 'border-slate-600/40 text-slate-400 hover:text-slate-200'"
+        class="filter-chip"
+        :class="[{ on: filters.level === option.value }, option.tone]"
         @click="filters.level = option.value"
-      >{{ option.label }} {{ option.value ? counts[option.value] ?? 0 : countAll }}</button>
+      >{{ option.label }} <b>{{ option.value ? counts[option.value] ?? 0 : countAll }}</b></button>
     </div>
 
-    <div class="bg-slate-800/50 border border-slate-700/40 rounded-xl overflow-hidden">
+    <div class="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
       <div v-if="error" data-test="load-error" class="p-6 text-center text-sm text-red-200">
         {{ error }}
         <button :class="btn" class="ml-3" @click="load">再試一次</button>
@@ -95,17 +99,17 @@
       </div>
 
       <!-- 操作紀錄 -->
-      <table v-else-if="kind === 'operations'" class="min-w-full text-sm">
-        <thead class="bg-slate-900/60 text-xs text-slate-400 text-left">
+      <table v-else-if="kind === 'operations'" class="tbl min-w-full text-sm">
+        <thead>
           <tr>
             <th class="px-3 py-2 w-40">時間</th>
             <th class="px-3 py-2 w-32">誰</th>
             <th class="px-3 py-2">做了什麼</th>
-            <th class="px-3 py-2 w-40">歲修</th>
+            <th class="px-3 py-2 w-40">專案</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-700/50">
-          <tr v-for="log in logs" :key="log.id" data-test="row" class="hover:bg-slate-700/30">
+          <tr v-for="log in logs" :key="log.id" data-test="row">
             <td class="px-3 py-2 text-slate-400 text-xs whitespace-nowrap">{{ time(log.created_at) }}</td>
             <td class="px-3 py-2 text-slate-200">{{ log.username || '—' }}</td>
             <td class="px-3 py-2" :class="log.level === 'WARNING' ? 'text-amber-200' : 'text-slate-200'">{{ log.summary }}</td>
@@ -115,23 +119,23 @@
       </table>
 
       <!-- 系統訊息 -->
-      <table v-else class="min-w-full text-sm">
-        <thead class="bg-slate-900/60 text-xs text-slate-400 text-left">
+      <table v-else class="tbl min-w-full text-sm">
+        <thead>
           <tr>
             <th class="px-3 py-2 w-40">時間</th>
             <th class="px-3 py-2 w-16">等級</th>
             <th class="px-3 py-2 w-20">來源</th>
             <th class="px-3 py-2">訊息</th>
-            <th class="px-3 py-2 w-32">歲修</th>
+            <th class="px-3 py-2 w-32">專案</th>
             <th class="px-3 py-2 w-16"></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-700/50">
           <template v-for="log in logs" :key="log.id">
-            <tr data-test="row" class="hover:bg-slate-700/30" :class="{ 'cursor-pointer': hasMore(log) }" @click="hasMore(log) && toggle(log.id)">
+            <tr data-test="row" :class="{ 'cursor-pointer': hasMore(log) }" @click="hasMore(log) && toggle(log.id)">
               <td class="px-3 py-2 text-slate-400 text-xs whitespace-nowrap">{{ time(log.created_at) }}</td>
               <td class="px-3 py-2">
-                <span class="px-1.5 py-0.5 rounded text-xs" :class="levelClass(log.level)">{{ LEVEL_LABELS[log.level] || log.level }}</span>
+                <span class="tag" :class="levelClass(log.level)">{{ LEVEL_LABELS[log.level] || log.level }}</span>
               </td>
               <td class="px-3 py-2 text-slate-400 text-xs">{{ SOURCE_LABELS[log.source] || log.source }}</td>
               <td class="px-3 py-2 text-slate-200 break-words">{{ log.summary }}</td>
@@ -140,7 +144,7 @@
                 <span v-if="hasMore(log)" :data-test="`more-${log.id}`">{{ open.has(log.id) ? '收起' : '細節' }}</span>
               </td>
             </tr>
-            <tr v-if="open.has(log.id)" :data-test="`detail-${log.id}`">
+            <tr v-if="open.has(log.id)" class="flat" :data-test="`detail-${log.id}`">
               <td colspan="6" class="px-4 py-3 bg-slate-900/50 text-xs text-slate-300">
                 <p v-if="log.username">當時登入的人：{{ log.username }}</p>
                 <p v-if="log.request_method">請求：{{ log.request_method }} {{ log.request_path }}<template v-if="log.status_code">（{{ log.status_code }}）</template></p>
@@ -167,12 +171,12 @@
       data-test="diag"
       @mousedown.self="showDiag = false"
     >
-      <div class="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl w-full max-w-4xl p-5 flex flex-col" style="max-height: 90vh">
+      <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-4xl p-5 flex flex-col" style="max-height: 90vh">
         <div class="flex items-center gap-3 mb-2">
-          <h3 class="text-lg font-bold text-white">診斷報告</h3>
+          <h3 class="text-lg font-bold text-slate-50">診斷報告</h3>
           <select
             v-model.number="diagHours"
-            class="px-2 py-1 bg-slate-900 border border-slate-600/40 rounded text-sm text-white"
+            class="px-2 py-1 bg-slate-900 border border-slate-600 rounded-lg text-sm text-slate-100"
             data-test="diag-hours"
             @change="loadDiag"
           >
@@ -183,25 +187,25 @@
           </select>
           <span class="text-xs text-slate-400" data-test="diag-size">{{ diagText ? `${diagText.length} 字` : '' }}</span>
           <button
-            class="ml-auto px-4 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white text-sm rounded-lg transition disabled:opacity-40"
+            class="ml-auto btn-primary"
             :disabled="!diagText"
             data-test="diag-copy"
             @click="copyDiag"
           >{{ diagCopied ? '已複製' : '複製全部' }}</button>
           <button
-            class="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition"
+            class="btn-secondary"
             data-test="diag-close"
             @click="showDiag = false"
           >關閉</button>
         </div>
         <p class="text-xs text-slate-400 mb-2">
-          設備名稱、IP、MAC、帳號、歲修名稱、網址和密碼都已換成代號（同一個東西代號相同）。帶走之前請自己再看一遍；發現還有不該出現的字，可以直接在下面改掉再複製。
+          設備名稱、IP、MAC、帳號、專案名稱、網址和密碼都已換成代號（同一個東西代號相同）。帶走之前請自己再看一遍；發現還有不該出現的字，可以直接在下面改掉再複製。
         </p>
         <div v-if="diagError" class="text-sm text-red-300 mb-2" data-test="diag-error">{{ diagError }}</div>
         <textarea
           ref="diagBox"
           v-model="diagText"
-          class="flex-1 w-full min-h-[50vh] px-3 py-2 bg-slate-950 border border-slate-600/40 rounded-lg text-xs text-slate-200 font-mono leading-relaxed focus:outline-none focus:ring-1 focus:ring-cyan-400"
+          class="flex-1 w-full min-h-[50vh] px-3 py-2 bg-slate-950 border border-slate-600 rounded-lg text-xs text-slate-200 font-mono leading-relaxed focus:outline-none focus:ring-1 focus:ring-cyan-400"
           :placeholder="diagLoading ? '整理中…' : ''"
           spellcheck="false"
           data-test="diag-text"
@@ -229,21 +233,21 @@ const DAYS = [
   { value: 0, label: '全部' },
 ]
 const LEVELS = [
-  { value: '', label: '全部', on: 'border-slate-300/60 text-white bg-slate-700/60' },
-  { value: 'ERROR', label: '錯誤', on: 'border-red-500/60 text-red-200 bg-red-500/10' },
-  { value: 'WARNING', label: '警告', on: 'border-amber-500/60 text-amber-200 bg-amber-500/10' },
-  { value: 'INFO', label: '一般', on: 'border-blue-500/60 text-blue-200 bg-blue-500/10' },
+  { value: '', label: '全部', tone: '' },
+  { value: 'ERROR', label: '錯誤', tone: 'bad' },
+  { value: 'WARNING', label: '警告', tone: 'warn' },
+  { value: 'INFO', label: '一般', tone: 'info' },
 ]
 const LEVEL_LABELS = { ERROR: '錯誤', WARNING: '警告', INFO: '一般' }
 const SOURCE_LABELS = { api: '程式', scheduler: '排程', frontend: '瀏覽器', service: '撈取', auth: '登入', system: '系統' }
 const PAGE_SIZE = 50
 const SEARCH_DELAY_MS = 300
 
-const btn = 'px-3 py-1.5 text-sm bg-slate-700/60 text-slate-200 border border-slate-600/40 rounded-lg hover:bg-slate-700 transition disabled:opacity-40 disabled:cursor-not-allowed'
-const field = 'px-3 py-1.5 text-sm bg-slate-900 border border-slate-600/40 rounded-lg text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-cyan-400'
+const btn = 'px-3 py-1.5 text-sm bg-slate-700/60 text-slate-200 border border-slate-600 rounded-lg hover:bg-slate-700 transition disabled:opacity-40 disabled:cursor-not-allowed'
+const field = 'px-3 py-1.5 text-sm bg-slate-900 border border-slate-600 rounded-lg text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-cyan-400'
 
 const kind = ref('operations')
-const filters = reactive({ search: '', username: '', maintenance_id: '', days: 0, level: '', hideLogins: true })
+const filters = reactive({ search: '', username: '', maintenance_id: '', days: 0, level: '', hideLogins: true, feedbackOnly: false })
 const logs = ref([])
 const counts = ref({})
 const users = ref([])
@@ -258,14 +262,10 @@ const open = ref(new Set())
 
 const currentTab = computed(() => TABS.find(tab => tab.kind === kind.value))
 const countAll = computed(() => Object.values(counts.value).reduce((sum, n) => sum + n, 0))
-const filtered = computed(() => !!(filters.search.trim() || filters.username || filters.maintenance_id || filters.days || filters.level))
+const filtered = computed(() => !!(filters.search.trim() || filters.username || filters.maintenance_id || filters.days || filters.level || filters.feedbackOnly))
 
 const time = (iso) => (iso ? dayjs.utc(iso).local().format('YYYY-MM-DD HH:mm:ss') : '—')
-const levelClass = (level) => ({
-  ERROR: 'bg-red-900/50 text-red-300',
-  WARNING: 'bg-amber-900/50 text-amber-300',
-  INFO: 'bg-blue-900/50 text-blue-300',
-}[level] || 'bg-slate-700 text-slate-300')
+const levelClass = (level) => ({ ERROR: 'bad', WARNING: 'warn', INFO: 'info' }[level] || '')
 const hasMore = (log) => !!(log.detail || log.request_method || log.username)
 
 function toggle(id) {
@@ -285,6 +285,7 @@ async function load() {
   if (filters.days) params.days = filters.days
   if (kind.value === 'operations' && filters.username) params.username = filters.username
   if (kind.value === 'operations' && filters.hideLogins) params.hide_logins = true
+  if (kind.value === 'operations' && filters.feedbackOnly) params.feedback_only = true
   if (kind.value === 'system' && filters.level) params.level = filters.level
   try {
     const { data } = await api.get('/system-logs', { params })
@@ -329,7 +330,7 @@ function switchKind(next) {
 }
 
 // 下拉和按鈕一改就查；打字停一下再查
-watch(() => [filters.username, filters.maintenance_id, filters.days, filters.level, filters.hideLogins], fromFirstPage)
+watch(() => [filters.username, filters.maintenance_id, filters.days, filters.level, filters.hideLogins, filters.feedbackOnly], fromFirstPage)
 let typing = null
 watch(() => filters.search, () => {
   clearTimeout(typing)

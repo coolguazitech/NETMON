@@ -15,14 +15,14 @@ from sqlalchemy.exc import OperationalError
 
 logger = logging.getLogger(__name__)
 
-# 同一個歲修同時只拼裝一次，避免兩邊搶同一批資料列造成死結
+# 同一個專案同時只拼裝一次，避免兩邊搶同一批資料列造成死結
 _locks: dict[str, asyncio.Lock] = {}
 
 
 async def assemble_clients(
     maintenance_id: str, snapshot: bool = False,
 ) -> dict[str, int]:
-    """重新拼裝一個歲修的 Client 紀錄並同步案件。
+    """重新拼裝一個專案的 Client 紀錄並同步案件。
 
     snapshot=True：一次撈取剛結束，每個 Client 都留下一筆快照。
     """

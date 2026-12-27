@@ -4,17 +4,37 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from app.services.case_service import change_verdict
+import pytest
+
+from app.services.case_service import (
+    VERDICT_FAIL,
+    VERDICT_MOVED,
+    VERDICT_OK,
+    VERDICT_PENDING,
+    change_verdict,
+    fail_reasons,
+)
 from app.services.client_timeline import (
-    STATUS_CHANGED,
-    STATUS_LOST,
+    FILTERS,
+    STATUS_FAIL,
     STATUS_OK,
-    STATUS_PING_FAIL,
-    STATUS_UNSEEN,
+    STATUS_ORDER,
+    STATUS_PENDING,
+    Analysis,
     analyze,
     cells,
     status_of,
 )
+
+
+def stored(result: Analysis, ever_ok: bool = True) -> dict[str, Any]:
+    """存進 Case 的旗標：比對結果，加上「以前有沒有 Ping 通過」。"""
+    return {**result.flags(), "_ever_ok": ever_ok}
+
+
+def status(result: Analysis, ping: bool | None = True, ever_ok: bool = True) -> str:
+    """和清單同一套判定：存下來的旗標加上現在的 Ping。"""
+    return status_of(stored(result, ever_ok), ping)
 
 
 def snap(location: str = "located", **values: Any) -> SimpleNamespace:
@@ -36,33 +56,40 @@ def gone() -> SimpleNamespace:
 
 def test_identical_snapshots_are_fine() -> None:
     result = analyze([snap(), snap(), snap()], ping=True)
-    assert result.status == STATUS_OK
-    assert change_verdict(result.flags()) == "ok"
+    assert status(result) == STATUS_OK
+    assert change_verdict(result.flags(), True) == "ok"
 
 
 def test_ping_failure_outranks_everything() -> None:
+    """以前 Ping 得到、現在不通：不通過，指標變不變都一樣。"""
     result = analyze([snap(), snap(speed="100M")], ping=False)
-    assert result.status == STATUS_PING_FAIL
-    assert change_verdict(result.flags()) == "fail"
+    assert status(result, False) == STATUS_FAIL
+    assert change_verdict(stored(result), False) == "fail"
+    assert fail_reasons(stored(result), False) == {"ping", "speed"}
 
 
-def test_no_ping_result_is_not_a_failure() -> None:
-    assert analyze([snap(), snap()], ping=None).status == STATUS_OK
+def test_no_ping_result_fails_only_a_client_that_answered_before() -> None:
+    """通過要「現在 Ping 得到」：沒有結果時，以前通過的不通過，沒通過的待確認。"""
+    result = analyze([snap(), snap()], ping=None)
+    assert status(result, None) == STATUS_FAIL
+    assert status(result, None, ever_ok=False) == STATUS_PENDING
+    assert fail_reasons(result.flags(), None) == {"ping"}
 
 
 def test_a_gap_in_the_middle_is_not_a_change() -> None:
     """中間一次沒採集到：不算變化，只是那一格沒有資料。"""
     history = [snap(), snap(speed=None, duplex=None), snap()]
     result = analyze(history, ping=True)
-    assert result.status == STATUS_OK
+    assert status(result) == STATUS_OK
     assert [c["state"] for c in cells(history, "speed")] == ["value", "none", "value"]
 
 
 def test_values_are_compared_across_a_gap() -> None:
     history = [snap(), snap(speed=None), snap(speed="100M")]
     result = analyze(history, ping=True)
-    assert result.status == STATUS_CHANGED
+    assert status(result) == STATUS_PENDING
     assert result.changed == ["speed"]
+    assert fail_reasons(result.flags(), True) == {"speed"}
     assert [c["state"] for c in cells(history, "speed")] == ["value", "none", "changed"]
 
 
@@ -71,23 +98,24 @@ def test_changing_and_changing_back_passes_but_stays_visible() -> None:
     history = [snap(), snap(vlan_id=200), snap()]
     result = analyze(history, ping=True)
     assert result.changed == [] and result.flapped
-    assert result.status == STATUS_OK
-    assert change_verdict(result.flags()) == "ok"
+    assert status(result) == STATUS_OK
+    assert change_verdict(result.flags(), True) == "ok"
     assert [c["state"] for c in cells(history, "vlan_id")] == [
         "value", "changed", "changed",
     ]
 
 
 def test_the_same_speed_written_differently_is_not_a_change() -> None:
-    assert analyze([snap(speed="1G"), snap(speed="1000M")], ping=True).status == STATUS_OK
+    assert status(analyze([snap(speed="1G"), snap(speed="1000M")], ping=True)) == STATUS_OK
 
 
 def test_data_that_was_there_and_is_gone_in_the_latest_snapshot_counts() -> None:
     history = [snap(), snap(), snap(acl_rules_applied=None)]
     result = analyze(history, ping=True)
-    assert result.status == STATUS_LOST
+    assert status(result) == STATUS_PENDING
     assert result.lost == ["acl_rules_applied"]
-    assert change_verdict(result.flags()) == "fail"
+    assert change_verdict(result.flags(), True) == "pending"
+    assert fail_reasons(result.flags(), True) == {"acl_rules_applied"}
     assert [c["state"] for c in cells(history, "acl_rules_applied")] == [
         "value", "value", "lost",
     ]
@@ -95,54 +123,64 @@ def test_data_that_was_there_and_is_gone_in_the_latest_snapshot_counts() -> None
 
 def test_something_never_collected_is_not_lost() -> None:
     history = [snap(acl_rules_applied=None), snap(acl_rules_applied=None)]
-    assert analyze(history, ping=True).status == STATUS_OK
+    assert status(analyze(history, ping=True)) == STATUS_OK
     assert [c["state"] for c in cells(history, "acl_rules_applied")] == ["none", "none"]
 
 
 def test_first_value_after_nothing_is_not_a_change() -> None:
     history = [snap(acl_rules_applied=None), snap()]
-    assert analyze(history, ping=True).status == STATUS_OK
+    assert status(analyze(history, ping=True)) == STATUS_OK
 
 
 def test_a_client_that_disappeared_is_reported_once_not_per_indicator() -> None:
     result = analyze([snap(), gone(), gone()], ping=None)
     assert result.missing and result.lost == []
-    assert result.status == STATUS_LOST
-    assert change_verdict(result.flags()) == "fail"
+    assert result.flags()["missing"] is True
+    # 消失是位置的事，只標出來：通不通過只看 Ping
+    assert fail_reasons(result.flags(), True) == set()
+    assert status(result, True) == STATUS_OK
+    assert status(result, None) == STATUS_FAIL
+    assert status(result, None, ever_ok=False) == STATUS_PENDING
+    assert fail_reasons(result.flags(), None) == {"ping"}
 
 
-def test_missing_from_one_collection_only_waits_for_the_next_one() -> None:
-    """只有最新一次沒看到：先不判不通過，下一次還是沒有才算消失。"""
+def test_missing_from_one_collection_only_is_not_called_gone() -> None:
+    """只有最新一次沒看到：還不算消失（下一次還是沒有才算），也不影響判定。"""
     result = analyze([snap(), snap(), gone()], ping=None)
     assert result.unseen and not result.missing and result.lost == []
-    assert result.status == STATUS_UNSEEN
-    assert change_verdict(result.flags()) == "pending"
-    assert status_of(result.flags(), None) == STATUS_UNSEEN
+    assert result.flags()["_unseen"] is True
+    assert status(result, True) == STATUS_OK
+    assert fail_reasons(result.flags(), True) == set()
+    assert status(result, None) == STATUS_FAIL
+    assert fail_reasons(result.flags(), None) == {"ping"}
 
-    back = analyze([snap(), gone(), snap()], ping=None)
-    assert back.status == STATUS_OK and not back.unseen
+    back = analyze([snap(), gone(), snap()], ping=True)
+    assert status(back) == STATUS_OK and not back.unseen
 
 
-def test_a_client_that_never_answered_ping_does_not_fail_for_it() -> None:
-    """第一次就不通的，現在不通不算歲修造成的。"""
+def test_a_client_that_never_answered_ping_is_pending_not_failed() -> None:
+    """第一次就不通的，現在不通：不是這次造成的，待確認。"""
     result = analyze([snap(), snap()], ping=False, first_ping=False)
-    assert result.status == STATUS_OK and result.ping_was_down
-    assert change_verdict(result.flags()) == "ok"
-    assert status_of(result.flags(), False) == STATUS_OK
+    assert result.ping_was_down and not result.ping_fail
+    assert status(result, False, ever_ok=False) == STATUS_PENDING
+    assert change_verdict(stored(result, False), False) == "pending"
+    assert fail_reasons(stored(result, False), False) == {"ping"}
 
     broke = analyze([snap(), snap()], ping=False, first_ping=True)
-    assert broke.status == STATUS_PING_FAIL
-    assert change_verdict(broke.flags()) == "fail"
+    assert broke.ping_fail and not broke.ping_was_down
+    assert status(broke, False) == STATUS_FAIL
+    assert change_verdict(stored(broke), False) == "fail"
 
+    # 還沒有記下第一次的結果：沒看過它通，一樣待確認
     unknown = analyze([snap(), snap()], ping=False, first_ping=None)
-    assert unknown.status == STATUS_PING_FAIL
+    assert status(unknown, False, ever_ok=False) == STATUS_PENDING
 
 
 def test_a_client_that_showed_up_later_is_marked_new_without_failing() -> None:
     result = analyze([snap(), snap()], ping=True, new=True)
-    assert result.new and result.status == STATUS_OK
+    assert result.new and status(result) == STATUS_OK
     assert result.flags()["_new"] is True
-    assert change_verdict(result.flags()) == "ok"
+    assert change_verdict(result.flags(), True) == "ok"
 
 
 def test_only_moving_passes_as_moved() -> None:
@@ -150,20 +188,37 @@ def test_only_moving_passes_as_moved() -> None:
         [snap(), snap(switch_hostname="SW-B", interface_name="GE1/0/9")], ping=True,
     )
     # 設備常常整台換掉：換了位置不算問題，清單上是正常，只在明細看得到換過
-    assert result.status == STATUS_OK and result.changed
-    assert change_verdict(result.flags()) == "moved"
+    assert status(result) == STATUS_OK and result.changed
+    assert change_verdict(result.flags(), True) == "moved"
 
 
-def test_uncertain_location_is_pending_not_a_pass_and_not_a_failure() -> None:
+def test_uncertain_location_is_only_shown() -> None:
     unsure = snap(
         "uncertain", switch_hostname=None, interface_name=None, vlan_id=None,
         link_status=None, speed=None, duplex=None, acl_rules_applied=None,
     )
     result = analyze([snap(), unsure], ping=True)
-    # 清單和驗收說的要一樣：接在哪都認不出來，指標沒得核對，先不判
-    assert result.status == STATUS_UNSEEN and result.uncertain
+    # 接在哪認不出來是位置的事：只標出來，底下沒有值的指標也不算沒了
+    assert result.uncertain and result.flags()["_uncertain"] is True
+    assert result.lost == [] and result.differs == []
+    assert status(result) == STATUS_OK
+    assert change_verdict(result.flags(), True) == "ok"
+    assert fail_reasons(result.flags(), True) == set()
+    assert status(result, False) == STATUS_FAIL
+    assert status(result, False, ever_ok=False) == STATUS_PENDING
+
+
+def test_a_client_outside_these_devices_is_only_shown() -> None:
+    away = snap(
+        "outside", link_status=None, speed=None, duplex=None, acl_rules_applied=None,
+    )
+    result = analyze([snap(), away], ping=True)
+    assert result.outside and result.flags()["outside"] is True
     assert result.lost == []
-    assert change_verdict(result.flags()) == "pending"
+    assert status(result) == STATUS_OK
+    assert fail_reasons(result.flags(), True) == set()
+    assert status(result, False) == STATUS_FAIL
+    assert status(result, False, ever_ok=False) == STATUS_PENDING
 
 
 def _latest(not_collected: list[str], **values: Any) -> SimpleNamespace:
@@ -172,16 +227,27 @@ def _latest(not_collected: list[str], **values: Any) -> SimpleNamespace:
     return record
 
 
-def test_an_item_that_was_not_collected_this_round_is_not_a_failure() -> None:
+def test_an_item_that_was_not_collected_this_round_is_not_lost() -> None:
     blank = _latest(["interface"], link_status=None, speed=None, duplex=None)
     result = analyze([snap(), blank], ping=True)
-    assert result.lost == []
+    assert result.lost == [] and result.differs == []
     assert result.not_collected == ["link_status", "speed", "duplex"]
-    assert result.status == STATUS_UNSEEN
-    assert change_verdict(result.flags()) == "pending"
-    # 同一輪裡真的變了的仍然算不通過
+    assert not any(result.flags()[a] for a in ("link_status", "speed", "duplex"))
+
+
+def test_an_item_that_was_not_collected_this_round_is_pending() -> None:
+    """介面狀態 / ACL 這次沒撈到：指標沒得比，Ping 得到也只能待確認。"""
+    blank = _latest(["interface"], link_status=None, speed=None, duplex=None)
+    result = analyze([snap(), blank], ping=True)
+    # 原因是「這次沒撈到」，不是那幾個指標變了
+    assert fail_reasons(result.flags(), True) == {"not_collected"}
+    assert change_verdict(result.flags(), True) == "pending"
+    assert status(result) == STATUS_PENDING
+    # 同一輪裡真的變了的，原因裡也有那個指標
     changed = _latest(["acl"], acl_rules_applied=None, vlan_id=200)
-    assert change_verdict(analyze([snap(), changed], ping=True).flags()) == "fail"
+    flags = analyze([snap(), changed], ping=True).flags()
+    assert change_verdict(flags, True) == "pending"
+    assert fail_reasons(flags, True) == {"not_collected", "vlan_id"}
 
 
 def test_a_client_is_not_gone_while_some_mac_table_was_not_collected() -> None:
@@ -189,19 +255,24 @@ def test_a_client_is_not_gone_while_some_mac_table_was_not_collected() -> None:
     hidden.parsed_data = {"location": "missing", "not_collected": ["mac"]}
     result = analyze([snap(), gone(), hidden], ping=True)
     assert not result.missing and result.unseen
-    assert change_verdict(result.flags()) == "pending"
+    # MAC 表沒撈到是位置的事：不算
+    assert result.not_collected == []
+    assert change_verdict(result.flags(), True) == "ok"
+    assert fail_reasons(result.flags(), True) == set()
 
 
 def test_a_value_the_device_does_not_report_is_not_a_change() -> None:
     # 換到不回報雙工的介面：介面讀到了，只是沒有這個值
     for value in ("unknown", None):
         result = analyze([snap(), snap(duplex=value)], ping=True)
-        assert result.status == STATUS_OK, value
+        assert status(result) == STATUS_OK, value
     # 整個介面都沒資料才算突然沒資料
     result = analyze(
         [snap(), snap(link_status=None, speed=None, duplex=None)], ping=True,
     )
-    assert result.status == STATUS_LOST
+    assert status(result) == STATUS_PENDING
+    assert result.lost == ["link_status", "speed", "duplex"]
+    assert fail_reasons(result.flags(), True) == {"link_status", "speed", "duplex"}
 
 
 def test_a_mac_learned_in_two_vlans_is_not_a_vlan_change() -> None:
@@ -209,8 +280,8 @@ def test_a_mac_learned_in_two_vlans_is_not_a_vlan_change() -> None:
     both.parsed_data = {"location": "located", "vlans": [10, 20]}
     voice = snap(vlan_id=20)
     voice.parsed_data = {"location": "located", "vlans": [20]}
-    assert analyze([both, voice], ping=True).status == STATUS_OK
-    assert analyze([both, snap(vlan_id=30)], ping=True).status == STATUS_CHANGED
+    assert status(analyze([both, voice], ping=True)) == STATUS_OK
+    assert status(analyze([both, snap(vlan_id=30)], ping=True)) == STATUS_PENDING
 
 
 def test_snapshots_before_the_client_existed_are_marked_absent() -> None:
@@ -221,10 +292,15 @@ def test_snapshots_before_the_client_existed_are_marked_absent() -> None:
 
 def test_stored_flags_give_the_same_status_with_the_current_ping() -> None:
     flags = analyze([snap(), snap(speed="100M")], ping=True).flags()
-    assert status_of(flags, True) == STATUS_CHANGED
-    assert status_of(flags, False) == STATUS_PING_FAIL
-    assert status_of({}, None) == STATUS_OK
-    assert status_of(None, None) == STATUS_OK
+    assert status_of(flags, True) == STATUS_PENDING
+    assert status_of(flags, False) == STATUS_PENDING
+    assert status_of({**flags, "_ever_ok": True}, True) == STATUS_PENDING
+    assert status_of({**flags, "_ever_ok": True}, False) == STATUS_FAIL
+    # 沒有任何旗標：沒看過它通，現在通就通過，不通就待確認
+    assert status_of({}, True) == STATUS_OK
+    assert status_of(None, True) == STATUS_OK
+    assert status_of({}, None) == STATUS_PENDING
+    assert status_of(None, False) == STATUS_PENDING
 
 
 def test_a_dead_mac_table_only_holds_the_verdict_for_a_few_rounds() -> None:
@@ -236,24 +312,29 @@ def test_a_dead_mac_table_only_holds_the_verdict_for_a_few_rounds() -> None:
     waiting = analyze([snap(), hidden(), hidden()], ping=True)
     assert waiting.unseen and not waiting.missing
     given_up = analyze([snap(), hidden(), hidden(), hidden()], ping=True)
-    assert given_up.missing
-    assert change_verdict(given_up.flags()) == "fail"
+    assert given_up.missing and given_up.flags()["missing"] is True
+    # 算成消失了，但消失只標出來
+    assert change_verdict(given_up.flags(), True) == "ok"
+    assert fail_reasons(given_up.flags(), True) == set()
 
 
-def test_losing_the_ping_result_of_a_client_that_answered_is_pending() -> None:
+def test_losing_the_ping_result_of_a_client_that_answered_is_a_failure() -> None:
     result = analyze([snap(), snap()], ping=None, first_ping=True)
-    assert result.status == STATUS_UNSEEN
-    assert change_verdict(result.flags()) == "pending"
-    assert status_of(result.flags(), None) == STATUS_UNSEEN
-    # 本來就沒有 Ping 結果的不受影響
-    assert analyze([snap(), snap()], ping=None, first_ping=None).status == STATUS_OK
+    assert result.ping_unknown
+    assert change_verdict(stored(result), None) == "fail"
+    assert status(result, None) == STATUS_FAIL
+    # 本來就沒有 Ping 結果的（例如沒有 IP）：沒看過它通，待確認
+    never = analyze([snap(), snap()], ping=None, first_ping=None)
+    assert not never.ping_unknown
+    assert status(never, None, ever_ok=False) == STATUS_PENDING
 
 
-def test_a_changed_indicator_still_fails_when_the_client_is_not_seen_once() -> None:
+def test_a_changed_indicator_still_counts_when_the_client_is_not_seen_once() -> None:
     result = analyze([snap(), snap(vlan_id=200), gone()], ping=True)
-    assert change_verdict(result.flags()) == "fail"
-    assert result.status == STATUS_CHANGED
-    assert status_of(result.flags(), True) == STATUS_CHANGED
+    assert result.unseen
+    assert change_verdict(result.flags(), True) == "pending"
+    assert status_of(result.flags(), True) == STATUS_PENDING
+    assert fail_reasons(result.flags(), True) == {"vlan_id"}
 
 
 def test_the_baseline_is_remembered_once_and_then_used() -> None:
@@ -268,4 +349,164 @@ def test_the_baseline_is_remembered_once_and_then_used() -> None:
     kept = analyze(later, ping=True, baseline=first.learned)
     assert kept.differs == ["acl_rules_applied"]
     assert kept.learned == {}
-    assert change_verdict(kept.flags()) == "fail"
+    assert change_verdict(kept.flags(), True) == "pending"
+
+
+# ── 通過 / 待確認 / 不通過 ────────────────────────────────────────
+
+
+def test_there_are_three_statuses_and_four_filters() -> None:
+    assert (STATUS_FAIL, STATUS_PENDING, STATUS_OK) == ("fail", "pending", "ok")
+    assert STATUS_ORDER == ("fail", "pending", "ok")
+    assert FILTERS == ("fail", "pending", "ok", "ignored")
+
+
+@pytest.mark.parametrize(
+    ("ping", "history", "ever_ok", "verdict", "shown"),
+    [
+        # Ping 得到 + 指標和基準一樣 → 通過
+        (True, "same", True, VERDICT_OK, STATUS_OK),
+        (True, "same", False, VERDICT_OK, STATUS_OK),
+        # Ping 得到 + 指標不一樣 → 待確認
+        (True, "changed", True, VERDICT_PENDING, STATUS_PENDING),
+        (True, "changed", False, VERDICT_PENDING, STATUS_PENDING),
+        # Ping 不到 + 以前通過 → 不通過
+        (False, "same", True, VERDICT_FAIL, STATUS_FAIL),
+        (False, "changed", True, VERDICT_FAIL, STATUS_FAIL),
+        (None, "same", True, VERDICT_FAIL, STATUS_FAIL),
+        # Ping 不到 + 從來沒通過 → 待確認
+        (False, "same", False, VERDICT_PENDING, STATUS_PENDING),
+        (False, "changed", False, VERDICT_PENDING, STATUS_PENDING),
+        (None, "same", False, VERDICT_PENDING, STATUS_PENDING),
+    ],
+)
+def test_the_four_way_rule(ping, history, ever_ok, verdict, shown) -> None:
+    snapshots = [snap(), snap()] if history == "same" else [snap(), snap(vlan_id=200)]
+    flags = stored(analyze(snapshots, ping=ping, first_ping=ever_ok), ever_ok)
+    assert change_verdict(flags, ping) == verdict
+    assert status_of(flags, ping) == shown
+
+
+def _nowhere(location: str) -> SimpleNamespace:
+    return snap(
+        location, switch_hostname=None, interface_name=None, vlan_id=None,
+        link_status=None, speed=None, duplex=None, acl_rules_applied=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("history", "flag"),
+    [
+        ([snap(), gone(), gone()], "missing"),
+        ([snap(), snap(), gone()], "_unseen"),
+        ([snap(), _nowhere("uncertain")], "_uncertain"),
+        ([snap(), _nowhere("outside")], "outside"),
+    ],
+)
+def test_location_problems_are_shown_but_never_change_the_verdict(history, flag) -> None:
+    """消失、這次沒看到、位置不確定、不在這批設備底下：和沒事的判定一模一樣。"""
+    plain = [snap(), snap()]
+    for ping, ever_ok in (
+        (True, True), (True, False), (False, True), (False, False), (None, True), (None, False),
+    ):
+        flags = stored(analyze(history, ping=ping, first_ping=ever_ok), ever_ok)
+        assert flags[flag] is True
+        expected = stored(analyze(plain, ping=ping, first_ping=ever_ok), ever_ok)
+        assert change_verdict(flags, ping) == change_verdict(expected, ping), (ping, ever_ok)
+        assert fail_reasons(flags, ping) == fail_reasons(expected, ping)
+    assert change_verdict(stored(analyze(history, ping=True)), True) == VERDICT_OK
+
+
+def test_passing_needs_a_live_ping_and_no_reason_left() -> None:
+    clean = analyze([snap(), snap()], ping=True).flags()
+    assert fail_reasons(clean, True) == set()
+    assert change_verdict(clean, True) == VERDICT_OK
+    # Ping 不通、沒有結果都是原因；沒給 Ping 就當成沒有結果
+    assert fail_reasons(clean, False) == {"ping"}
+    assert fail_reasons(clean, None) == {"ping"}
+    assert fail_reasons(None, None) == {"ping"}
+    assert change_verdict(clean, None) == VERDICT_PENDING
+    assert change_verdict(clean) == VERDICT_PENDING
+    assert change_verdict({**clean, "_ever_ok": True}, None) == VERDICT_FAIL
+    assert change_verdict({**clean, "_ever_ok": True}) == VERDICT_FAIL
+
+
+def test_the_stored_ping_flag_is_ignored_in_favour_of_the_live_ping() -> None:
+    """存下來的 ping_reachable 是上一次撈取時的：之後 Ping 通了就不算。"""
+    stale = stored(analyze([snap(), snap()], ping=False, first_ping=True))
+    assert stale["ping_reachable"] is True
+    assert fail_reasons(stale, True) == set()
+    assert change_verdict(stale, True) == VERDICT_OK
+
+
+def test_a_location_only_change_is_moved_and_never_a_reason() -> None:
+    moved = analyze(
+        [snap(), snap(switch_hostname="SW-B", interface_name="GE1/0/9")], ping=True,
+    ).flags()
+    assert moved["switch_hostname"] and moved["interface_name"]
+    assert fail_reasons(moved, True) == set()
+    assert change_verdict(moved, True) == VERDICT_MOVED
+    # 換了位置又 Ping 不通：原因只有 Ping，結果看以前通不通過
+    assert fail_reasons(moved, False) == {"ping"}
+    assert change_verdict({**moved, "_ever_ok": True}, False) == VERDICT_FAIL
+    assert change_verdict(moved, False) == VERDICT_PENDING
+
+
+def test_the_verdict_is_always_one_of_the_four() -> None:
+    histories = [
+        [snap(), snap()],
+        [snap(), snap(vlan_id=200)],
+        [snap(), snap(), gone()],
+        [snap(), gone(), gone()],
+        [snap(), _latest(["interface"], link_status=None, speed=None, duplex=None)],
+    ]
+    for history in histories:
+        for ping in (True, False, None):
+            for first in (True, False, None):
+                flags = stored(analyze(history, ping=ping, first_ping=first), first is True)
+                assert change_verdict(flags, ping) in (
+                    VERDICT_OK, VERDICT_MOVED, VERDICT_PENDING, VERDICT_FAIL,
+                )
+                assert status_of(flags, ping) in STATUS_ORDER
+                # 現在 Ping 得到的永遠不會是不通過
+                if ping is True:
+                    assert status_of(flags, ping) != STATUS_FAIL
+
+
+def test_reasons_the_owner_accepted_no_longer_count() -> None:
+    flags = stored(analyze([snap(), snap(vlan_id=200), gone()], ping=False))
+    assert fail_reasons(flags, False) == {"ping", "vlan_id"}
+    assert status_of(flags, False) == STATUS_FAIL
+    # 只接受了其中一個：剩下的那個仍然要看
+    flags["_accepted"] = {"by": "owner", "at": None, "allow": ["ping"]}
+    assert fail_reasons(flags, False) == {"vlan_id"}
+    assert status_of(flags, False) == STATUS_PENDING
+    flags["_accepted"] = {"by": "owner", "at": None, "allow": ["ping", "vlan_id"]}
+    assert fail_reasons(flags, False) == set()
+    assert status_of(flags, False) == STATUS_OK
+    # 接受之後才冒出來的原因照樣算
+    flags["speed"] = True
+    assert fail_reasons(flags, False) == {"speed"}
+    assert status_of(flags, False) == STATUS_PENDING
+    # 格式不對的當作沒有接受過
+    flags["_accepted"] = "yes"
+    assert fail_reasons(flags, False) == {"ping", "vlan_id", "speed"}
+    assert status_of(flags, False) == STATUS_FAIL
+
+
+def test_accepting_a_pending_client_passes_it() -> None:
+    # 從來沒通過、現在也不通：待確認；接受了 Ping 就通過
+    never = stored(analyze([snap(), snap()], ping=False, first_ping=False), False)
+    assert status_of(never, False) == STATUS_PENDING
+    never["_accepted"] = {"by": "owner", "at": None, "allow": ["ping"]}
+    assert status_of(never, False) == STATUS_OK
+    # 這次沒撈到介面狀態：待確認；接受了就通過
+    unread = {"_not_collected": ["interface"], "_ever_ok": True}
+    assert status_of(unread, True) == STATUS_PENDING
+    unread["_accepted"] = {"by": "owner", "at": None, "allow": ["not_collected"]}
+    assert status_of(unread, True) == STATUS_OK
+
+
+def test_accepting_with_a_changed_location_still_reads_as_moved() -> None:
+    flags = {"switch_hostname": True, "_accepted": {"allow": ["ping"]}}
+    assert change_verdict(flags, False) == VERDICT_MOVED

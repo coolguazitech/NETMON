@@ -172,15 +172,19 @@ class TestListSwitches:
 
     @pytest.mark.asyncio
     async def test_list_switches_no_auth(self):
-        """Without auth, the endpoint should return 401 (no credentials)."""
-        app = _create_app()
+        """Without a token the caller is a guest, and guests can read."""
+        session = _make_mock_session()
+        result_mock = MagicMock()
+        result_mock.scalars.return_value.all.return_value = []
+        session.execute = AsyncMock(return_value=result_mock)
+
+        app = _create_app(session_override=session)
         transport = ASGITransport(app=app)
 
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/switches")
 
-        # HTTPBearer returns 401 when no Authorization header is present
-        assert resp.status_code == 401
+        assert resp.status_code == 200
 
     @pytest.mark.asyncio
     async def test_list_switches_serialization(self, root_user):
@@ -650,12 +654,11 @@ class TestDeleteSwitch:
 
     @pytest.mark.asyncio
     async def test_delete_switch_no_auth(self):
-        """Without auth, delete should return 401 (no credentials)."""
-        app = _create_app()
+        """Without a token the caller is a guest, and guests cannot delete."""
+        app = _create_app(session_override=_make_mock_session())
         transport = ASGITransport(app=app)
 
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.delete("/switches/1")
 
-        # HTTPBearer returns 401 when no Authorization header is present
-        assert resp.status_code == 401
+        assert resp.status_code == 403

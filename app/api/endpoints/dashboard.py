@@ -7,14 +7,14 @@ from __future__ import annotations
 
 from typing import Any, Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.base import get_async_session
 from app.db.models import Device
-from app.services import acceptance
+from app.services import acceptance, history
 from app.api.endpoints.auth import check_maintenance_access, get_current_user, require_write
 
 router = APIRouter()  # 不要在這裡設置 prefix
@@ -62,6 +62,21 @@ async def get_maintenance_summary(
     return await acceptance.dashboard_summary(session, maintenance_id)
 
 
+@router.get("/maintenance/{maintenance_id}/history")
+async def get_maintenance_history(
+    maintenance_id: str,
+    user: Annotated[dict[str, Any], Depends(get_current_user)],
+    hours: Annotated[int, Query(ge=0, le=24 * 365)] = 6,
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, Any]:
+    """這段時間的驗收統計（趨勢圖用）。hours = 0 是全部。"""
+    check_maintenance_access(user, maintenance_id)
+    return {
+        "points": await history.points(session, maintenance_id, hours),
+        "interval_seconds": history.RECORD_SECONDS,
+    }
+
+
 @router.get("/maintenance/{maintenance_id}/indicator/{indicator_type}/details")
 async def get_indicator_details(
     maintenance_id: str,
@@ -69,7 +84,7 @@ async def get_indicator_details(
     user: Annotated[dict[str, Any], Depends(get_current_user)],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """單一驗收項目的明細：不通過、待判定、以及被忽略的項目。"""
+    """單一驗收項目的明細：每台設備的結果（不通過、待確認、被略過的，以及通過的）。"""
     check_maintenance_access(user, maintenance_id)
     report = await acceptance.evaluate(session, maintenance_id)
     check = report["checks"].get(indicator_type)
@@ -81,6 +96,7 @@ async def get_indicator_details(
         **{k: v for k, v in check.items() if k not in ("items", "passed")},
         # failures 沿用舊欄位名稱；每一列的 state 是 fail 或 pending
         "failures": check["items"],
+        "passed": sorted(check["passed"], key=lambda u: u["device"].lower()),
     }
 
 

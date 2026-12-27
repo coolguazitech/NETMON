@@ -1,4 +1,4 @@
-"""Login, tokens, passwords and guest registration, against a real (SQLite) database."""
+"""Login, tokens, passwords and guests (no account), against a real (SQLite) database."""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.endpoints import auth as auth_api
@@ -35,7 +34,7 @@ class Env:
         self.logs: list[str] = []
 
     async def user(
-        self, username: str, role: UserRole = UserRole.GUEST, *, password: str = PASSWORD,
+        self, username: str, role: UserRole = UserRole.PM, *, password: str = PASSWORD,
         active: bool = True, maintenance_id: str | None = MID,
     ) -> int:
         async with self.factory() as s:
@@ -79,7 +78,7 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     app.include_router(users_api.router)
     app.dependency_overrides[get_async_session] = session_dep
     async with factory() as s:
-        s.add(MaintenanceConfig(maintenance_id=MID, name="年度歲修", is_active=True))
+        s.add(MaintenanceConfig(maintenance_id=MID, name="年度專案", is_active=True))
         s.add(MaintenanceConfig(maintenance_id="PAUSED", is_active=False))
         await s.commit()
 
@@ -120,7 +119,7 @@ async def test_wrong_logins_say_the_same_thing_and_do_not_log_what_was_typed(env
 
     assert (wrong.status_code, wrong.json()["detail"]) == (401, "帳號或密碼錯誤")
     assert (nobody.status_code, nobody.json()["detail"]) == (401, "帳號或密碼錯誤")
-    assert (inactive.status_code, inactive.json()["detail"]) == (401, "帳號尚未啟用，請聯繫管理員")
+    assert (inactive.status_code, inactive.json()["detail"]) == (401, "帳號已停用，請聯繫 root")
     assert len(env.logs) == 3 and all(line.startswith("登入失敗（來源") for line in env.logs)
     assert not any("MySecretPw!" in line or "amy" in line for line in env.logs)
 
@@ -205,21 +204,24 @@ async def test_role_and_maintenance_changes_apply_to_tokens_already_handed_out(e
     headers = await env.login("amy")
     assert (await env.http.get("/users", headers=headers)).status_code == 200
 
-    await env.change(amy, role=UserRole.GUEST, maintenance_id="OTHER")
+    await env.change(amy, role=UserRole.PM, maintenance_id="OTHER")
     assert (await env.http.get("/users", headers=headers)).status_code == 403
     user = await AuthService.current_user(headers["Authorization"].split()[1])
-    assert (user["role"], user["maintenance_id"], user["is_root"]) == ("GUEST", "OTHER", False)
-    with pytest.raises(HTTPException):
-        check_maintenance_access(user, MID)
-    check_maintenance_access(user, "OTHER")
+    assert (user["role"], user["maintenance_id"], user["is_root"]) == ("PM", "OTHER", False)
+    writing = {**user, "_writing": True}
+    with pytest.raises(HTTPException) as refused:
+        check_maintenance_access(writing, MID)
+    assert (refused.value.status_code, refused.value.detail) == (403, "您只能修改自己的專案")
+    check_maintenance_access(writing, "OTHER")
+    check_maintenance_access(user, MID)  # 看：誰都可以
 
 
 async def test_garbage_and_foreign_tokens_are_refused(env: Env, monkeypatch) -> None:
     await env.user("amy")
     headers = await env.login("amy")
-    assert (await env.http.get("/auth/me")).status_code in (401, 403)
+    # 帶了憑證但不能用：不會被當成訪客放行
     bad = await env.http.get("/auth/me", headers={"Authorization": "Bearer nonsense"})
-    assert bad.status_code == 401
+    assert (bad.status_code, bad.json()["detail"]) == (401, "登入已失效，請重新登入")
     monkeypatch.setattr(settings, "jwt_secret", "y" * 40)  # 用別的密鑰簽的
     assert (await env.http.get("/auth/me", headers=headers)).status_code == 401
 
@@ -265,47 +267,41 @@ async def test_a_password_reset_by_root_logs_the_person_out(env: Env) -> None:
     await env.login("amy", "reset-by-root")
 
 
-# ── 訪客註冊 ─────────────────────────────────────────────────────
+# ── 訪客 ─────────────────────────────────────────────────────────
 
 
 async def test_only_active_maintenances_are_shown_to_people_who_are_not_logged_in(env: Env) -> None:
     listed = (await env.http.get("/auth/maintenances-public")).json()
-    assert listed == [{"id": MID, "name": "年度歲修"}]
+    assert listed == [{"id": MID, "name": "年度專案"}]
 
 
-async def test_a_guest_registers_and_waits_to_be_activated(env: Env) -> None:
-    async def register(**values: Any):
-        body = {"username": "guest1", "password": PASSWORD, "maintenance_id": MID, **values}
-        return await env.http.post("/auth/register-guest", json=body)
+async def test_without_a_token_you_are_a_read_only_guest_and_there_is_nothing_to_register(env: Env) -> None:
+    me = await env.http.get("/auth/me")
+    assert me.status_code == 200
+    assert (me.json()["id"], me.json()["role"], me.json()["is_root"]) == (None, "GUEST", False)
 
-    assert (await register(password="short")).json()["detail"] == "密碼至少要 8 個字元"
-    assert "帳號要 3 到 50 個字" in (await register(username="a b")).json()["detail"]
-    for closed in ("PAUSED", "NOPE"):
-        assert (await register(maintenance_id=closed)).json()["detail"] == "這場歲修目前不開放註冊"
-
-    assert (await register(display_name="小明")).status_code == 200
-    assert (await register()).json()["detail"] == "這個帳號已經有人用了"
-    assert (await register(username="guest2", display_name="小明")).json()["detail"] == "顯示名稱「小明」已經有人用了"
-
-    waiting = await env.http.post("/auth/login", json={"username": "guest1", "password": PASSWORD})
-    assert waiting.json()["detail"] == "帳號尚未啟用，請聯繫管理員"
-    async with env.factory() as s:
-        guest = (await s.execute(select(User).where(User.username == "guest1"))).scalars().one()
-    assert (guest.role, guest.is_active, guest.maintenance_id) == (UserRole.GUEST, False, MID)
+    register = await env.http.post("/auth/register-guest", json={
+        "username": "guest1", "password": PASSWORD, "maintenance_id": MID,
+    })
+    assert register.status_code == 404
+    # 訪客沒有密碼可以改，也碰不到帳號管理
+    change = await env.http.put(
+        "/auth/change-password", json={"old_password": PASSWORD, "new_password": "brand-new-pw"},
+    )
+    assert (change.status_code, change.json()["detail"]) == (403, "請先登入")
+    assert (await env.http.get("/users")).status_code == 403
 
 
-async def test_registration_cannot_be_used_to_flood_a_maintenance(
-    env: Env, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(auth_service, "MAX_PENDING_PER_MAINTENANCE", 2)
-    monkeypatch.setattr(AuthService, "hash_password", staticmethod(lambda password: "hash"))
-    results = [
-        (await env.http.post("/auth/register-guest", json={
-            "username": f"guest{index}", "password": PASSWORD, "maintenance_id": MID,
-        })).status_code
-        for index in range(3)
-    ]
-    assert results == [200, 200, 400]
+async def test_old_guest_accounts_cannot_log_in_and_their_tokens_stop_working(env: Env) -> None:
+    await env.user("visitor", UserRole.GUEST)
+    refused = await env.http.post("/auth/login", json={"username": "visitor", "password": PASSWORD})
+    assert (refused.status_code, refused.json()["detail"]) == (401, "訪客不需要帳號，直接進入就可以看")
+
+    # 登入之後才被改成訪客的帳號：手上的憑證馬上不能用
+    amy = await env.user("amy", UserRole.PM)
+    headers = await env.login("amy")
+    await env.change(amy, role=UserRole.GUEST)
+    assert (await env.http.get("/auth/me", headers=headers)).status_code == 401
 
 
 # ── 啟動檢查 ─────────────────────────────────────────────────────
@@ -340,3 +336,70 @@ def test_other_sites_cannot_call_the_api_unless_listed(monkeypatch) -> None:
     assert not has_cors()
     monkeypatch.setattr(settings, "cors_origins", "http://localhost:5173")
     assert has_cors()
+
+
+# ── 訪客的名字 ───────────────────────────────────────────────────
+
+
+async def test_a_guest_name_belongs_to_one_person_at_a_time(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from app.db.models import GuestName
+
+    auth_api._guest_entries.clear()
+    monkeypatch.setattr(auth_api, "GUEST_ENTRIES_PER_MINUTE", 100)
+
+    await env.user("amy", UserRole.PM)
+
+    async def enter(name: str, token: str | None = None):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        return await env.http.post("/auth/guest", json={"name": name}, headers=headers)
+
+    assert (await enter("   ")).json()["detail"] == "請取個名字"
+    # 不能跟有帳號的人撞名（帳號或顯示名稱，不分大小寫）
+    assert (await enter("AMY")).status_code == 409
+
+    first = await enter(" 小明 ")
+    assert (first.status_code, first.json()["name"]) == (200, "小明")
+    token = first.json()["token"]
+    me = await env.http.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert (me.json()["display_name"], me.json()["role"], me.json()["id"]) == ("小明（訪客）", "GUEST", None)
+
+    # 第二個人取同一個名字：擋下來
+    second = await enter("小明")
+    assert (second.status_code, second.json()["detail"]) == (409, "「小明」已經有人用了，換一個名字")
+    # 本人回來（帶著原本的憑證）可以繼續用
+    assert (await enter("小明", token)).status_code == 200
+    # 拿別的名字的憑證來搶也不行
+    other = (await enter("小華")).json()["token"]
+    assert (await enter("小明", other)).status_code == 409
+
+    # 很久沒回來，名字才讓出來；原本那個人的舊憑證不再是這個名字的主人
+    async with env.factory() as s:
+        row = (await s.execute(select(GuestName).where(GuestName.name_key == "小明"))).scalars().one()
+        row.last_seen = row.last_seen - timedelta(days=settings.guest_name_days + 1)
+        await s.commit()
+    assert (await enter("小明")).status_code == 200
+    assert (await enter("小明", token)).status_code == 409
+
+
+async def test_two_people_taking_the_same_new_name_at_once_only_one_gets_it(env: Env) -> None:
+    import asyncio
+
+    auth_api._guest_entries.clear()
+    answers = await asyncio.gather(*[
+        env.http.post("/auth/guest", json={"name": "小美"}) for _ in range(6)
+    ])
+    assert sorted(a.status_code for a in answers) == [200, 409, 409, 409, 409, 409]
+
+
+async def test_guest_names_cannot_be_tried_endlessly_from_one_place(env: Env) -> None:
+    auth_api._guest_entries.clear()
+    codes = [
+        (await env.http.post("/auth/guest", json={"name": f"訪{i}"})).status_code
+        for i in range(auth_api.GUEST_ENTRIES_PER_MINUTE + 1)
+    ]
+    assert codes[-1] == 429 and set(codes[:-1]) == {200}
+    auth_api._guest_entries.clear()

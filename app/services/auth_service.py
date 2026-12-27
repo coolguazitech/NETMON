@@ -1,6 +1,6 @@
 """登入、密碼與登入憑證。
 
-每次請求都以資料庫裡的帳號為準：憑證只用來認出是誰，角色、歲修、
+每次請求都以資料庫裡的帳號為準：憑證只用來認出是誰，角色、專案、
 是否啟用都讀現在的值；密碼一改，舊憑證就失效。
 """
 from __future__ import annotations
@@ -36,7 +36,6 @@ JWT_SECRET_MIN_LENGTH = 32
 
 MIN_PASSWORD_LENGTH = 8
 DEFAULT_ROOT_PASSWORD = "admin123"
-MAX_PENDING_PER_MAINTENANCE = 20
 
 MAX_LOGIN_FAILURES = 5
 LOCK_SECONDS = 5 * 60
@@ -165,13 +164,15 @@ class AuthService:
 
     @staticmethod
     async def current_user(token: str) -> dict[str, Any] | None:
-        """憑證對應的使用者（現在的角色和歲修）；不能用就回 None。"""
+        """憑證對應的使用者（現在的角色和專案）；不能用就回 None。"""
         payload = AuthService.decode_token(token)
         if not payload or not payload.get("user_id"):
             return None
         user = await AuthService.get_user_by_id(payload["user_id"])
         if user is None or not user.is_active:
             return None
+        if user.role == UserRole.GUEST:
+            return None  # 以前的訪客帳號：現在訪客不用帳號
         if payload.get("pv") != AuthService.password_version(user.password_hash):
             return None
         return _as_dict(user)
@@ -199,8 +200,10 @@ class AuthService:
             matched = await asyncio.to_thread(AuthService.verify_password, password, known)
             if user is None or not matched:
                 return None, None, "帳號或密碼錯誤"
+            if user.role == UserRole.GUEST:
+                return None, None, "訪客不需要帳號，直接進入就可以看"
             if not user.is_active:
-                return None, None, "帳號尚未啟用，請聯繫管理員"
+                return None, None, "帳號已停用，請聯繫 root"
             user.last_login_at = now_utc()
             await session.commit()
             return user, AuthService.create_token(user), None
@@ -260,58 +263,3 @@ class AuthService:
                 level="INFO", source="system", summary="管理員帳號已建立", module="auth",
             )
             return root
-
-    @staticmethod
-    async def register_guest(
-        username: str,
-        password: str,
-        maintenance_id: str,
-        display_name: str | None = None,
-        email: str | None = None,
-    ) -> tuple[User | None, str | None]:
-        """訪客自行註冊：建好是未啟用的，要管理員啟用。回傳 (user, 原因)。"""
-        username = (username or "").strip()
-        problem = username_problem(username) or password_problem(password)
-        if problem:
-            return None, problem
-        name = (display_name or "").strip()[:100] or username
-
-        async with get_session_context() as session:
-            if (await session.execute(select(User.id).where(User.username == username))).first():
-                return None, "這個帳號已經有人用了"
-            if (await session.execute(select(User.id).where(User.display_name == name))).first():
-                return None, f"顯示名稱「{name}」已經有人用了"
-
-            maintenance = (
-                await session.execute(
-                    select(MaintenanceConfig).where(
-                        MaintenanceConfig.maintenance_id == maintenance_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            # 沒啟用的歲修不開放註冊（登入頁也不會列出來）
-            if maintenance is None or not maintenance.is_active:
-                return None, "這場歲修目前不開放註冊"
-
-            pending = await session.scalar(
-                select(func.count()).select_from(User).where(
-                    User.maintenance_id == maintenance_id,
-                    User.is_active == False,  # noqa: E712
-                )
-            )
-            if (pending or 0) >= MAX_PENDING_PER_MAINTENANCE:
-                return None, "這場歲修等待啟用的帳號太多了，請先聯繫管理員"
-
-            guest = User(
-                username=username,
-                password_hash=AuthService.hash_password(password),
-                display_name=name,
-                email=(email or "").strip()[:200] or None,
-                role=UserRole.GUEST,
-                maintenance_id=maintenance_id,
-                is_active=False,
-            )
-            session.add(guest)
-            await session.commit()
-            await session.refresh(guest)
-            return guest, None

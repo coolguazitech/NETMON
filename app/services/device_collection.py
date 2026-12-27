@@ -55,7 +55,7 @@ CLIENT_ITEMS: tuple[str, ...] = (
     "get_static_acl",
     "get_dynamic_acl",
 )
-# 幾乎不變的項目：只在手動撈（或歲修啟動）時撈
+# 幾乎不變的項目：只在手動撈（或專案啟動）時撈
 STATIC_ITEMS: tuple[str, ...] = (
     "get_version",
     "get_fan",
@@ -125,7 +125,7 @@ class CollectTarget:
     identity_id: int
     ip: str
     # 資料表裡用來標示這台設備的名稱：通常是 hostname；
-    # 沒有 hostname 用 IP；同一歲修裡有重名時加上 IP 區分。
+    # 沒有 hostname 用 IP；同一專案裡有重名時加上 IP 區分。
     storage_name: str
     hostname: str
     vendor: DeviceType
@@ -576,7 +576,7 @@ async def save_device_result(
     # - 這個 IP 換機了（序號不同）→ 舊的列作廢，下面會重建
     # - 這個名稱之前屬於別的設備 → 現在歸這台
     # 歷史批次（collection_batches）不動，換機前的資料仍查得到。
-    # 先查再照主鍵改：一句帶 OR 的 DELETE 在 MariaDB 會把整個歲修的列都鎖住
+    # 先查再照主鍵改：一句帶 OR 的 DELETE 在 MariaDB 會把整個專案的列都鎖住
     kept: dict[Any, dict[str, Any]] = {}
     for model in (LatestCollectionBatch, CollectionError):
         rows = (
@@ -702,7 +702,7 @@ def _default_session_factory() -> AbstractAsyncContextManager[AsyncSession]:
 
 
 class DeviceCollectionService:
-    """對一個歲修的清冊執行一次採集。對外動作可注入，方便測試。"""
+    """對一個專案的清冊執行一次採集。對外動作可注入，方便測試。"""
 
     def __init__(
         self,

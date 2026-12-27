@@ -210,7 +210,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as e:
         logger.warning("Could not load AI settings, using .env: %s", e)
 
-    # 模擬模式：上次切到「歲修前 / 歲修後」哪一邊
+    # 模擬模式：上次切到「維修前 / 維修後」哪一邊
     if settings.snmp_mock:
         from app.api.endpoints import mock_settings
         try:
@@ -256,6 +256,8 @@ def static_file(static_dir: Path, path: str) -> Path | None:
 
 _TITLE_TAG = re.compile(r"<title>.*?</title>", re.S)
 _TITLE_META = re.compile(r'(<meta name="app-title" content=")[^"]*(")')
+_VERSION_META = re.compile(r'(<meta name="app-version" content=")[^"]*(")')
+_PROJECT_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 
 
 def index_page(static_dir: Path) -> HTMLResponse:
@@ -267,6 +269,10 @@ def index_page(static_dir: Path) -> HTMLResponse:
         return HTMLResponse("前端檔案不完整（找不到進入頁），請重新部署。", status_code=503)
     page = _TITLE_TAG.sub(lambda _: f"<title>{title}</title>", page, count=1)
     page = _TITLE_META.sub(lambda m: m.group(1) + title + m.group(2), page, count=1)
+    # 版本號也一起送：畫面上（登入頁、右上角選單）看得到現在跑的是哪一版
+    version = app_version()
+    shown = "" if version == "unknown" else html.escape(version, quote=True)
+    page = _VERSION_META.sub(lambda m: m.group(1) + shown + m.group(2), page, count=1)
     # 進入頁不快取：換版後瀏覽器才會拿到新的檔名
     return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
 
@@ -279,14 +285,22 @@ def app_version() -> str:
     try:
         return pkg_version("network-dashboard")
     except PackageNotFoundError:
-        return "unknown"
+        pass
+    # 沒有安裝成套件（直接從原始碼跑）：看專案檔寫的版本
+    try:
+        found = _PROJECT_VERSION.search(
+            (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        )
+    except OSError:
+        found = None
+    return found.group(1) if found else "unknown"
 
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(
         title=settings.app_name,
-        description="網路設備歲修監控 Dashboard API",
+        description="網路設備專案監控 Dashboard API",
         version="0.3.0",
         docs_url="/api/docs",
         redoc_url="/api/redoc",
@@ -401,7 +415,6 @@ def create_app() -> FastAPI:
         dashboard,
         inventory,
         maintenance,
-        meals,
         reports,
         switches,
         system_logs,
@@ -416,7 +429,6 @@ def create_app() -> FastAPI:
     app.include_router(contacts.router, prefix=prefix, tags=["Contacts"])
     app.include_router(cases.router, prefix=prefix, tags=["Cases"])
     app.include_router(clients.router, prefix=prefix, tags=["Clients"])
-    app.include_router(meals.router, prefix=prefix, tags=["Meals"])
     app.include_router(reports.router, prefix=prefix, tags=["Reports"])
     app.include_router(switches.router, prefix=prefix, tags=["Switches"])
     app.include_router(system_logs.router, prefix=prefix, tags=["System Logs"])

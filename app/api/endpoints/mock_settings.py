@@ -1,4 +1,4 @@
-"""模擬模式（SNMP_MOCK=true）的情境切換：歲修前 / 歲修後。
+"""模擬模式（SNMP_MOCK=true）的情境切換：維修前 / 維修後。
 
 只在模擬模式有作用；正式環境這裡永遠回「沒有啟用」，也不能切換。
 """
@@ -21,7 +21,7 @@ from app.snmp import mock_data
 router = APIRouter(prefix="/settings/mock", tags=["Settings"])
 
 NAME = "mock"
-LABELS = {"before": "歲修前", "after": "歲修後"}
+LABELS = {"before": "維修前", "after": "維修後"}
 
 
 class PhaseIn(BaseModel):
@@ -60,7 +60,7 @@ async def set_mock_phase(
     if not settings.snmp_mock:
         raise HTTPException(status_code=400, detail="現在不是模擬模式，沒有情境可以切換")
     if data.phase not in mock_data.PHASES:
-        raise HTTPException(status_code=400, detail="只能切到歲修前或歲修後")
+        raise HTTPException(status_code=400, detail="只能切到維修前或維修後")
     row = await session.get(SystemSetting, NAME)
     if row is None:
         session.add(SystemSetting(name=NAME, value={"phase": data.phase}, updated_by=user.get("username")))

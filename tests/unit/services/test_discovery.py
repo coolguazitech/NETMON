@@ -371,7 +371,7 @@ async def test_a_full_collection_asked_for_during_a_smaller_one_runs_right_after
 async def test_a_running_collection_can_be_stopped_along_with_what_was_queued(
     factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """刪除歲修時用：正在跑的停掉，排隊的那次也不會再跑。"""
+    """刪除施工時用：正在跑的停掉，排隊的那次也不會再跑。"""
     await _seed(factory, ["10.0.0.1"])
     net = Net()
     net.ping = {"10.0.0.1": True}
@@ -790,3 +790,52 @@ async def test_collect_crash_fails_the_run_but_keeps_identities(
     assert run.status == "failed"
     assert stages.assembled == []
     assert (await _devices(factory))["10.0.0.1"].current_serial == "SN-KEPT"
+
+
+async def test_saving_is_tried_again_when_another_job_is_writing(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(factory, ["10.0.0.1", "10.0.0.2"])
+    net = Net()
+    net.ping = {"10.0.0.1": True, "10.0.0.2": True}
+    net.snmp["10.0.0.1"] = ident(serial="SN-1", hostname="SW-1")
+    net.snmp["10.0.0.2"] = ident(serial="SN-2", hostname="SW-2")
+    monkeypatch.setattr(discovery, "SAVE_RETRY_WAIT", 0)
+    real = DiscoveryService._save_outcome
+    busy = {"left": 2}
+
+    async def sometimes_locked(self, session, outcome, counts):
+        if busy["left"]:
+            busy["left"] -= 1
+            raise RuntimeError("(sqlite3.OperationalError) database is locked")
+        await real(self, session, outcome, counts)
+
+    monkeypatch.setattr(DiscoveryService, "_save_outcome", sometimes_locked)
+    run = await _run(factory, net)
+
+    # 撞到兩次、整批重來，最後兩台都存進去，而且不會重複算
+    assert run.status == "done" and run.error is None
+    assert run.summary["ok"] == 2 and "save_failed" not in run.summary
+    assert {d.hostname for d in (await _devices(factory)).values()} == {"SW-1", "SW-2"}
+
+
+async def test_a_database_that_stays_busy_fails_the_run_with_a_plain_reason(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(factory, ["10.0.0.1"])
+    net = Net()
+    net.ping = {"10.0.0.1": True}
+    net.snmp["10.0.0.1"] = ident(serial="SN-1", hostname="SW-1")
+    monkeypatch.setattr(discovery, "SAVE_RETRY_WAIT", 0)
+    tries = []
+
+    async def always_locked(self, session, outcome, counts):
+        tries.append(outcome.device_id)
+        raise RuntimeError("Deadlock found when trying to get lock; try restarting transaction")
+
+    monkeypatch.setattr(DiscoveryService, "_save_outcome", always_locked)
+    run = await _run(factory, net)
+
+    assert len(tries) == discovery.SAVE_ATTEMPTS
+    assert run.status == "failed"
+    assert run.error == "資料庫正忙，這次沒存成功；下一次撈取會再試"

@@ -26,29 +26,36 @@ _ORDER = {BAD: 0, WARN: 1, INFO: 2}
 
 MAX_QUESTION = 500
 MAX_HISTORY = 6
-# 每個開著的畫面每分鐘都來問一次：同一場歲修的結果短時間內共用，不重算
+# 每個開著的畫面每分鐘都來問一次：同一個專案的結果短時間內共用，不重算
 CACHE_SECONDS = 20
 # 設備資料超過這麼久沒更新就提醒（自動撈取停了、或一直失敗）
 STALE_HOURS = 3
 
-GUIDE = """你是歲修驗收系統裡的小助手。用繁體中文回答，簡短、直接，最多五句；不知道就說不知道，不要編。
+GUIDE = """你是維修驗收系統裡的小助手，名字叫 Ora。用繁體中文回答，簡短、直接，最多五句；不知道就說不知道，不要編。
 
 這個系統怎麼用：
-0. 新建的歲修是暫停的，管理員按「啟用」之後系統才會 Ping 和撈資料。
+0. 專案建好後先到「設備」加入 IP，然後做第一次快照（按「撈取全部」；加入 IP 時也會自動做一次）。第一次快照就是維修前的基準。做過之後系統才會照「自動撈取」設定的頻率自己撈，也可以隨時手動撈；Ping 一直自動在跑，不用設定。沒有暫停；專案數量有上限，做完請 root 刪除。
 1. 「設備」頁：選廠區，按「加入 IP」，把 IP 貼進「設備 IP 清單」，會提供 ARP 的閘道另外貼進「閘道 IP 清單」，再按「撈取全部」。系統會自己撈版本、風扇、電源、光模組、介面錯誤、鄰居、MAC 表；之後照設定的間隔自動撈。
-2. 版本：每個型號設一條標準版本。和標準一模一樣的直接算符合，其他由 AI 判；AI 也看不準的列為「需人工確認」，在總覽的版本明細可以按「算符合 / 算不符合」。
-3. Uplink：先確認哪兩台是一對上游，系統把每台設備往上游的連線依可疑程度排好。正常的可以整批通過；紅色是可疑、黃色是留意，出問題的那一格會直接上色。確認錯的上游對可以按標籤後面的 ✕ 取消。
-4. 「客戶端比對」頁：以 MAC 為準，比較歲修前後。Ping、連線、速率、雙工、VLAN、ACL 變了算不通過，「消失」和「不在這批設備底下」也算不通過；只是換了交換器或介面不算；一開始就 Ping 不通的不算歲修造成的。每個指標一格，有顏色的那一格就是有問題的。
-5. 不用驗收的東西有三種做法：整台設備不驗收，在「設備」頁展開那一台按「不列入驗收」；某台設備的某一項不驗收，在總覽明細勾「略過這項」（算通過）；客戶端不驗收，在「客戶端比對」勾選後按「略過所選」（不列入統計）。
-6. 「總覽」頁：每個驗收項目一張卡片，紅色是有不通過、黃色是有待處理，點卡片看是哪幾台、原因是什麼。全部通過的項目縮成下面的小標籤。標題旁邊可以匯出報告。
-7. 客戶端的「待確認」表示這次沒看到或沒撈到，通常等下一次撈取就有結果，不是不通過；但同時出現在好幾個介面（位置不確定）的不會自己消失，要到客戶端頁確認後略過。設備的「待處理」可能是等你核對、等 AI、或這次沒撈到。
+2. 版本：每個型號設一條標準版本。和標準一模一樣的直接算符合，其他由 AI 判；AI 也看不準的列為「待確認」，在總覽的版本明細可以按「算符合 / 算不符合」。
+3. UPLINK：系統把每台設備往上游的連線照實列出來，依可疑程度排好；哪兩台是一對上游由系統自己推測，推測得不對可以在「上游對」那一行改。正常的可以整批通過；紅色是可疑、黃色是留意，出問題的那一格會直接上色。按「不通過」時要選每一組應該接到哪一台，還沒看到正確的那一台就選「目前都沒看到正確的鄰居」；之後它出現了，這台會回到待確認。
+4. 「客戶端」頁：以 MAC 為準，比較維修前後。Ping、連線、速率、雙工、VLAN、ACL 變了算不通過，「消失」和「不在這批設備底下」也算不通過；只是換了交換器或介面不算；一開始就 Ping 不通的不算這次維修造成的。每個指標一格，有顏色的那一格就是有問題的。
+5. 不用驗收的東西有三種做法：整台設備不驗收，在「設備」頁點那一台的「明細」按「不列入驗收」；某台設備的某一項不驗收，在總覽明細勾「略過這項」（算通過）；客戶端不驗收，在「客戶端」勾選後按「略過所選」（不列入統計）。
+6. 「總覽」頁：每個驗收項目一張卡片，紅色是有不通過、黃色是有待確認，點卡片看是哪幾台、原因是什麼。全部通過的項目縮成下面的小標籤。標題旁邊可以匯出報告。
+7. 客戶端的「待確認」表示這次沒看到或沒撈到，通常等下一次撈取就有結果，不是不通過；但同時出現在好幾個介面（位置不確定）的不會自己消失，要到客戶端頁確認後略過。設備的「待確認」可能是等你核對、等 AI、或這次沒撈到。
 8. 介面錯誤是和基準比有沒有增加；確認沒問題可以按「重新起算」。
+9. 「設備」頁的角色欄是紅色，表示那台的名稱不符合命名規則，系統認不出它的角色。
+10. 版本、ACL、光模組一直沒有資料，通常是設備 API 連不到或設定不對，請找 root 看日誌。
+11. 總覽的趨勢圖每 10 分鐘記一點；剛啟用的專案要等一下才有線。
+12. 客戶端的處理狀況可以寫備註：到「客戶端」點那一列，右邊面板最下面的「備註」。誰都可以寫（訪客也可以，進入時取的名字會記在備註上）；自己寫的可以改、可以刪，root 和這個專案的負責人 可以改刪所有備註。
+13. 身分有三種：root（帳號密碼登入，可以建立專案和專案負責人 的帳號，所有專案都能改）、專案負責人（只能改自己的專案）、訪客（不用帳號，進來取個名字，可以選任何專案看，只能看和寫備註）。右上角可以切換要看的專案，標「唯讀」表示這個專案你不能改。
+15. 有問題的客戶端不用指派：誰在處理就到「客戶端」點那一列按「關注」，大家就看得到誰在關注。越多人關注、備註越多的排越前面。問題排除、驗收通過之後，它自己會排到後面。
+14. 對系統有建議，點我面板下方的「給開發者建議」寫下來，開發者會看到。
 
-顏色：紅 = 不通過或可疑（包含指標變了、突然沒資料）；黃 = 待處理、留意；藍 = 待確認；綠 = 正常；灰 = 不影響驗收。
+顏色：紅 = 不通過或可疑（包含指標變了、突然沒資料）；黃 = 待確認、留意；綠 = 通過；灰 = 不影響驗收。
 """
 
 BRIEF_PROMPT = (
-    "下面是歲修驗收系統目前要人注意的事項（已依嚴重程度排序）。"
+    "下面是維修驗收系統目前要人注意的事項（已依嚴重程度排序）。"
     "用繁體中文寫最多三句話，告訴忙碌的工程師現在最該先處理哪一兩件、為什麼。"
     "只能用下面列出的資訊，不要加數字以外的推測，不要客套話。"
 )
@@ -87,6 +94,20 @@ _FULLWIDTH = str.maketrans({
 })
 
 
+def _version_not_set(setup: dict[str, Any]) -> list[str]:
+    """還沒設版本標準的型號。
+
+    標準留空 = 這個型號不檢查，所以只要已經設過任何一個型號，剩下留空的就當成是故意的，
+    不再一直提醒；一個都沒設才算「還沒設定」。
+    """
+    version = setup["version"]
+    without = list(version["models_without_standard"])
+    total = version.get("models")
+    if total is not None and len(without) < total:
+        return []
+    return without
+
+
 def _alert(
     key: str, level: str, title: str, to: str, members: Any = (), count: int = 0,
 ) -> dict[str, Any]:
@@ -122,23 +143,24 @@ def build_alerts(
 
     if paused:
         found.append(_alert(
-            "state:paused", WARN, "這場歲修暫停中：畫面上的資料不會更新", "/",
+            "state:paused", WARN, "這個專案暫停中：畫面上的資料不會更新", "/",
         ))
 
     clients = report["clients"]
-    if clients["fail"]:
-        gone = clients.get("missing", 0)
+    # 略過的不提醒：使用者已經說過先不管它
+    waiting = clients.get("open") or {"fail": clients["fail"], "pending": clients["pending"]}
+    if waiting["fail"]:
         found.append(_alert(
             "clients:fail", BAD,
-            f"客戶端 {clients['fail']} 個不通過" + (f"（其中 {gone} 個消失）" if gone else ""),
-            "/clients",
+            f"客戶端 {waiting['fail']} 個不通過（以前 Ping 得到，現在不通）",
+            "/clients?show=fail",
             # 一個好了、另一個壞了，數量一樣也要算新的
-            [clients["fail_sig"]] if clients.get("fail_sig") else (), clients["fail"],
+            [clients["fail_sig"]] if clients.get("fail_sig") else (), waiting["fail"],
         ))
-    if clients["pending"]:
+    if waiting["pending"]:
         found.append(_alert(
-            "clients:pending", INFO, f"客戶端 {clients['pending']} 個待確認",
-            "/clients", count=clients["pending"],
+            "clients:pending", WARN, f"客戶端 {waiting['pending']} 個待確認",
+            "/clients?show=pending", count=waiting["pending"],
         ))
 
     # 連不到的設備只講一次（Ping 不通）；它其他項目「沒資料」是同一件事，不重複提醒
@@ -148,27 +170,28 @@ def build_alerts(
     }
     for key, check in report["checks"].items():
         active = [u for u in check["items"] if not u["ignored"]]
-        failed = [u["device_id"] for u in active if u["state"] == acceptance.FAIL]
+        failed = [u for u in active if u["state"] == acceptance.FAIL]
         waiting = [
-            u["device_id"] for u in active
+            u for u in active
             if u["state"] != acceptance.FAIL and (key == "ping" or u["device_id"] not in unreachable)
         ]
+
         if failed:
             found.append(_alert(
                 f"check:{key}:fail", BAD, f"{check['title']} {len(failed)} 台不通過",
-                f"/?check={key}", failed,
+                f"/?check={key}&show=fail", [u["device_id"] for u in failed],
             ))
         if waiting:
             found.append(_alert(
-                f"check:{key}:pending", WARN, f"{check['title']} {len(waiting)} 台待處理",
-                f"/?check={key}", waiting,
+                f"check:{key}:pending", WARN, f"{check['title']} {len(waiting)} 台待確認",
+                f"/?check={key}&show=pending", [u["device_id"] for u in waiting],
             ))
 
     links_state = setup.get("links") or {}
     if links_state.get("changed"):
         found.append(_alert(
             "uplink:changed", BAD,
-            f"Uplink {links_state['changed']} 台跟你核對時不一樣了", "/?check=uplink",
+            f"UPLINK {links_state['changed']} 台跟你核對時不一樣了", "/?check=uplink&show=pending",
             count=links_state["changed"],
         ))
 
@@ -176,7 +199,9 @@ def build_alerts(
     if in_scope and not paused:
         if age is None:
             found.append(_alert(
-                "collect:never", WARN, "設備資料還沒撈過：到「設備」按「撈取全部」", "/inventory",
+                "collect:never", BAD,
+                "還沒做第一次快照（維修前的基準）：到「設備」按「撈取全部」，之後才會自動撈",
+                "/inventory",
             ))
         elif interval_minutes != 0 and age >= max(
             STALE_HOURS, 2 * (interval_minutes or 0) / 60,
@@ -187,6 +212,12 @@ def build_alerts(
                 f"設備資料已經 {int(age)} 小時沒更新：自動撈取可能停了", "/inventory",
                 # 每多一小時不重複提醒，只在跨過門檻那次講
             ))
+
+    if setup.get("list_changed") and not paused:
+        found.append(_alert(
+            "collect:list_changed", WARN,
+            "設備清單改過，資料還是改之前的：調整完到「設備」按「撈取全部」", "/inventory",
+        ))
 
     ai = setup.get("ai") or {}
     stuck = (ai.get("waiting_parse") or 0) + (ai.get("waiting_version") or 0)
@@ -200,7 +231,13 @@ def build_alerts(
         found.append(_alert(
             "setup:gateway", WARN, "還沒有閘道：客戶端會沒有 IP、不會 Ping", "/inventory",
         ))
-    without = setup["version"]["models_without_standard"]
+    wrong_role = setup.get("gateways_wrong_role") or []
+    if wrong_role:
+        found.append(_alert(
+            "setup:gateway_role", BAD, f"{len(wrong_role)} 台閘道的角色不是 RT",
+            "/inventory", wrong_role,
+        ))
+    without = _version_not_set(setup)
     if without:
         found.append(_alert(
             "setup:version", WARN, f"{len(without)} 個型號還沒設標準版本", "/?check=version", without,
@@ -222,11 +259,104 @@ def build_alerts(
     return found
 
 
+# 和「客戶端」頁的分類、順序、叫法一樣
+
+
+def build_steps(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """一個專案開始時照順序要做的三件事，每一件還差什麼。第一件沒做完的是「下一步」。
+
+    只管「準備好了沒」。準備好之後才出現的狀況（不通過、核對後又變了、你判定不通過的）
+    是一般的問題，列在「要注意的事」，不會讓步驟退回沒做完。
+    """
+    setup = report["setup"]
+    links = setup.get("links") or {}
+    in_scope = report["devices"]["in_scope"]
+
+    def todo(key: str, text: str, to: str) -> dict[str, str]:
+        return {"key": key, "text": text, "to": to}
+
+    devices: list[dict[str, str]] = []
+    unmarked = links.get("unmarked_gateways") or []
+    if not in_scope:
+        devices.append(todo("devices", "到「設備」加入 IP 並撈取", "/inventory"))
+    elif not setup.get("last_full_collect"):
+        devices.append(todo(
+            "baseline", "還沒做第一次快照（維修前的基準）：到「設備」按「撈取全部」", "/inventory",
+        ))
+    elif setup["gateways"] == 0:
+        devices.append(todo(
+            "gateways",
+            "還沒有閘道：到「設備」把閘道的 IP 填進「閘道 IP 清單」，不然客戶端會沒有 IP",
+            "/inventory",
+        ))
+    elif setup.get("gateways_wrong_role"):
+        devices.append(todo(
+            "gateway-role",
+            f"{'、'.join(setup['gateways_wrong_role'])} 被列為閘道，但角色不是 RT：到「設備」取消它的閘道",
+            "/inventory",
+        ))
+    elif unmarked:
+        devices.append(todo(
+            "gateway-pair",
+            f"{'、'.join(unmarked)} 和現有的閘道是一對，請把它也加進「閘道 IP 清單」",
+            "/inventory",
+        ))
+    elif setup["gateways"] == 1 and in_scope > 1:
+        devices.append(todo(
+            "gateway-pair",
+            "閘道只有 1 台：是一對時兩台都要填（閘道也汰換時，新舊四台都要）",
+            "/inventory",
+        ))
+
+    version: list[dict[str, str]] = []
+    without = _version_not_set(setup)
+    if without:
+        version.append(todo("version", f"{len(without)} 個型號還沒設定", "/?check=version"))
+    blank = len(setup["version"]["models_without_standard"])
+    version_done = f"{blank} 個型號留空，不檢查版本" if blank else "每個型號都設定了"
+
+    uplink: list[dict[str, str]] = []
+    to_uplink = "/?check=uplink&show=pending"
+    # 可疑的也在等你核對的那幾台裡：寫成一句，不要像是兩批
+    if links.get("to_confirm"):
+        suspect = f"（其中 {links['suspect']} 台可疑）" if links.get("suspect") else ""
+        uplink.append(todo("links", f"{links['to_confirm']} 台等你核對{suspect}", to_uplink))
+    elif links.get("suspect"):
+        uplink.append(todo(
+            "uplink-suspect", f"{links['suspect']} 台的 UPLINK 被標成可疑", to_uplink,
+        ))
+    if setup["gateways"] != 0 and links.get("no_upstream"):
+        uplink.append(todo(
+            "upstream", f"{links['no_upstream']} 台設備沒有看到 UPLINK", to_uplink,
+        ))
+
+    steps = [
+        ("devices", "加入設備並撈取", devices, f"{in_scope} 台列入驗收"),
+        ("version", "設定版本標準", version, version_done),
+        ("uplink", "核對 UPLINK", uplink, "都核對過了"),
+    ]
+    out: list[dict[str, Any]] = []
+    current_found = False
+    for key, title, todos, summary in steps:
+        # 還沒有設備時，後面的步驟都還不能做
+        done = not todos and (key == "devices" or in_scope > 0)
+        current = not done and not current_found
+        current_found = current_found or current
+        out.append({
+            "key": key, "title": title, "done": done, "current": current,
+            "summary": summary if done else "", "todos": todos,
+        })
+    return out
+
+
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
-async def overview(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
-    kept = _cache.get(maintenance_id)
+async def overview(
+    session: AsyncSession, maintenance_id: str, fresh: bool = False,
+) -> dict[str, Any]:
+    """fresh：使用者剛改了東西，不要給他 20 秒前算的結果。"""
+    kept = None if fresh else _cache.get(maintenance_id)
     if kept and time.monotonic() - kept[0] < CACHE_SECONDS:
         return kept[1]
     report = await acceptance.evaluate(session, maintenance_id)
@@ -243,6 +373,7 @@ async def overview(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
         "alerts": build_alerts(
             report, paused=active is False, interval_minutes=interval,
         ),
+        "steps": build_steps(report),
         "ai_enabled": bool(report["setup"]["ai"]["enabled"]),
         "last_full_collect": report["setup"]["last_full_collect"],
     }
@@ -253,7 +384,7 @@ async def overview(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
 def _lines(alerts: list[dict[str, Any]]) -> str:
     if not alerts:
         return "目前沒有要注意的事項。"
-    words = {BAD: "不通過", WARN: "待處理", INFO: "提醒"}
+    words = {BAD: "不通過", WARN: "待確認", INFO: "提醒"}
     return "\n".join(f"- [{words[a['level']]}] {a['title']}" for a in alerts)
 
 

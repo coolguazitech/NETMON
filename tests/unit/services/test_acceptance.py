@@ -342,7 +342,7 @@ async def test_error_counters_are_compared_with_the_first_collection(db):
     async with db() as s:
         grew = await add_device(s, "grew", "10.0.0.1")
         quiet = await add_device(s, "quiet", "10.0.0.2")
-        # 歲修前就有 CRC 的介面不算，之後增加才算
+        # 維修前就有 CRC 的介面不算，之後增加才算
         await put(s, grew, "get_error_count", [errors("Gi1/0/1", crc=10), errors("Gi1/0/2")])
         await put(s, grew, "get_error_count", [errors("Gi1/0/1", crc=25), errors("Gi1/0/2")])
         # 中間漲過、最後一次沒再漲：還是和第一次比
@@ -377,12 +377,15 @@ async def test_an_ignored_failure_counts_as_passed_but_stays_listed(db):
 async def test_clients_have_their_own_pass_rate(db):
     async with db() as s:
         flags = [
-            {},                                             # 沒變
-            {"interface_name": True, "switch_hostname": True},  # 只換位置：通過
-            {"vlan_id": True},                              # 不通過
-            {"speed": True, "interface_name": True},        # 不通過
+            # 前四個現在都 Ping 得到
+            ({}, True),                                             # 沒變
+            ({"interface_name": True, "switch_hostname": True}, True),  # 只換位置：通過
+            ({"vlan_id": True}, True),                              # 指標變了：待確認
+            ({"speed": True, "interface_name": True}, True),        # 待確認
+            ({"_ever_ok": True}, False),                            # 以前通、現在不通：不通過
+            ({"_ever_ok": False}, False),                           # 從來沒通過：待確認
         ]
-        for index, change in enumerate(flags):
+        for index, (change, ping) in enumerate(flags):
             client = MaintenanceMacList(
                 maintenance_id=MID, mac_address=f"00:00:00:00:00:{index:02x}",
                 ip_address=f"10.1.0.{index}", tenant_group=TenantGroup.F18,
@@ -393,14 +396,17 @@ async def test_clients_have_their_own_pass_rate(db):
             s.add(Case(
                 maintenance_id=MID, client_id=client.id, mac_address=client.mac_address,
                 status=CaseStatus.ASSIGNED, change_flags=change,
+                last_ping_reachable=ping,
             ))
         await s.commit()
         clients = await acceptance.client_acceptance(s, MID)
 
     assert len(clients.pop("fail_sig")) == 12
     assert clients == {
-        "total": 4, "ok": 1, "moved": 1, "fail": 2, "pass_count": 2, "pass_rate": 50,
-        "missing": 0, "uncertain": 0, "no_ip": 0, "ai": 0, "pending": 0, "outside": 0,
+        "total": 6, "ok": 1, "moved": 1, "fail": 1, "pending": 3,
+        "pass_count": 2, "pass_rate": 33,
+        "missing": 0, "uncertain": 0, "no_ip": 0, "ai": 0, "outside": 0,
+        "open": {"fail": 1, "pending": 3},
     }
 
 
@@ -519,7 +525,7 @@ async def test_nothing_is_suggested_once_the_device_is_out_of_scope_or_back(db):
     assert report["setup"]["replaced"] == []
 
 
-# ── 誰是 Uplink：從 Gateway 推方向 ───────────────────────────────
+# ── 誰是 UPLINK：從 Gateway 推方向 ───────────────────────────────
 
 
 async def chain(s) -> dict[str, Device]:
@@ -562,7 +568,7 @@ async def test_devices_with_no_way_to_a_gateway_are_listed_until_the_upstream_is
 
 
 async def gateway_swap(s, *, moved: bool) -> dict[str, Device]:
-    """兩台舊 Gateway 下線；edge-1、edge-2 原本接它們，歲修後改接新的兩台。"""
+    """兩台舊 Gateway 下線；edge-1、edge-2 原本接它們，維修後改接新的兩台。"""
     d = {
         "old-gw-1": await add_device(s, "old-gw-1", "10.0.6.1", is_gateway=True),
         "old-gw-2": await add_device(s, "old-gw-2", "10.0.6.2", is_gateway=True),
@@ -773,3 +779,130 @@ async def test_a_replaced_device_ignores_the_old_devices_restart_point(db):
     assert state_of(report, "error_count", "sw-1") == (
         "fail", "比第一次撈到時增加：Gi1/0/1 錯誤數 +5",
     )
+
+
+async def test_clients_are_judged_by_the_ping_result_of_this_moment(db):
+    cases = [
+        ({"_ever_ok": True}, False),                  # 撈完之後才不通：不通過
+        ({"ping_reachable": True}, True),             # 撈的時候不通，現在通了：通過
+        ({"_ping_was_down": True}, False),            # 一開始就不通：待確認
+        ({"missing": True, "_ever_ok": True}, False),  # 不通又消失：不通過，只算一個
+        ({}, None),                                   # 沒有 Ping 結果、沒通過過：待確認
+        ({"_ever_ok": True}, None),                   # 以前通、現在沒有結果：不通過
+        ({"vlan_id": True, "_ever_ok": True}, True),  # 現在通、指標變了：待確認
+    ]
+    async with db() as s:
+        for index, (flags, ping) in enumerate(cases):
+            client = MaintenanceMacList(
+                maintenance_id=MID, mac_address=f"00:00:00:00:01:{index:02x}",
+                ip_address=f"10.1.1.{index}", tenant_group=TenantGroup.F18,
+                detection_status=ClientDetectionStatus.DETECTED,
+            )
+            s.add(client)
+            await s.flush()
+            s.add(Case(
+                maintenance_id=MID, client_id=client.id, mac_address=client.mac_address,
+                status=CaseStatus.ASSIGNED, change_flags=flags, last_ping_reachable=ping,
+            ))
+        await s.commit()
+        clients = await acceptance.client_acceptance(s, MID)
+
+    assert (clients["fail"], clients["ok"], clients["pending"]) == (3, 1, 3)
+    assert "fail_by" not in clients
+    assert clients["missing"] == 1
+
+
+async def test_location_problems_are_counted_for_show_but_do_not_fail_a_client(db):
+    """消失、不在這批設備底下、這次沒看到、位置不確定：Ping 得到就通過，數字照樣報。"""
+    cases = [
+        {"missing": True},
+        {"outside": True},
+        {"_unseen": True},
+        {"_uncertain": True},
+        {"_not_collected": ["mac"]},
+        {"missing": True, "switch_hostname": True},   # 又換了位置：通過（已換位置）
+    ]
+    async with db() as s:
+        for index, flags in enumerate(cases):
+            client = MaintenanceMacList(
+                maintenance_id=MID, mac_address=f"00:00:00:00:03:{index:02x}",
+                ip_address=f"10.1.3.{index}", tenant_group=TenantGroup.F18,
+                detection_status=ClientDetectionStatus.DETECTED,
+            )
+            s.add(client)
+            await s.flush()
+            s.add(Case(
+                maintenance_id=MID, client_id=client.id, mac_address=client.mac_address,
+                status=CaseStatus.ASSIGNED, change_flags={**flags, "_ever_ok": True},
+                last_ping_reachable=True,
+            ))
+        await s.commit()
+        clients = await acceptance.client_acceptance(s, MID)
+
+    assert (clients["ok"], clients["moved"], clients["pending"], clients["fail"]) == (5, 1, 0, 0)
+    assert (clients["missing"], clients["outside"]) == (2, 1)
+    assert (clients["pass_rate"], clients["fail_sig"]) == (100, "")
+
+
+async def test_skipped_clients_are_still_counted_in_client_acceptance(db):
+    """略過只影響「客戶端」頁的排序：通過的、不通過的都照常算。"""
+    cases = [
+        ({}, True, CaseStatus.ASSIGNED),
+        ({}, True, CaseStatus.IGNORED),                      # 略過、通過
+        ({"interface_name": True}, True, CaseStatus.IGNORED),  # 略過、只換位置
+        ({"vlan_id": True}, True, CaseStatus.IGNORED),       # 略過、待確認（指標變了）
+        ({}, False, CaseStatus.IGNORED),                     # 略過、待確認（從未通）
+        ({"_ever_ok": True}, False, CaseStatus.IGNORED),     # 略過、不通過
+    ]
+    async with db() as s:
+        for index, (flags, ping, status) in enumerate(cases):
+            client = MaintenanceMacList(
+                maintenance_id=MID, mac_address=f"00:00:00:00:02:{index:02x}",
+                ip_address=f"10.1.2.{index}", tenant_group=TenantGroup.F18,
+                detection_status=ClientDetectionStatus.DETECTED,
+            )
+            s.add(client)
+            await s.flush()
+            s.add(Case(
+                maintenance_id=MID, client_id=client.id, mac_address=client.mac_address,
+                status=status, change_flags=flags, last_ping_reachable=ping,
+            ))
+        await s.commit()
+        clients = await acceptance.client_acceptance(s, MID)
+        # 小助手要提醒的只算沒略過的：這裡有問題的全都略過了
+        assert (clients["open"], clients["fail_sig"]) == ({"fail": 0, "pending": 0}, "")
+
+        # 取消略過：驗收數字一樣，只是變成要提醒
+        for case in (await s.execute(select(Case))).scalars():
+            case.status = CaseStatus.ASSIGNED
+        await s.commit()
+        again = await acceptance.client_acceptance(s, MID)
+        everyone = again["fail_sig"]
+        assert again["open"] == {"fail": 1, "pending": 2}
+        same = lambda r: {k: v for k, v in r.items() if k not in ("open", "fail_sig")}  # noqa: E731
+        assert same(again) == same(clients)
+
+    assert (clients["total"], clients["ok"], clients["moved"], clients["fail"]) == (6, 2, 1, 1)
+    assert "fail_by" not in clients
+    assert (clients["pass_count"], clients["pass_rate"], clients["pending"]) == (3, 50, 2)
+    assert len(everyone) == 12
+
+
+async def test_a_passing_version_says_what_was_compared_and_whether_a_person_decided(db):
+    async with db() as s:
+        device = await add_device(s, "sw-1", "10.0.0.1")
+        await healthy(s, device)
+        await version_check.set_standards(s, MID, {"C9300": "17.9.4"})
+        await ai_says(s, device, "17.9.4", version_check.MATCH, "相同")
+        await s.commit()
+        by_system = (await acceptance.evaluate(s, MID))["checks"]["version"]["passed"][0]
+
+        await version_check.set_override(
+            s, MID, model=device.model, standard="17.9.4", actual="17.9.4",
+            verdict=version_check.MISMATCH, note=None, user="pm",
+        )
+        await s.commit()
+        by_person = (await acceptance.evaluate(s, MID))["checks"]["version"]["items"][0]
+
+    assert (by_system["detail"], by_system["manual"]) == ("目前 17.9.4，標準 17.9.4", False)
+    assert (by_person["state"], by_person["manual"]) == ("fail", True)

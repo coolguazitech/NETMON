@@ -38,6 +38,7 @@ class FakeAi:
         self.questions: list[str] = []
         self.requests = 0
         self.skip: set[str] = set()
+        self.unsure: set[str] = set()   # 這幾題 AI 自己說沒把握
 
     async def ask(self, system: str, user: str, schema):
         self.requests += 1
@@ -51,7 +52,10 @@ class FakeAi:
             if any(skip in reported for skip in self.skip):
                 continue
             verdict = next((v for k, v in self.answers.items() if k in reported), "uncertain")
-            answers.append({"id": n, "verdict": verdict, "reason": f"AI 說 {verdict}"})
+            answers.append({
+                "id": n, "verdict": verdict, "reason": f"AI 說 {verdict}",
+                "sure": not any(u in reported for u in self.unsure),
+            })
         return schema(answers=answers)
 
 
@@ -199,6 +203,19 @@ async def test_ai_answer_is_shared_across_maintenances(db):
     async with db() as s:
         row = (await s.execute(select(Judgement))).scalar_one()
     assert (row.maintenance_id, row.source, row.model) == ("", "ai", "fake")
+
+
+async def test_an_answer_the_ai_is_not_sure_of_goes_to_a_human(db):
+    device = await add_device(db, "10.0.0.1", "5130", "7.1.070 6728P06")
+    await standards(db, {"5130": "R6728P06"})
+    ai = FakeAi({"6728P06": "match"})
+    ai.unsure.add("6728P06")
+    await vc.judge_pending(session_context(db), MID, ai)
+
+    result = (await check(db))[device]
+
+    assert result["verdict"] == "uncertain"
+    assert result["reason"] == "AI 沒有把握，傾向符合：AI 說 match"
 
 
 async def test_without_ai_a_different_spelling_needs_a_human(db):

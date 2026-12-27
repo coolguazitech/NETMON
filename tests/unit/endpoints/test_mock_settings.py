@@ -1,4 +1,4 @@
-"""模擬資料的「歲修前 / 歲修後」切換：只在模擬模式、只有管理員。"""
+"""模擬資料的「維修前 / 維修後」切換：只在模擬模式、只有管理員。"""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -56,7 +56,7 @@ async def test_switching_changes_the_data_and_survives_a_restart(env) -> None:
 
     r = await http.put("/settings/mock", json={"phase": "after"})
     assert r.status_code == 200 and r.json()["phase"] == "after"
-    assert mock_data.mock_phase() == "after" and logs == ["模擬資料切到「歲修後」"]
+    assert mock_data.mock_phase() == "after" and logs == ["模擬資料切到「維修後」"]
 
     mock_data.set_mock_phase("before")  # 重新啟動
     async with factory() as session:

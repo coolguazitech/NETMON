@@ -68,7 +68,7 @@ async def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 async def test_the_report_is_short_grouped_and_free_of_site_details(db, tmp_path: Path) -> None:
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     async with db() as s:
-        s.add(MaintenanceConfig(maintenance_id=MID, name="年度歲修甲", tenant_group=TenantGroup.F18))
+        s.add(MaintenanceConfig(maintenance_id=MID, name="年度專案甲", tenant_group=TenantGroup.F18))
         s.add(User(username="alice", password_hash="x", display_name="Alice Wang", role=UserRole.PM))
         s.add(Device(
             maintenance_id=MID, ip_address="10.9.8.7", tenant_group=TenantGroup.F18,
@@ -102,9 +102,9 @@ async def test_the_report_is_short_grouped_and_free_of_site_details(db, tmp_path
         report = await diagnostics.build_report(s, hours=24)
     text = report["text"]
 
-    for leaked in (EDGE, "X00A1", "10.9.8.7", SECRET, "corp.example", MID, "年度歲修甲", "alice", "Alice"):
+    for leaked in (EDGE, "X00A1", "10.9.8.7", SECRET, "corp.example", MID, "年度專案甲", "alice", "Alice"):
         assert leaked.lower() not in text.lower(), leaked
-    assert "## 歲修 mnt-1" in text and "EDGE 1" in text
+    assert "## 專案 mnt-1" in text and "EDGE 1" in text
     assert "ERROR ×25" in text                       # 25 筆同樣的錯誤合併成一組
     assert text.count("ConnectionError") == 1        # 只留最後一筆的細節
     assert "前面省略" in text                         # traceback 只留尾巴

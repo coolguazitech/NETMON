@@ -260,7 +260,7 @@ class SubprocessSnmpEngine:
                 f"SNMP subprocess exceeded deadline ({deadline:.0f}s): {cmd[0]}"
             )
         except BaseException:
-            # 被取消（設備逾時、歲修被刪）時也要收掉，不然它會繼續對設備發問
+            # 被取消（設備逾時、專案被刪）時也要收掉，不然它會繼續對設備發問
             if proc.returncode is None:
                 proc.kill()
             raise

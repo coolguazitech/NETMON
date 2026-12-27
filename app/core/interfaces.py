@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 # ═══════════════════════════════════════════════════════════════════
 # 1. 介面類型定義 — 使用者可查閱的「系統支援介面類型清單」
@@ -195,6 +196,8 @@ _PREFIX_MAP: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+# 同一批介面名稱在一次驗收裡會被問上十萬次；每次都跑幾十條正規表示式太慢
+@lru_cache(maxsize=65536)
 def normalize_interface_name(name: str) -> str:
     """將介面名稱正規化為 canonical 短格式。
 

@@ -14,7 +14,11 @@ from sqlalchemy import func, select
 from app.api.endpoints.auth import get_current_user, require_root
 from app.core.enums import UserRole
 from app.db.base import get_async_session
-from app.db.models import User, MaintenanceConfig
+from datetime import timedelta
+
+from app.core.config import settings
+from app.core.timezone import now_utc
+from app.db.models import GuestName, User, MaintenanceConfig
 from app.services.auth_service import AuthService, password_problem, username_problem
 from app.services.system_log import write_log
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,8 +38,8 @@ class CreateUserRequest(BaseModel):
     password: str
     display_name: str = Field(max_length=100)
     email: str | None = Field(default=None, max_length=200)
-    role: str = UserRole.GUEST.value
-    maintenance_id: str | None = None  # 執秘、訪客必填
+    role: str = UserRole.PM.value
+    maintenance_id: str | None = None  # 專案負責人 必填
 
 
 class UpdateUserRequest(BaseModel):
@@ -85,9 +89,9 @@ def _bad(detail: str) -> HTTPException:
 
 
 async def _require_maintenance(session: AsyncSession, maintenance_id: str | None) -> None:
-    """執秘和訪客一定要指派到一場存在的歲修。"""
+    """專案負責人一定要指派到一場存在的專案。"""
     if not maintenance_id:
-        raise _bad("執秘和訪客必須指定歲修")
+        raise _bad("專案負責人 必須指定專案")
     found = (
         await session.execute(
             select(MaintenanceConfig.id).where(
@@ -96,7 +100,24 @@ async def _require_maintenance(session: AsyncSession, maintenance_id: str | None
         )
     ).first()
     if not found:
-        raise _bad(f"歲修「{maintenance_id}」不存在")
+        raise _bad(f"專案「{maintenance_id}」不存在")
+
+
+async def _refuse_guest_name(session: AsyncSession, *names: str) -> None:
+    """訪客正在用的名字不能拿來當帳號：備註上會分不出是誰。"""
+    keys = {n.casefold() for n in names if n}
+    if not keys:
+        return
+    fresh = now_utc().replace(tzinfo=None) - timedelta(days=settings.guest_name_days)
+    held = (
+        await session.execute(
+            select(GuestName.name).where(
+                GuestName.name_key.in_(keys), GuestName.last_seen >= fresh
+            )
+        )
+    ).scalars().first()
+    if held:
+        raise _bad(f"「{held}」有訪客正在用，換一個名字")
 
 
 async def _other_active_roots(session: AsyncSession, user_id: int) -> int:
@@ -124,9 +145,8 @@ async def get_available_roles(
     供前端顯示角色選項。
     """
     role_info = {
-        UserRole.ROOT: ("管理員", "可管理歲修和使用者，擁有所有權限"),
-        UserRole.PM: ("執秘", "有歲修內的所有寫入權限"),
-        UserRole.GUEST: ("訪客", "只有讀取權限，無法進行任何寫入操作"),
+        UserRole.ROOT: ("root", "可以建立專案和專案負責人，所有專案都能改"),
+        UserRole.PM: ("專案負責人", "只能改自己那個專案"),
     }
 
     return [
@@ -135,14 +155,14 @@ async def get_available_roles(
             label=role_info[role][0],
             description=role_info[role][1],
         )
-        for role in UserRole
+        for role in role_info
     ]
 
 
 @router.get("")
 async def list_users(
     _: Annotated[dict[str, Any], Depends(require_root)],
-    maintenance_id: str | None = Query(None, description="篩選特定歲修的使用者"),
+    maintenance_id: str | None = Query(None, description="篩選特定專案的使用者"),
     include_inactive: bool = Query(True, description="是否包含未啟用帳號"),
     session: AsyncSession = Depends(get_async_session),
 ) -> list[UserListResponse]:
@@ -214,6 +234,8 @@ async def create_user(
             detail=f"顯示名稱 '{data.display_name}' 已被使用",
         )
 
+    await _refuse_guest_name(session, data.username, data.display_name)
+
     # 驗證角色
     try:
         role = UserRole(data.role)
@@ -222,6 +244,8 @@ async def create_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"無效的角色: {data.role}",
         )
+    if role == UserRole.GUEST:
+        raise _bad("訪客不需要帳號")
 
     if role != UserRole.ROOT:
         await _require_maintenance(session, data.maintenance_id)
@@ -302,7 +326,7 @@ async def update_user(
     更新使用者資訊（僅 root 可用）。
 
     不可停用自己或改自己的角色；系統至少要留一位啟用中的管理員。
-    改成管理員會清掉歲修指派；執秘和訪客一定要有歲修。
+    改成管理員會清掉專案指派；專案負責人一定要有專案。
     """
     stmt = select(User).where(User.id == user_id)
     result = await session.execute(stmt)
@@ -331,6 +355,8 @@ async def update_user(
         ).first()
         if taken:
             raise _bad(f"顯示名稱「{name}」已被使用")
+        if name.casefold() != (user.display_name or "").casefold():
+            await _refuse_guest_name(session, name)
         user.display_name = name
     if data.email is not None:
         user.email = data.email.strip() or None
@@ -341,6 +367,11 @@ async def update_user(
             new_role = UserRole(data.role)
         except ValueError:
             raise _bad(f"無效的角色: {data.role}") from None
+        if new_role == UserRole.GUEST and user.role != UserRole.GUEST:
+            raise _bad("訪客不需要帳號")
+        # 專案負責人建立後身分就定了：不能升成管理員
+        if user.role == UserRole.PM and new_role != UserRole.PM:
+            raise _bad("專案負責人不能改成管理員")
     new_active = user.is_active if data.is_active is None else data.is_active
     new_maintenance = (
         user.maintenance_id if data.maintenance_id is None else (data.maintenance_id or None)
@@ -354,8 +385,11 @@ async def update_user(
             raise _bad("系統至少要有一位啟用中的管理員")
 
     if new_role == UserRole.ROOT:
-        new_maintenance = None  # 管理員看得到所有歲修，不指派
+        new_maintenance = None  # 管理員看得到所有專案，不指派
     else:
+        # 專案負責人的專案在建立時就定了：之後不能換到別的專案
+        if user.role == new_role and user.maintenance_id and new_maintenance != user.maintenance_id:
+            raise _bad("專案負責人建立後不能換專案")
         await _require_maintenance(session, new_maintenance)
 
     user.role = new_role
@@ -394,7 +428,7 @@ async def activate_user(
     """
     啟用使用者帳號（僅 root 可用）。
 
-    用於啟用 Guest 自行註冊的帳號。
+    把停用的帳號重新啟用。
     """
     stmt = select(User).where(User.id == user_id)
     result = await session.execute(stmt)

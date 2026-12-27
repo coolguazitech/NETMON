@@ -86,7 +86,7 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
 
 async def test_operations_and_system_messages_are_kept_apart(env: Env) -> None:
     await env.add("加入 3 台設備", username="amy", maintenance_id="M-1", days_ago=2)
-    await env.add("刪除歲修「M-9」和它所有的資料", username="root", level="WARNING", days_ago=1)
+    await env.add("刪除專案「M-9」和它所有的資料", username="root", level="WARNING", days_ago=1)
     await env.add("登入", username="root")
     await env.add("程式錯誤（ValueError）：GET /x", source="api", level="ERROR", detail="Traceback…")
     await env.add("sw-1 開始撈不到：風扇", source="service", level="WARNING", maintenance_id="M-1")
@@ -94,13 +94,13 @@ async def test_operations_and_system_messages_are_kept_apart(env: Env) -> None:
     await env.add("管理員帳號已建立", source="system")
 
     operations = await env.get()  # 預設就是操作紀錄，新的在前
-    assert [i["summary"] for i in operations["items"]] == ["登入", "刪除歲修「M-9」和它所有的資料", "加入 3 台設備"]
+    assert [i["summary"] for i in operations["items"]] == ["登入", "刪除專案「M-9」和它所有的資料", "加入 3 台設備"]
     assert [i["username"] for i in operations["items"]] == ["root", "root", "amy"]
     assert operations["users"] == ["amy", "root"]
     assert operations["total"] == 3
     # 成功的登入可以不列；登入失敗屬於系統訊息，不受影響
     quiet = await env.get(hide_logins=True)
-    assert [i["summary"] for i in quiet["items"]] == ["刪除歲修「M-9」和它所有的資料", "加入 3 台設備"]
+    assert [i["summary"] for i in quiet["items"]] == ["刪除專案「M-9」和它所有的資料", "加入 3 台設備"]
     assert quiet["total"] == 2
     assert "登入失敗（來源 10.0.0.9）" in await env.summaries(kind="system", hide_logins=True)
     assert (operations["kept_days"], (await env.get(kind="system"))["kept_days"]) == (180, 14)
@@ -111,11 +111,15 @@ async def test_operations_and_system_messages_are_kept_apart(env: Env) -> None:
 
     assert await env.summaries(username="amy") == ["加入 3 台設備"]
     assert await env.summaries(maintenance_id="M-1") == ["加入 3 台設備"]
-    assert await env.summaries(search="歲修") == ["刪除歲修「M-9」和它所有的資料"]
+    assert await env.summaries(search="專案") == ["刪除專案「M-9」和它所有的資料"]
     assert await env.summaries(search="amy") == ["加入 3 台設備"]  # 搜尋也找得到人
     assert await env.summaries(days=1) == ["登入"]
     assert await env.summaries(kind="system", search="Traceback") == ["程式錯誤（ValueError）：GET /x"]
     assert (await env.http.get("/system-logs", params={"kind": "other"})).status_code == 400
+    # 給開發者的建議可以單獨列出來
+    await env.add("給開發者的建議：圖例看不懂", username="amy", module="feedback")
+    assert await env.summaries(feedback_only=True) == ["給開發者的建議：圖例看不懂"]
+    assert "給開發者的建議：圖例看不懂" not in await env.summaries(kind="system", feedback_only=True)
 
 
 async def test_level_numbers_follow_the_other_filters_but_not_the_level_itself(env: Env) -> None:
@@ -180,8 +184,12 @@ async def test_browser_error_reports_are_capped_in_size_and_number(env: Env) -> 
     # 一小時後又可以回報
     assert logs_api._allow_report(PM["user_id"], now=__import__("time").monotonic() + 3601) is True
 
+    # 沒登入的訪客也能回報，只是不知道是誰
     env.app.dependency_overrides.pop(get_current_user)
-    assert (await env.http.post("/system-logs/frontend-error", json={"summary": "a"})).status_code in (401, 403)
+    before = len(await env.all())
+    assert (await env.http.post("/system-logs/frontend-error", json={"summary": "a"})).json() == {"status": "ok"}
+    row = (await env.all())[-1]
+    assert len(await env.all()) == before + 1 and (row.user_id, row.maintenance_id) == (None, None)
 
 
 async def test_operations_are_kept_much_longer_than_system_messages(env: Env) -> None:
@@ -257,6 +265,12 @@ def test_health_check_does_not_fail_just_because_the_version_is_unknown(monkeypa
 
     monkeypatch.delenv("APP_VERSION", raising=False)
     monkeypatch.setattr(main, "pkg_version", missing)
+    # 沒裝成套件時看專案檔寫的版本
+    assert main.app_version() not in ("", "unknown")
+    # 連專案檔都讀不到也不可以丟例外
+    monkeypatch.setattr(main.Path, "read_text", lambda *a, **k: (_ for _ in ()).throw(OSError()))
     assert main.app_version() == "unknown"
+    monkeypatch.undo()
+    monkeypatch.setattr(main, "pkg_version", missing)
     monkeypatch.setenv("APP_VERSION", "v9")
     assert main.app_version() == "v9"

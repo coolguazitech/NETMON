@@ -21,11 +21,13 @@ vi.mock('@/utils/api', () => ({
 // Mock auth module — define inline, no external variable
 vi.mock('@/utils/auth', () => ({
   login: vi.fn(),
+  enterAsGuest: vi.fn(async () => ({ ok: true })),
+  guestName: { value: '' },
 }))
 
 import Login from '../views/Login.vue'
 import api from '@/utils/api'
-import { login as mockLogin } from '@/utils/auth'
+import { login as mockLogin, enterAsGuest } from '@/utils/auth'
 
 describe('Login', () => {
   beforeEach(() => {
@@ -49,6 +51,29 @@ describe('Login', () => {
     })
   }
 
+  it('lets Ora pull a random face now and then when idle, then go back', async () => {
+    vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const wrapper = createWrapper()
+    const ora = () => wrapper.find('[data-test="login-mascot"]').attributes('data-mood')
+    expect(ora()).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(25000)
+    await wrapper.vm.$nextTick()
+    const first = ora()
+    expect(['happy', 'worried', 'thinking', 'wow']).toContain(first)
+    await vi.advanceTimersByTimeAsync(3500)
+    await wrapper.vm.$nextTick()
+    expect(ora()).toBeUndefined()
+    // 下一次不會連續出同一個
+    await vi.advanceTimersByTimeAsync(25000)
+    await wrapper.vm.$nextTick()
+    expect(ora()).toBeTruthy()
+    expect(ora()).not.toBe(first)
+    wrapper.unmount()
+    random.mockRestore()
+    vi.useRealTimers()
+  })
+
   it('renders login form with username and password inputs', async () => {
     const wrapper = createWrapper()
     await flushPromises()
@@ -61,16 +86,6 @@ describe('Login', () => {
     const passwordInput = inputs.find(i => i.attributes('placeholder') === '請輸入密碼')
     expect(usernameInput).toBeTruthy()
     expect(passwordInput).toBeTruthy()
-  })
-
-  it('renders login and register tabs', async () => {
-    const wrapper = createWrapper()
-    await flushPromises()
-
-    const buttons = wrapper.findAll('button')
-    const tabTexts = buttons.map(b => b.text())
-    expect(tabTexts).toContain('登入')
-    expect(tabTexts).toContain('訪客註冊')
   })
 
   it('shows password toggle button', async () => {
@@ -99,62 +114,6 @@ describe('Login', () => {
     expect(submitBtn.text()).toContain('登入')
   })
 
-  it('switching to register tab shows registration form', async () => {
-    const wrapper = createWrapper()
-    await flushPromises()
-
-    // Click the register tab
-    const buttons = wrapper.findAll('button')
-    const registerTab = buttons.find(b => b.text() === '訪客註冊')
-    expect(registerTab).toBeTruthy()
-    await registerTab.trigger('click')
-
-    // Registration form should now be visible with its fields
-    const regUsernameInput = wrapper.find('input[placeholder="請設定帳號"]')
-    expect(regUsernameInput.exists()).toBe(true)
-
-    const regDisplayNameInput = wrapper.find('input[placeholder="您的名稱（不可與他人重複）"]')
-    expect(regDisplayNameInput.exists()).toBe(true)
-
-    const regPasswordInput = wrapper.find('input[placeholder="請設定密碼"]')
-    expect(regPasswordInput.exists()).toBe(true)
-
-    const regConfirmInput = wrapper.find('input[placeholder="再次輸入密碼"]')
-    expect(regConfirmInput.exists()).toBe(true)
-
-    // Submit button should say "申請帳號"
-    const submitBtn = wrapper.find('button[type="submit"]')
-    expect(submitBtn.text()).toContain('申請帳號')
-  })
-
-  it('registration form has maintenance_id selector', async () => {
-    const wrapper = createWrapper()
-    await flushPromises()
-
-    // Switch to register tab
-    const buttons = wrapper.findAll('button')
-    const registerTab = buttons.find(b => b.text() === '訪客註冊')
-    await registerTab.trigger('click')
-
-    // Should have a select element for maintenance selection
-    const select = wrapper.find('select')
-    expect(select.exists()).toBe(true)
-
-    // The select should contain the maintenance options loaded from API
-    const options = select.findAll('option')
-    // First option is the placeholder, plus 2 maintenance options
-    expect(options.length).toBe(3)
-    expect(options[1].text()).toContain('2026 Spring Maintenance')
-    expect(options[2].text()).toContain('2026 Fall Maintenance')
-  })
-
-  it('calls loadMaintenances on mount via api.get', async () => {
-    createWrapper()
-    await flushPromises()
-
-    expect(api.get).toHaveBeenCalledWith('/auth/maintenances-public')
-  })
-
   it('calls login from auth.js when form is submitted', async () => {
     mockLogin.mockResolvedValue({ ok: true })
 
@@ -173,5 +132,31 @@ describe('Login', () => {
     await flushPromises()
 
     expect(mockLogin).toHaveBeenCalledWith('testuser', 'testpass')
+  })
+
+  it('lets a visitor in without an account, and has no registration form any more', async () => {
+    const wrapper = createWrapper()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('訪客註冊')
+    expect(wrapper.find('select').exists()).toBe(false)
+    // 沒取名字不能進：寫備註時才知道是誰
+    expect(wrapper.find('[data-test="enter-guest"]').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-test="guest-form"]').trigger('submit')
+    expect(enterAsGuest).not.toHaveBeenCalled()
+    await wrapper.find('[data-test="guest-name"]').setValue('小明')
+    // 名字已經有人用：留在這頁，出錯的那一格標紅
+    enterAsGuest.mockResolvedValueOnce({ ok: false, error: '「小明」已經有人用了，換一個名字' })
+    await wrapper.find('[data-test="guest-form"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-test="guest-error"]').text()).toContain('已經有人用了')
+    expect(wrapper.find('[data-test="guest-name"]').classes()).toContain('bad')
+
+    await wrapper.find('[data-test="guest-name"]').setValue('小明2')
+    expect(wrapper.find('[data-test="guest-error"]').exists()).toBe(false)
+    await wrapper.find('[data-test="guest-form"]').trigger('submit')
+    await flushPromises()
+    expect(enterAsGuest).toHaveBeenLastCalledWith('小明2')
+    expect(mockLogin).not.toHaveBeenCalled()
   })
 })

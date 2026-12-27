@@ -3,7 +3,7 @@
 使用者只為每個型號寫一條標準（含 patch，例如 "R6723P01H02"）。
 每台設備撈回來的版本是否符合，依序由三個來源決定：
 
-1. 人工覆寫（這場歲修有人按過「算符合 / 算不符合」）
+1. 人工覆寫（這個專案有人按過「算符合 / 算不符合」）
 2. 字面完全一樣（只忽略大小寫和空白）：直接算符合，不用問 AI
 3. AI：把標準與設備回報的版本交給 AI，完全吻合才算符合 —
    主版本、P、patch（H）任何一段少了、多了、不同都是不符合
@@ -11,7 +11,7 @@
 寫法不一樣的，系統自己不猜。
 AI 的答案以（型號、標準、實際版本）為鍵存起來，同一題只問一次 —
 幾百台同型號同版本的設備只會產生一次呼叫。
-AI 沒設定或失敗時，結果是「需人工確認」，不會擋住任何功能。
+AI 沒設定或失敗時，結果是「待確認」，不會擋住任何功能。
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 KIND = "version_match"
 # 提示詞有實質修改時加一，舊答案就不會再被使用
-PROMPT_VERSION = 2
+PROMPT_VERSION = 3
 ANY_MODEL = "*"
 
 MATCH = "match"
@@ -66,18 +66,21 @@ boot-r6723p01.bin、system-r6723p01.bin 加上 patch 檔 SYSTEM-R6723P01H02.bin�
 R / Release / Version 字頭、補零（P1 與 P01）、"9.3(8)" 與 "9.3.8" 與檔名 \
 "nxos.9.3.8.bin"、HPE 的 "R6728P06" 與 "7.1.070 6728P06"。
 - 資訊不足以判斷時回答 uncertain，不要猜。
+- 每一題另外回答 sure：你對這個答案有十足把握才是 true。寫法沒見過、\
+套件檔名和標準對不太起來、要靠推測才能下結論，都是 false —— 這種題目會交給人判斷。
 
 使用者一次會給多題，每題有編號，各題互相獨立，請逐題判斷，每一題都要回答。
 
 只回一個 JSON，不要加任何其他文字：
 {"answers": [{"id": 題號, "verdict": "match" 或 "mismatch" 或 "uncertain", \
-"reason": "一句繁體中文的理由"}]}"""
+"sure": true 或 false, "reason": "一句繁體中文的理由"}]}"""
 
 
 class VersionAnswer(BaseModel):
     id: int
     verdict: str = ""
     reason: str = ""
+    sure: bool = True
 
 
 class VersionAnswers(BaseModel):
@@ -95,6 +98,18 @@ def batch_prompt(questions: list[dict[str, Any]]) -> str:
 
 
 # ── 純函式 ─────────────────────────────────────────────────────────
+
+
+def _settled(answer: VersionAnswer) -> str:
+    """AI 自己沒把握的答案不採用：交給人判斷。"""
+    return answer.verdict if answer.sure else UNCERTAIN
+
+
+def _reason(answer: VersionAnswer) -> str:
+    if answer.sure or answer.verdict == UNCERTAIN:
+        return answer.reason
+    lean = "符合" if answer.verdict == MATCH else "不符合"
+    return f"AI 沒有把握，傾向{lean}：{answer.reason}"
 
 
 def question(model: str | None, standard: str, actual: str) -> dict[str, Any]:
@@ -188,7 +203,7 @@ _cooldown: dict[str, float] = {}
 async def _load_judgements(
     session: AsyncSession, maintenance_id: str, hashes: set[str],
 ) -> dict[str, Judgement]:
-    """每題一個答案，這場歲修的人工覆寫優先於 AI 的共用答案。"""
+    """每題一個答案，這個專案的人工覆寫優先於 AI 的共用答案。"""
     if not hashes:
         return {}
     rows = (
@@ -289,7 +304,7 @@ async def set_override(
     note: str | None,
     user: str | None,
 ) -> None:
-    """人工覆寫這一題在這場歲修的答案；verdict=None 表示取消覆寫。"""
+    """人工覆寫這一題在這個專案的答案；verdict=None 表示取消覆寫。"""
     q = question(model, standard, actual)
     h = question_hash(q)
     await session.execute(
@@ -383,7 +398,7 @@ async def judge_pending(
         try:
             await store(batch, answers)
         except IntegrityError:
-            # 另一場歲修同時存了同一題的答案：答案已經在了
+            # 另一個專案同時存了同一題的答案：答案已經在了
             logger.info("version answers were stored by another run")
         stats["answered"] += len(answers)
         return [item for n, item in enumerate(batch, 1) if n not in answers]
@@ -409,7 +424,7 @@ async def judge_pending(
                 session.add(
                     Judgement(
                         maintenance_id="", kind=KIND, input_hash=h, input=q,
-                        verdict=answer.verdict, reason=answer.reason[:1000],
+                        verdict=_settled(answer), reason=_reason(answer)[:1000],
                         source="ai", model=ai.model,
                     )
                 )
@@ -438,7 +453,7 @@ _running: dict[str, asyncio.Task[Any]] = {}
 
 
 def ensure_judging(maintenance_id: str) -> bool:
-    """有待判定的題目時在背景問 AI；同一場歲修同時只跑一個。"""
+    """有待判定的題目時在背景問 AI；同一個專案同時只跑一個。"""
     from app.db.base import get_session_context
     from app.services.ai_client import get_ai_client
 

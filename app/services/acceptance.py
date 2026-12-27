@@ -1,19 +1,19 @@
 """
-歲修驗收的總計算：首頁和驗收報告都從這裡拿結果。
+驗收的總計算：首頁和驗收報告都從這裡拿結果。
 
 分成兩塊，各自有自己的通過率：
 
-- 設備驗收：只看「歲修後還存在」的設備（Device.in_acceptance 且未下線）。
+- 設備驗收：只看「維修後還存在」的設備（Device.in_acceptance 且未下線）。
   每個項目、每個驗收單位有三種狀態：
       pass     通過
       fail     不通過
       pending  還不能判定（沒資料、等 AI、等使用者確認、輸出裡沒有門檻）
   通過率 = pass / 全部，pending 不算通過也不算失敗。
-- 比對（Client 驗收）：以 MAC 為準看歲修前後的變化（規則在 case_service）。
+- 比對（Client 驗收）：以 MAC 為準看維修前後的變化（規則在 case_service）。
 
 使用者不需要逐台設定期望：
     版本           每個型號一條標準（version_check）
-    Uplink / PC    在系統撈到的連線上打勾確認（links）
+    UPLINK / PC    在系統撈到的連線上打勾確認（links）
     其餘           設備自己回報的狀態、模組自己的門檻、和第一次撈到的值比較
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import CaseStatus
+from app.core import roles
 from app.db.models import (
     AiParseJob,
     Case,
@@ -34,8 +34,10 @@ from app.db.models import (
     Device,
     InterfaceErrorRecord,
     LatestCollectionBatch,
+    MaintenanceConfig,
 )
 from app.services import auto_collect, device_data, links, version_check
+from app.core.enums import CaseStatus
 from app.services.ai_client import get_ai_client
 from app.services.case_service import (
     MISSING_FLAG,
@@ -53,7 +55,7 @@ PENDING = "pending"
 CHECKS: tuple[tuple[str, str], ...] = (
     ("ping", "設備 Ping"),
     ("version", "版本"),
-    ("uplink", "Uplink"),
+    ("uplink", "UPLINK"),
     ("transceiver", "光模組"),
     ("power", "電源"),
     ("fan", "風扇"),
@@ -146,16 +148,24 @@ def _version(
     verdict = check["verdict"]
     detail = f"目前 {entry['version']}，標準 {check['standard']}"
     ai = AI_JUDGED if check.get("source") == "ai" else ""
+    # 有人按過「算符合 / 算不符合」：畫面上可以取消
+    manual = check.get("source") == "human"
     if verdict == version_check.MATCH:
-        return _with_ai(_unit(device, PASS), ai)
+        # 通過的也帶著比對內容：使用者要能看到是拿什麼和什麼比，不同意可以改判
+        return {**_with_ai(_unit(device, PASS), ai), "detail": detail, "manual": manual}
     if verdict == version_check.MISMATCH:
         reason = check.get("reason")
-        return _with_ai(
-            _unit(device, FAIL, f"{detail}（{reason}）" if reason else detail), ai,
-        )
+        return {
+            **_with_ai(
+                _unit(device, FAIL, f"{detail}（{reason}）" if reason else detail), ai,
+            ),
+            "manual": manual,
+        }
     if verdict == version_check.PENDING:
         return _unit(device, PENDING, f"等待 AI 判定：{detail}")
-    return _unit(device, PENDING, f"需人工確認：{detail}")
+    # AI 沒把握的那幾題：把它的看法一起給人參考
+    hint = check.get("reason") if check.get("source") == "ai" else ""
+    return _unit(device, PENDING, f"待確認：{detail}（{hint}）" if hint else f"待確認：{detail}")
 
 
 def _healthy_count(
@@ -342,7 +352,7 @@ async def _counters_by_batch(
     return found
 
 
-async def _error_growth(
+async def error_growth_by_device(
     session: AsyncSession, maintenance_id: str, devices: list[Device],
 ) -> dict[int, tuple[list[str], str]]:
     """每台設備：和基準比，哪些介面的錯誤計數增加了。
@@ -409,7 +419,7 @@ async def reset_error_baseline(
 ) -> int:
     """「重新起算」：把這些設備現在的錯誤計數存成新的基準。
 
-    device_ids=None 表示這場歲修所有列入驗收的設備。只處理撈得到資料的設備。
+    device_ids=None 表示這個專案所有列入驗收的設備。只處理撈得到資料的設備。
     """
     from datetime import datetime, timezone
 
@@ -471,41 +481,52 @@ async def client_acceptance(
     """
     rows = (
         await session.execute(
-            select(Case.client_id, Case.change_flags).where(
+            # 略過的也算在內：略過只影響「客戶端」頁的排序，照常監控、照常驗收
+            select(
+                Case.client_id, Case.change_flags, Case.last_ping_reachable, Case.status,
+            ).where(
                 Case.maintenance_id == maintenance_id,
-                Case.status != CaseStatus.IGNORED,
             )
         )
     ).all()
     result = {
         "total": len(rows), "ok": 0, "moved": 0, "fail": 0,
-        # 這次沒看到、等下一次撈取確認的：不算通過也不算不通過
+        # 要人看一下的：Ping 得到但指標和基準不一樣，或從來沒有 Ping 通過
         "pending": 0,
         "missing": 0, "uncertain": 0, "no_ip": 0,
         # 跑到這批設備以外的（已算在不通過裡）
         "outside": 0,
         # ACL 或 IP 是 AI 從設備輸出解析出來的 Client 數
         "ai": 0,
+        # 還沒被略過的不通過／待確認：小助手只提醒這些（略過的照樣算在上面的數字裡）
+        "open": {"fail": 0, "pending": 0},
     }
     failing: list[int] = []
-    for client_id, flags in rows:
-        verdict = change_verdict(flags)
+    for client_id, stored, ping, case_status in rows:
+        skipped = case_status == CaseStatus.IGNORED
+        # Ping 一直在更新，兩次撈取之間也會變：和「客戶端」頁一樣用現在的結果，
+        # 不用上一次撈取時存下來的
+        flags = dict(stored or {})
+        verdict = change_verdict(flags, ping)
         if verdict == VERDICT_FAIL:
             result["fail"] += 1
-            failing.append(client_id)
+            if not skipped:
+                result["open"]["fail"] += 1
+                failing.append(client_id)
         elif verdict == VERDICT_PENDING:
             result["pending"] += 1
+            result["open"]["pending"] += not skipped
         elif verdict == VERDICT_MOVED:
             result["moved"] += 1
         else:
             result["ok"] += 1
-        if (flags or {}).get(MISSING_FLAG):
+        if flags.get(MISSING_FLAG):
             result["missing"] += 1
-        if (flags or {}).get("outside"):
+        if flags.get("outside"):
             result["outside"] += 1
 
     if rows:
-        counted = {client_id for client_id, _ in rows}
+        counted = {client_id for client_id, *_ in rows}
         newest = (
             select(func.max(ClientRecord.id))
             .where(
@@ -603,7 +624,7 @@ def _tally(units: list[dict[str, Any]], ignored_of: dict[int, set[str]], key: st
 
 
 async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
-    """整場歲修的驗收結果。"""
+    """整個專案的驗收結果。"""
     devices = (
         await session.execute(
             select(Device)
@@ -624,7 +645,7 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
     )
     if any(c and c["verdict"] == version_check.PENDING for c in version_checks.values()):
         version_check.ensure_judging(maintenance_id)
-    growth = await _error_growth(session, maintenance_id, scope)
+    growth = await error_growth_by_device(session, maintenance_id, scope)
     first_power = await _first_healthy(session, maintenance_id, "get_power")
     first_fan = await _first_healthy(session, maintenance_id, "get_fan")
     waiting = await _waiting_ai(session, maintenance_id)
@@ -667,7 +688,7 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
         else:
             units["error_count"].append(_unit(device, PASS))
 
-    # Uplink：一台設備一個驗收單位，使用者核對後手動通過；內容變了就退回待確認
+    # UPLINK：一台設備一個驗收單位，使用者核對後手動通過；內容變了就退回待確認
     for entry in uplink_view["devices"]:
         units["uplink"].append({
             "device_id": entry["device_id"], "device": entry["device"],
@@ -693,6 +714,14 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
         "unmarked_gateways": uplink_view["unmarked_gateways"],
     }
     models = {d.model for d in scope if d.model}
+    last_full = await auto_collect.last_full_collect(session, maintenance_id)
+    maintenance = (
+        await session.execute(
+            select(MaintenanceConfig).where(
+                MaintenanceConfig.maintenance_id == maintenance_id,
+            )
+        )
+    ).scalars().first()
     return {
         "maintenance_id": maintenance_id,
         "devices": {
@@ -712,10 +741,15 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
             # 只算驗收範圍內的：Gateway 也汰換時，舊的兩台移出驗收後，
             # 新的兩台沒標就會提醒
             "gateways": sum(1 for d in scope if d.is_gateway),
-            # 版本、電源、風扇、光模組、介面錯誤、Uplink 的結果是這個時間撈的
-            "last_full_collect": _iso_utc(
-                await auto_collect.last_full_collect(session, maintenance_id)
+            # 標成閘道、角色卻不是 RT 的
+            "gateways_wrong_role": sorted(
+                d.hostname or d.ip_address for d in scope
+                if d.is_gateway and not roles.can_be_gateway(d.hostname)
             ),
+            # 版本、電源、風扇、光模組、介面錯誤、UPLINK 的結果是這個時間撈的
+            "last_full_collect": _iso_utc(last_full),
+            # 設備清單動過之後還沒重撈：這些結果是異動前的
+            "list_changed": auto_collect.list_changed_since(maintenance, last_full),
             # 看起來被換掉的舊設備：提示使用者一鍵移出驗收（系統不自動排除）
             "replaced": sorted(
                 [
@@ -822,7 +856,7 @@ def _summary_text(check: dict[str, Any]) -> str:
     if check["fail_count"]:
         text += f"，{check['fail_count']} 不通過"
     if check["pending_count"]:
-        text += f"，{check['pending_count']} 待處理"
+        text += f"，{check['pending_count']} 待確認"
     return text
 
 

@@ -48,6 +48,53 @@ describe('auth utilities', () => {
   })
 })
 
+describe('三種身分', () => {
+  beforeEach(() => {
+    localStorageMock.clear()
+    vi.resetModules()
+    vi.clearAllMocks()
+  })
+
+  const signedIn = async (user) => {
+    localStorageMock.setItem('auth_token', 't')
+    localStorageMock.setItem('auth_user', JSON.stringify(user))
+    return import('../utils/auth')
+  }
+
+  it('a visitor gets in without an account and cannot change anything', async () => {
+    const auth = await import('../utils/auth')
+    expect(auth.isAuthenticated.value).toBe(false)
+    // 名字被別人用了：進不去
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, json: async () => ({ detail: '已經有人用了' }) })
+    expect(await auth.enterAsGuest('小明')).toEqual({ ok: false, error: '已經有人用了' })
+    expect(auth.isAuthenticated.value).toBe(false)
+
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ token: 'g-token', name: '小明' }) })
+    expect(await auth.enterAsGuest(' 小明 ')).toEqual({ ok: true })
+    expect(auth.guestName.value).toBe('小明')
+    expect(auth.getAuthHeaders()).toEqual({ Authorization: 'Bearer g-token' })
+    auth.setCurrentMaintenance('M1')
+    expect([auth.isAuthenticated.value, auth.isLoggedIn.value, auth.isGuest.value, auth.canWrite.value])
+      .toEqual([true, false, true, false])
+    auth.logout()
+    expect(auth.isAuthenticated.value).toBe(false)
+  })
+
+  it('a project owner can change only their own project', async () => {
+    const auth = await signedIn({ role: 'PM', maintenance_id: 'M1' })
+    auth.setCurrentMaintenance('M1')
+    expect(auth.canWrite.value).toBe(true)
+    auth.setCurrentMaintenance('M2')
+    expect(auth.canWrite.value).toBe(false)
+  })
+
+  it('root can change every project', async () => {
+    const auth = await signedIn({ role: 'ROOT', maintenance_id: null })
+    auth.setCurrentMaintenance('M2')
+    expect([auth.canWrite.value, auth.isRoot.value]).toEqual([true, true])
+  })
+})
+
 describe('login function', () => {
   beforeEach(() => {
     localStorageMock.clear()

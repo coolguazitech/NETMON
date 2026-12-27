@@ -276,6 +276,14 @@ class Settings(BaseSettings):
         default=24,
         description="JWT token expiration time in hours",
     )
+    max_maintenances: int = Field(
+        default=3, ge=1,
+        description="最多同時幾個專案（每個專案都會定時撈設備、Ping 客戶端）。",
+    )
+    guest_name_days: int = Field(
+        default=30, ge=1,
+        description="訪客取的名字保留幾天；這麼久沒再進來，別人才可以用同一個名字。",
+    )
 
     # Collection Mode
     collection_mode: str = Field(

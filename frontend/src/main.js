@@ -2,7 +2,7 @@ import { createApp } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import App from './App.vue'
 import './style.css'
-import { isAuthenticated, isRoot, initAuth } from './utils/auth'
+import { isAuthenticated, isLoggedIn, isRoot, initAuth } from './utils/auth'
 import { setupErrorReporter } from './utils/errorReporter'
 
 // 路由設定
@@ -83,7 +83,7 @@ router.beforeEach(async (to, from, next) => {
   }
 
   // 已登入時不能進入登入頁
-  if (to.meta.guest && isAuthenticated.value) {
+  if (to.meta.guest && isLoggedIn.value) {
     return next({ name: 'Dashboard' })
   }
 

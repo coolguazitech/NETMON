@@ -7,7 +7,7 @@ import SystemLogs from '../views/SystemLogs.vue'
 import api from '@/utils/api'
 
 const OPERATIONS = [
-  { id: 3, level: 'WARNING', source: 'user', summary: '刪除歲修「M-9」和它所有的資料', username: 'root', maintenance_id: 'M-9', created_at: '2026-12-20T03:00:00', detail: null },
+  { id: 3, level: 'WARNING', source: 'user', summary: '刪除專案「M-9」和它所有的資料', username: 'root', maintenance_id: 'M-9', created_at: '2026-12-20T03:00:00', detail: null },
   { id: 2, level: 'INFO', source: 'user', summary: '把 2 台設備移出驗收', username: 'amy', maintenance_id: 'M-1', created_at: '2026-12-20T02:00:00', detail: null },
 ]
 const SYSTEM = [
@@ -51,7 +51,7 @@ describe('日誌', () => {
     expect(lastParams()).toEqual({ kind: 'operations', page: 1, page_size: 50, hide_logins: true })
     const [first, second] = rows(wrapper)
     expect(first).toContain('root')
-    expect(first).toContain('刪除歲修「M-9」和它所有的資料')
+    expect(first).toContain('刪除專案「M-9」和它所有的資料')
     expect(first).toContain('M-9')
     expect(second).toContain('amy')
     expect(second).toContain('把 2 台設備移出驗收')
@@ -82,12 +82,12 @@ describe('日誌', () => {
     const before = listCalls.length
     const search = wrapper.find('[data-test="search"]')
     await search.setValue('歲')
-    await search.setValue('歲修')
+    await search.setValue('專案')
     expect(listCalls.length).toBe(before)
     vi.advanceTimersByTime(400)
     await flushPromises()
     expect(listCalls.length).toBe(before + 1)
-    expect(lastParams().search).toBe('歲修')
+    expect(lastParams().search).toBe('專案')
   })
 
   it('shows system messages in Chinese with numbers per level and details on demand', async () => {
@@ -175,5 +175,13 @@ describe('日誌', () => {
     await wrapper.find('[data-test="hide-logins"]').setValue(false)
     await flushPromises()
     expect(lastParams().hide_logins).toBeUndefined()
+  })
+
+  it('can list only the suggestions people sent to the developers', async () => {
+    const wrapper = await createWrapper()
+    expect(lastParams().feedback_only).toBeUndefined()
+    await wrapper.find('[data-test="feedback-only"]').setValue(true)
+    await flushPromises()
+    expect(lastParams().feedback_only).toBe(true)
   })
 })

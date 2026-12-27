@@ -2,7 +2,7 @@
 資料保留與清理服務。
 
 只清太舊、而且已經不是最新也不是基準的批次，以及舊的系統日誌。
-暫停的歲修不會被清：歲修做完暫停，過一陣子回來還要能看結果、匯出報告。
+暫停的專案不會被清：專案做完暫停，過一陣子回來還要能看結果、匯出報告。
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class RetentionService:
 
     async def cleanup_old_batches(self, retention_days: int = 7) -> dict[str, int]:
         """
-        清理活躍歲修中超過 retention_days 的非最新 batch。
+        清理活躍專案中超過 retention_days 的非最新 batch。
 
         保留 latest_collection_batches 指向的 batch（目前使用中），
         刪除同 maintenance + collection_type 下超齡的舊 batch。
@@ -109,7 +109,7 @@ class RetentionService:
             )
 
             # 刪除：collected_at < cutoff 且不是 latest、也不是基準的 batch
-            # 暫停中的歲修不動：它不會再有新資料，中間的紀錄刪了就補不回來
+            # 暫停中的專案不動：它不會再有新資料，中間的紀錄刪了就補不回來
             active_ids = select(MaintenanceConfig.maintenance_id).where(
                 MaintenanceConfig.is_active.is_(True),
             )

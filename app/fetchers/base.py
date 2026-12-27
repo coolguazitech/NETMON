@@ -73,7 +73,7 @@ class FetchContext(BaseModel):
     - {hostname}: 設備 hostname
     - {device_type}: 設備類型（hpe/ios/nxos）
     - {tenant_group}: 租戶群組（f18/f9/etc）
-    - {maintenance_id}: 歲修 ID
+    - {maintenance_id}: 專案 ID
 
     可選欄位：
     - params 字典中的任意 key 也可作為佔位符
@@ -85,7 +85,7 @@ class FetchContext(BaseModel):
         switch_hostname: 目標 switch hostname（必傳，用於存入 DB）
         device_type: 設備類型（必傳）
         tenant_group: 租戶群組（必傳）
-        maintenance_id: 歲修 ID（可選，傳遞給 API 作為 query param）
+        maintenance_id: 專案 ID（可選，傳遞給 API 作為 query param）
         params: 額外參數字典（可選）
         http: httpx.AsyncClient（可選，由框架注入）
     """

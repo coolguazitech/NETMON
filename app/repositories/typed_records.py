@@ -290,7 +290,7 @@ class TypedRecordRepository(Generic[RecordT]):
         self,
         maintenance_id: str,
     ) -> list[dict[str, Any]]:
-        """查整個歲修中哪些設備有過變化、變了幾次。"""
+        """查整個專案中哪些設備有過變化、變了幾次。"""
         stmt = (
             select(
                 CollectionBatch.switch_hostname,

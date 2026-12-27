@@ -24,7 +24,7 @@ const device = (id, name, extra = {}) => ({
     ],
   }],
   uplink_count: 2, state: 'pending', reason: '等你核對後按通過', changes: [], removed: [],
-  ignored: false, confirmed: null, confirmable: true,
+  ignored: false, confirmed: null, confirmable: true, expected: [], neighbors: ['agg-1', 'agg-2'],
   level: 'ok', score: 0, findings: [], tracked: false, ai: null, ...extra,
 })
 
@@ -65,10 +65,11 @@ beforeEach(() => {
         collected: false, groups: [], uplink_count: 0, confirmable: false, reason: '設備連不到，無法判定',
       }),
       device(5, 'edge-5', {
-        groups: [], uplink_count: 0, confirmable: false, reason: '沒有看到 Uplink：請確認線路',
+        groups: [], uplink_count: 0, confirmable: false, reason: '沒有看到 UPLINK：請確認線路',
       }),
     ],
     unmarked_gateways: [],
+    inventory: ['agg-1', 'agg-2', 'agg-9', 'edge-1'],
     pairs: [],
     ai_enabled: false,
   }
@@ -100,6 +101,10 @@ beforeEach(() => {
       if (!body.device_ids.includes(d.device_id) || !d.collected) continue
       d.state = !body.confirmed ? 'pending' : body.verdict === 'fail' ? 'fail' : 'pass'
       d.changes = []
+      // 和伺服器一樣：指定的和現在接的一樣的埠不記
+      const current = Object.fromEntries(d.groups.flatMap((g) => g.members.map((m) => [m.local, m.peer])))
+      d.expected = body.confirmed && body.verdict === 'fail'
+        ? (body.expected || []).filter((w) => !w.local || current[w.local] !== w.peer).map((w) => ({ ...w })) : []
       d.confirmed = body.confirmed ? { by: 'me', at: '2026-12-20T03:00:00' } : null
     }
     return { data: { ...structuredClone(server), updated: body.device_ids.length } }
@@ -121,7 +126,7 @@ describe('UplinkReview', () => {
     expect(long.attributes('title')).toBe('S1-L1_B_R01-M2-0-11-AGG-X.example.com')
     expect(long.text()).toContain('AGG')
     expect(long.text()).toContain('…')
-    expect(card.text()).toContain('Uplink 2 條')
+    expect(card.text()).toContain('UPLINK 2 條')
     expect(card.find('[data-test="group-1-Po1"]').text()).toContain('2 個成員')
         expect(card.find('[data-test="member-1-Te1/0/50"]').text()).toContain('agg-2')
     expect(card.find('[data-test="state-1"]').text()).toBe('等你核對')
@@ -136,13 +141,14 @@ describe('UplinkReview', () => {
     // 差異直接標在表格上：少掉的那條留在原本的 Port-Channel 裡，整組不見的另外列
     const gone = card.find('[data-test="removed-3-Te1/0/50"]')
     expect(gone.text()).toContain('agg-2')
-    expect(gone.text()).toContain('少了')
+    expect(gone.text()).toContain('這次不見了')
     expect(card.find('[data-test="group-3-Po1"]').attributes('rowspan')).toBe('3')
     expect(card.find('[data-test="group-3-Po7"]').text()).toContain('現在沒有了')
     const broken = card.find('[data-test="member-3-Te1/0/50"]').text()
-    expect(broken).toContain('沒有鄰居')
-    expect(broken).toContain('多的')
-    expect(broken).toContain('沒連上')
+    expect(broken).toContain('沒看到鄰居')
+    expect(broken).toContain('這次新增')
+    expect(broken).toContain('down')
+    expect(broken).not.toContain('埠 Down')   // 格子上已經寫了，右邊不重複
     // 出問題的那一格直接上色
     expect(card.find('[data-test="spot-3-Te1/0/50-local"]').classes()).toContain('spot')
     expect(card.find('[data-test="pass-3"]').text()).toBe('重新核對，通過')
@@ -155,18 +161,30 @@ describe('UplinkReview', () => {
 
     expect(api.put).toHaveBeenCalledWith(`/inventory/${MID}/uplinks/confirm`, { device_ids: [1], confirmed: true })
     expect(wrapper.emitted('changed')).toHaveLength(1)
-    // 剛判定的先留在原地（按錯了可以馬上取消），換分頁才離開待處理
-    expect(wrapper.find('[data-test="state-1"]').text()).toContain('✓ 通過')
+    // 剛判定的先留在原地（按錯了可以馬上取消），換分頁才離開待確認
+    expect(wrapper.find('[data-test="state-1"]').text()).toContain('通過（')
     expect(wrapper.find('[data-test="undo-1"]').exists()).toBe(true)
 
     await wrapper.find('[data-test="tab-passed"]').trigger('click')
     await wrapper.find('[data-test="tab-todo"]').trigger('click')
     expect(wrapper.find('[data-test="device-1"]').exists()).toBe(false)
     await wrapper.find('[data-test="tab-passed"]').trigger('click')
-    expect(wrapper.find('[data-test="state-1"]').text()).toContain('✓ 通過')
+    expect(wrapper.find('[data-test="state-1"]').text()).toContain('通過（')
     await wrapper.find('[data-test="undo-1"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenLastCalledWith(`/inventory/${MID}/uplinks/confirm`, { device_ids: [1], confirmed: false })
+  })
+
+  it('opens on the tab an alert pointed at', async () => {
+    server.devices[0].state = 'fail'
+    const wrapper = mount(UplinkReview, { props: { maintenanceId: MID, canWrite: true, show: { tab: 'fail' } } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="device-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="device-3"]').exists()).toBe(false)
+
+    await wrapper.setProps({ show: { tab: 'pending' } })
+    expect(wrapper.find('[data-test="device-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="device-3"]').exists()).toBe(true)
   })
 
   it('cannot pass devices with nothing to look at', async () => {
@@ -175,28 +193,45 @@ describe('UplinkReview', () => {
     expect(wrapper.find('[data-test="pass-4"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="state-4"]').text()).toBe('設備連不到，無法判定')
     expect(wrapper.find('[data-test="pass-5"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="device-5"]').text()).toContain('沒有看到 Uplink')
+    expect(wrapper.find('[data-test="device-5"]').text()).toContain('沒有看到 UPLINK')
   })
 
-  it('skips a device that has no upstream by design, after asking', async () => {
+  it('skips ticked devices that have no upstream by design, asking once', async () => {
     const wrapper = await mountIt()
+    expect(wrapper.find('[data-test="skip-picked"]').exists()).toBe(false)
     window.confirm = vi.fn(() => false)
-    await wrapper.find('[data-test="skip-5"]').trigger('click')
+    await wrapper.find('[data-test="pick-5"]').setValue(true)
+    expect(window.confirm).not.toHaveBeenCalled()   // 勾選本身不問
+    expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 1 台')
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
+    await flushPromises()
+    expect(window.confirm).toHaveBeenCalledTimes(1)
     expect(api.put).not.toHaveBeenCalled()
 
     window.confirm = vi.fn(() => true)
-    await wrapper.find('[data-test="skip-5"]').trigger('click')
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
     await flushPromises()
+    expect(window.confirm).toHaveBeenCalledTimes(1)
     expect(api.put).toHaveBeenCalledWith(`/dashboard/maintenance/${MID}/device/5/toggle-ignore/uplink`)
     expect(wrapper.emitted('changed')).toHaveLength(1)
-    expect(wrapper.find('[data-test="skip-5"]').text()).toBe('取消略過')   // 留在原地，可以馬上改回來
+    // 留在原地、還勾著，可以馬上改回來
+    expect(wrapper.find('[data-test="device-5"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="unskip-picked"]').exists()).toBe(true)
 
     await wrapper.find('[data-test="tab-skipped"]').trigger('click')
     await wrapper.find('[data-test="tab-todo"]').trigger('click')
-    expect(wrapper.find('[data-test="device-5"]').exists()).toBe(false)   // 不再算待處理
+    expect(wrapper.find('[data-test="device-5"]').exists()).toBe(false)   // 不再算待確認
     await wrapper.find('[data-test="tab-skipped"]').trigger('click')
     expect(wrapper.find('[data-test="state-5"]').text()).toBe('已略過，不驗收')
-    expect(wrapper.find('[data-test="skip-5"]').text()).toBe('取消略過')
+
+    // 改回來不用問
+    api.put.mockClear()
+    window.confirm = vi.fn(() => true)
+    await wrapper.find('[data-test="unskip-picked"]').trigger('click')
+    await flushPromises()
+    expect(window.confirm).not.toHaveBeenCalled()
+    expect(api.put).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="clear-picked"]').exists()).toBe(false)
   })
 
   it('keeps the long explanation folded until asked, and reloads when told to', async () => {
@@ -237,12 +272,15 @@ describe('UplinkReview', () => {
     ...extra,
   })
 
-  it('asks the user to confirm upstream pairs, proposed or picked by hand', async () => {
+  it('uses the pairs the system worked out, and lets the user confirm or pick by hand', async () => {
     server.pairs = [pair([11, 12], false), pair([13, 14], false), pair([15], false, { shared: 0 })]
     const wrapper = await mountIt()
 
-    // 有候選沒確認：一打開就展開
-    expect(wrapper.find('[data-test="pairs-waiting"]').text()).toContain('3 個候選')
+    // 系統推測的直接採用：不是待辦，面板也不自動打開
+    expect(wrapper.find('[data-test="pairs-guessed"]').text()).toContain('系統推測 3 個')
+    expect(wrapper.find('[data-test="pair-11-12"]').exists()).toBe(false)
+    await wrapper.find('[data-test="pairs-toggle"]').trigger('click')
+    expect(wrapper.find('[data-test="pair-11-12"]').text()).toContain('系統推測')
     const row = wrapper.find('[data-test="pair-11-12"]')
     expect(row.text()).toContain('下游 3 台，其中 3 台的 Port-Channel 同時接到這兩台')
     expect(wrapper.find('[data-test="pair-15"]').text()).toContain('單獨一台')
@@ -250,7 +288,7 @@ describe('UplinkReview', () => {
     await wrapper.find('[data-test="pair-confirm-11-12"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith(`/inventory/${MID}/uplinks/pairs`, { device_ids: [11, 12], confirmed: true })
-    expect(wrapper.find('[data-test="pair-11-12"]').text()).toContain('✓ 已確認')
+    expect(wrapper.find('[data-test="pair-11-12"]').text()).toContain('你確認的')
     await wrapper.find('[data-test="pair-undo-11-12"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenLastCalledWith(`/inventory/${MID}/uplinks/pairs`, { device_ids: [11, 12], confirmed: false })
@@ -268,8 +306,8 @@ describe('UplinkReview', () => {
     server.devices[0] = device(1, 'edge-1', {
       level: 'suspect', score: 50,
       findings: [
-        { code: 'split', level: 'suspect', text: 'Uplink 接到 2 個不同的上游對：a / b；c / d' },
-        { code: 'single', level: 'watch', text: '只有一條 Uplink' },
+        { code: 'split', level: 'suspect', text: 'UPLINK 接到 2 個不同的上游對：a / b；c / d' },
+        { code: 'single', level: 'watch', text: '只有一條 UPLINK' },
       ],
       ai: '第二條可能接錯櫃。',
     })
@@ -299,25 +337,51 @@ describe('UplinkReview', () => {
     expect(wrapper.find('[data-test="device-1"]').exists()).toBe(true)
   })
 
+  it('rejects outright in one click, without opening the form', async () => {
+    const wrapper = await mountIt()
+    await wrapper.find('[data-test="reject-plain-1"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith(`/inventory/${MID}/uplinks/confirm`, {
+      device_ids: [1], confirmed: true, verdict: 'fail', expected: [],
+    })
+    expect(wrapper.find('[data-test="reject-form-1"]').exists()).toBe(false)
+  })
+
   it('rejects a device, lists it under its own tab, and tracks one to keep it on top', async () => {
     const wrapper = await mountIt()
     await wrapper.find('[data-test="reject-1"]').trigger('click')
+    // 一個埠一列，預設是它現在接的那一台；只改接錯的那一個
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="reject-form-1"]').findAll('.want-row')).toHaveLength(2)
+    const choices = wrapper.find('[data-test="want-1-1"]').findAll('option').map((o) => o.text())
+    expect(choices).toEqual(['agg-2（現在接的，沒接錯）', '目前都沒看到正確的鄰居', 'agg-1', 'agg-9'])
+    await wrapper.find('[data-test="want-1-1"]').setValue('agg-9')
+    await wrapper.find('[data-test="reject-confirm-1"]').trigger('click')
     await flushPromises()
 
-    expect(api.put).toHaveBeenCalledWith(`/inventory/${MID}/uplinks/confirm`, { device_ids: [1], confirmed: true, verdict: 'fail' })
+    expect(api.put).toHaveBeenCalledWith(`/inventory/${MID}/uplinks/confirm`, {
+      device_ids: [1], confirmed: true, verdict: 'fail',
+      expected: [
+        { port_channel: 'Po1', local: 'Te1/0/49', peer: 'S1-L1_B_R01-M2-0-11-AGG-X.example.com' },
+        { port_channel: 'Po1', local: 'Te1/0/50', peer: 'agg-9' },
+      ],
+    })
+    expect(wrapper.find('[data-test="reject-form-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="expected-1-Te1/0/50"]').text()).toBe('應接 agg-9')
+    expect(wrapper.find('[data-test="expected-1-Te1/0/49"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="undo-1"]').text()).toBe('取消不通過')
     await wrapper.find('[data-test="tab-failed"]').trigger('click')
     await wrapper.find('[data-test="tab-todo"]').trigger('click')
     expect(wrapper.find('[data-test="device-1"]').exists()).toBe(false)
     await wrapper.find('[data-test="tab-failed"]').trigger('click')
-    expect(wrapper.find('[data-test="state-1"]').text()).toContain('✗ 不通過')
+    expect(wrapper.find('[data-test="state-1"]').text()).toContain('不通過（')
     expect(wrapper.find('[data-test="undo-1"]').text()).toBe('取消不通過')
     expect(wrapper.find('[data-test="reject-1"]').exists()).toBe(false)
 
     await wrapper.find('[data-test="track-1"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenLastCalledWith(`/inventory/${MID}/uplinks/track`, { device_ids: [1], tracked: true })
-    expect(wrapper.find('[data-test="track-1"]').text()).toContain('追蹤中')
+    expect(wrapper.find('[data-test="track-1"]').text()).toBe('★')
   })
 
   it('asks the AI for explanations only when it is set up and something is suspect', async () => {

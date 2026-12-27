@@ -35,7 +35,7 @@ class Env:
             "maintenance_id": maintenance_id,
         }
 
-    async def create(self, username: str, role: str = "GUEST", **values: Any):
+    async def create(self, username: str, role: str = "PM", **values: Any):
         body = {
             "username": username, "password": PASSWORD, "display_name": username.title(),
             "role": role, "maintenance_id": None if role == "ROOT" else MID, **values,
@@ -101,35 +101,58 @@ async def test_new_accounts_need_a_usable_name_password_and_maintenance(env: Env
     assert await detail("amy", password="short") == "密碼至少要 8 個字元"
     assert "帳號要 3 到 50 個字" in await detail("a/b")
     assert await detail("amy", display_name="  ") == "顯示名稱為必填欄位"
-    assert await detail("amy", maintenance_id=None) == "執秘和訪客必須指定歲修"
-    assert await detail("amy", maintenance_id="NOPE") == "歲修「NOPE」不存在"
+    assert await detail("amy", maintenance_id=None) == "專案負責人 必須指定專案"
+    assert await detail("amy", maintenance_id="NOPE") == "專案「NOPE」不存在"
     assert "無效的角色" in await detail("amy", role="guest")
+    assert await detail("amy", role="GUEST") == "訪客不需要帳號"
 
     assert (await env.create("amy")).status_code == 201
     assert "已存在" in await detail("amy", display_name="Other")
     assert "已被使用" in await detail("amy2", display_name="Amy")
-    # 管理員不指派歲修
+    # 管理員不指派專案
     boss = (await env.create("boss", "ROOT", maintenance_id=MID)).json()
     assert boss["maintenance_id"] is None
+    # 沒說角色就是專案負責人
+    plain = await env.http.post("/users", json={
+        "username": "carol", "password": PASSWORD, "display_name": "Carol", "maintenance_id": MID,
+    })
+    assert (plain.status_code, plain.json()["role"]) == (201, "PM")
 
 
 async def test_a_maintenance_can_have_more_than_one_pm(env: Env) -> None:
     assert (await env.create("amy", "PM")).status_code == 201
     assert (await env.create("bob", "PM")).status_code == 201
-    carol = (await env.create("carol")).json()["id"]
-    promoted = await env.http.put(f"/users/{carol}", json={"role": "PM"})
-    assert (promoted.status_code, promoted.json()["role"]) == (200, "PM")
+    carol = (await env.create("carol", "ROOT")).json()["id"]
+    moved = await env.http.put(f"/users/{carol}", json={"role": "PM", "maintenance_id": MID})
+    assert (moved.status_code, moved.json()["role"], moved.json()["maintenance_id"]) == (200, "PM", MID)
+
+
+async def test_a_pm_cannot_be_moved_to_another_maintenance(env: Env) -> None:
+    amy = (await env.create("amy", "PM")).json()["id"]
+
+    for change in ({"maintenance_id": "M-2"}, {"role": "PM", "maintenance_id": "M-2"}):
+        moved = await env.http.put(f"/users/{amy}", json=change)
+        assert (moved.status_code, moved.json()["detail"]) == (400, "專案負責人建立後不能換專案")
+    assert (await env.get(amy)).maintenance_id == MID
+
+    # 其他欄位照樣能改；專案原樣送回來也可以
+    same = await env.http.put(f"/users/{amy}", json={"display_name": "Amy 2", "maintenance_id": MID})
+    assert (same.status_code, same.json()["maintenance_id"]) == (200, MID)
 
 
 async def test_role_changes_keep_the_maintenance_assignment_consistent(env: Env) -> None:
-    amy = (await env.create("amy", "PM")).json()["id"]
+    # 專案負責人不能升成管理員
+    pm = (await env.create("pat", "PM")).json()["id"]
+    up = await env.http.put(f"/users/{pm}", json={"role": "ROOT"})
+    assert (up.status_code, up.json()["detail"]) == (400, "專案負責人不能改成管理員")
+    assert (await env.get(pm)).role == UserRole.PM
 
-    to_root = await env.http.put(f"/users/{amy}", json={"role": "ROOT"})
-    assert (to_root.json()["role"], to_root.json()["maintenance_id"]) == ("ROOT", None)
+    # 管理員可以降成專案負責人
+    amy = (await env.create("amy", "ROOT")).json()["id"]
 
-    # 改回執秘一定要一起給歲修；也不能把歲修改成空的或不存在的
+    # 改回專案負責人一定要一起給專案；也不能把專案改成空的或不存在的
     back = await env.http.put(f"/users/{amy}", json={"role": "PM"})
-    assert (back.status_code, back.json()["detail"]) == (400, "執秘和訪客必須指定歲修")
+    assert (back.status_code, back.json()["detail"]) == (400, "專案負責人 必須指定專案")
     assert (await env.get(amy)).role == UserRole.ROOT
     ok = await env.http.put(f"/users/{amy}", json={"role": "PM", "maintenance_id": "M-2"})
     assert (ok.json()["role"], ok.json()["maintenance_id"]) == ("PM", "M-2")
@@ -137,13 +160,18 @@ async def test_role_changes_keep_the_maintenance_assignment_consistent(env: Env)
         assert (await env.http.put(f"/users/{amy}", json={"maintenance_id": bad})).status_code == 400
     assert (await env.get(amy)).maintenance_id == "M-2"
 
+    # 訪客不是一種帳號：不能把人改成訪客
+    guest = await env.http.put(f"/users/{amy}", json={"role": "GUEST"})
+    assert (guest.status_code, guest.json()["detail"]) == (400, "訪客不需要帳號")
+    assert (await env.get(amy)).role == UserRole.PM
+
 
 async def test_there_is_always_an_active_root_and_nobody_removes_themselves(env: Env) -> None:
     # 唯一的管理員：別人不能停用、降級、刪除他；他自己也不行
     boss = (await env.create("boss", "ROOT")).json()["id"]
     await env.http.put(f"/users/{boss}", json={"is_active": False})  # 現在只剩 root 是啟用的
     env.login(boss)  # 假設 boss 的憑證還在
-    for change in ({"is_active": False}, {"role": "GUEST", "maintenance_id": MID}):
+    for change in ({"is_active": False}, {"role": "PM", "maintenance_id": MID}):
         refused = await env.http.put("/users/1", json=change)
         assert (refused.status_code, refused.json()["detail"]) == (400, "系統至少要有一位啟用中的管理員")
     assert (await env.http.delete("/users/1")).json()["detail"] == "系統至少要有一位啟用中的管理員"
@@ -163,7 +191,7 @@ async def test_there_is_always_an_active_root_and_nobody_removes_themselves(env:
 async def test_activating_and_deleting_ordinary_accounts(env: Env) -> None:
     async with env.factory() as s:
         s.add(User(
-            id=7, username="guest", display_name="Guest", role=UserRole.GUEST,
+            id=7, username="amy", display_name="Amy", role=UserRole.PM,
             password_hash="hash", is_active=False, maintenance_id=MID,
         ))
         await s.commit()
@@ -172,3 +200,29 @@ async def test_activating_and_deleting_ordinary_accounts(env: Env) -> None:
     assert (await env.http.delete("/users/7")).status_code == 204
     assert (await env.http.delete("/users/7")).status_code == 404
     assert (await env.http.post("/users/99/reset-password", json={"new_password": PASSWORD})).status_code == 404
+
+
+async def test_an_account_cannot_take_a_name_a_guest_is_using(env: Env) -> None:
+    from datetime import timedelta
+
+    from app.core.config import settings
+    from app.core.timezone import now_utc
+    from app.db.models import GuestName
+
+    today = now_utc().replace(tzinfo=None)
+    long_ago = today - timedelta(days=settings.guest_name_days + 1)
+    async with env.factory() as s:
+        s.add(GuestName(name_key="小明", name="小明", holder="a", last_seen=today))
+        s.add(GuestName(name_key="amy", name="Amy", holder="b", last_seen=today))
+        s.add(GuestName(name_key="老王", name="老王", holder="c", last_seen=long_ago))
+        await s.commit()
+
+    taken = await env.create("bob", display_name="小明")
+    assert (taken.status_code, taken.json()["detail"]) == (400, "「小明」有訪客正在用，換一個名字")
+    assert (await env.create("AMY", display_name="Someone")).status_code == 400  # 帳號也算，不分大小寫
+    assert (await env.create("wang", display_name="老王")).status_code == 201    # 太久沒來的名字已經讓出來
+
+    bob = (await env.create("bob")).json()["id"]
+    renamed = await env.http.put(f"/users/{bob}", json={"display_name": "小明"})
+    assert (renamed.status_code, renamed.json()["detail"]) == (400, "「小明」有訪客正在用，換一個名字")
+    assert (await env.http.put(f"/users/{bob}", json={"display_name": "Bob"})).status_code == 200

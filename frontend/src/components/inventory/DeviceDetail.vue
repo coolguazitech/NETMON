@@ -35,9 +35,7 @@
             data-test="scope"
             @click="$emit('scope', device.in_acceptance === false)"
           >{{ device.in_acceptance === false ? '改回列入驗收' : '不列入驗收' }}</button>
-          <button class="btn-mini danger" data-test="remove" @click="$emit('remove')">
-            從清單移除
-          </button>
+          <button class="btn-mini icon danger" title="從清單移除" aria-label="從清單移除" data-test="remove" @click="$emit('remove')"><i class="ico trash"></i></button>
         </div>
       </div>
 
@@ -48,14 +46,23 @@
       </p>
 
       <!-- 版本是否符合標準 -->
+      <!-- 版本通常很長：只放這裡，整串看得到 -->
       <div
-        v-if="verdict && isCurrent"
+        v-if="!checked && version"
+        class="mb-3 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300"
+        data-test="version-plain"
+      >
+        <span class="mr-3 font-semibold text-slate-200">版本</span><span class="font-mono break-all">{{ version }}</span>
+      </div>
+      <div
+        v-if="checked"
         class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-3 py-2 text-xs"
         :class="TONE_CLASS[verdict.tone]"
         data-test="version-check"
       >
         <span class="font-semibold">版本{{ verdict.label }}</span>
-        <span class="text-slate-300">標準：<span class="font-mono">{{ versionCheck.standard }}</span></span>
+        <span v-if="version" class="basis-full order-last text-slate-300" data-test="version-current">目前：<span class="font-mono break-all">{{ version }}</span></span>
+        <span class="text-slate-300">標準：<span class="font-mono break-all">{{ versionCheck.standard }}</span></span>
         <span v-if="versionCheck.reason" class="text-slate-300">{{ versionCheck.reason }}</span>
         <span v-if="versionCheck.source" class="text-slate-500">（{{ VERDICT_SOURCE[versionCheck.source] }}）</span>
         <span v-if="canWrite && isCurrent" class="ml-auto flex items-center gap-2">
@@ -88,12 +95,12 @@
         <section
           v-for="s in sections"
           :key="s.key"
-          class="rounded-lg border border-slate-700/40 bg-slate-800/40 overflow-hidden"
+          class="rounded-lg border border-slate-600 bg-slate-950/25 overflow-hidden"
           :class="s.large ? 'lg:col-span-2' : ''"
           :data-test="'section-' + s.key"
         >
           <header
-            class="flex items-center gap-2 px-3 py-1.5 bg-slate-900/50 text-xs"
+            class="flex items-center gap-2 px-3 py-1.5 bg-slate-800 border-b border-slate-700 text-xs"
             :class="s.large ? 'cursor-pointer hover:bg-slate-800' : ''"
             @click="s.large && toggleSection(s.key)"
           >
@@ -152,7 +159,11 @@
                       String(formatCell(entry.row[c])).length > 48 ? 'break-all min-w-[16rem]' : 'whitespace-nowrap',
                     ]"
                   >
-                    {{ formatCell(entry.row[c]) }}
+                    <DeviceName
+                      v-if="s.isNeighbor && c === 'remote_hostname' && entry.row.remote_device_id"
+                      :name="String(entry.row[c])" :max="48" link
+                    />
+                    <template v-else>{{ formatCell(entry.row[c]) }}</template>
                   </td>
                   <td v-if="s.isNeighbor" class="px-3 py-1 whitespace-nowrap">
                     <span v-if="entry.row.remote_device_id" class="text-emerald-300">清單內</span>
@@ -177,6 +188,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import api from '@/utils/api'
 import AiBadge from '@/components/AiBadge.vue'
+import DeviceName from '@/components/DeviceName.vue'
 import {
   COLUMN_LABEL,
   ITEMS,
@@ -203,6 +215,8 @@ const props = defineProps({
   reloadKey: { type: Number, default: 0 },
   // 總覽摘要裡這台的版本檢查結果（沒設標準時為 null）
   versionCheck: { type: Object, default: null },
+  // 這台目前的版本（整串）
+  version: { type: String, default: '' },
 })
 const emit = defineEmits(['scope', 'remove', 'version-judged'])
 
@@ -239,6 +253,7 @@ const isCurrent = computed(() => {
   const shown = detail.value?.identities.find((i) => i.id === detail.value.identity_id)
   return !shown || shown.is_current
 })
+const checked = computed(() => !!verdict.value && isCurrent.value)
 
 const renamedText = computed(() => {
   const current = detail.value?.identities.find((i) => i.id === detail.value.identity_id)
@@ -295,18 +310,36 @@ watch(compare, async (on) => {
 watch(() => props.reloadKey, () => load(chosen))
 watch(() => props.device.id, () => load(), { immediate: true })
 
+// 鄰居可能來自 LLDP 也可能來自 CDP：畫面上只有一塊「鄰居」，兩邊都有就併在一起（一樣的列只留一筆）
+function mergeNeighbors(data) {
+  const [main, other] = ['get_uplink_lldp', 'get_uplink_cdp']
+  if (!data?.[other]) return data || {}
+  const merged = { ...data }
+  delete merged[other]
+  if (!data[main]) return { ...merged, [main]: data[other] }
+  const seen = new Set()
+  const rows = [...data[main].rows, ...data[other].rows].filter((row) => {
+    const key = JSON.stringify(row)
+    return seen.has(key) ? false : (seen.add(key), true)
+  })
+  const latest = [data[main].collected_at, data[other].collected_at].filter(Boolean).sort().pop() || null
+  merged[main] = { ...data[other], ...data[main], rows, collected_at: latest, error: data[main].error || data[other].error }
+  return merged
+}
+
 const sections = computed(() => {
-  const data = detail.value?.data || {}
-  const diffing = compare.value && before.value
+  const data = mergeNeighbors(detail.value?.data)
+  const past = before.value ? mergeNeighbors(before.value) : null
+  const diffing = compare.value && past
   return ITEMS
-    .filter((item) => data[item.key] || (diffing && before.value[item.key]))
+    .filter((item) => data[item.key] || (diffing && past[item.key]))
     .map((item) => {
       const entry = data[item.key] || { rows: [], collected_at: null, error: null }
       let rows = entry.rows.map((row) => ({ row, change: 'same' }))
       let added = 0
       let removed = 0
       if (diffing) {
-        const diff = diffRows(before.value[item.key]?.rows, entry.rows)
+        const diff = diffRows(past[item.key]?.rows, entry.rows)
         rows = diff.rows
         added = diff.added
         removed = diff.removed

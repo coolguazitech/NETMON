@@ -123,6 +123,21 @@ def test_the_product_name_comes_from_settings_not_from_the_page(tmp_path, monkey
     assert 'content="My &lt;Site&gt; &quot;A&quot;"' in body
 
 
+def test_the_page_carries_the_running_version(tmp_path, monkeypatch) -> None:
+    from app import main
+
+    (tmp_path / "index.html").write_text(
+        '<head><meta name="app-title" content="NETMON" /><meta name="app-version" content="" /></head>'
+    )
+    monkeypatch.setenv("APP_VERSION", 'v9.9.9"<')
+    assert 'name="app-version" content="v9.9.9&quot;&lt;"' in main.index_page(tmp_path).body.decode()
+
+    # 沒有指定時用專案檔寫的版本，不會是 unknown
+    monkeypatch.delenv("APP_VERSION")
+    assert main.app_version() not in ("", "unknown")
+    assert f'name="app-version" content="{main.app_version()}"' in main.index_page(tmp_path).body.decode()
+
+
 def test_a_port_has_one_name_whichever_way_the_device_writes_it() -> None:
     from app.core.interfaces import normalize_interface_name as norm
 

@@ -97,6 +97,9 @@ spec:
       containers:
         - name: mariadb
           image: <內部 registry>/<路徑>/netmon-mariadb:10.11
+          # 資料庫的快取大小：不設的話只有 128MB，給再多記憶體也用不到。
+          # 抓下面記憶體上限（limits.memory）的一半左右；改上限時這個一起改。
+          args: ["--innodb-buffer-pool-size=1G"]
           ports:
             - containerPort: 3306
           env:
@@ -119,6 +122,7 @@ spec:
             initialDelaySeconds: 60
             periodSeconds: 30
             timeoutSeconds: 5
+          # 用量怎麼抓見部署手冊 3.7。CPU 不設上限：設了會被節流。
           resources:
             requests: { cpu: 500m, memory: 1Gi }
             limits: { memory: 2Gi }
@@ -131,6 +135,8 @@ spec:
       spec:
         accessModes: ["ReadWriteOnce"]
         storageClassName: <storage class>
+        # 建立之後不能從這裡改大小（要改 PVC 本身，而且 storage class 要支援擴充），
+        # 一開始寧可給大一點。
         resources:
           requests:
             storage: 20Gi

@@ -27,7 +27,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import CaseStatus, ClientDetectionStatus, MealDeliveryStatus, TenantGroup, UserRole
+from app.core.enums import CaseStatus, ClientDetectionStatus, TenantGroup, UserRole
 from app.db.base import Base
 
 
@@ -69,15 +69,15 @@ class User(Base):
 
 
 # ══════════════════════════════════════════════════════════════════
-# 歲修管理
+# 專案管理
 # ══════════════════════════════════════════════════════════════════
 
 
 class MaintenanceConfig(Base):
     """
-    歲修設定。
+    專案設定。
 
-    Scheduler 查詢 is_active=True 的歲修，對其設備執行採集。
+    每一場都會自動撈取和 Ping，沒有暫停（is_active 一律是 True，欄位留著相容舊資料）。
     """
 
     __tablename__ = "maintenance_configs"
@@ -91,7 +91,7 @@ class MaintenanceConfig(Base):
     is_active = Column(Boolean, default=False, nullable=False)
     config_data = Column(JSON, nullable=True)
 
-    # 廠區：一次歲修只有一個廠區，決定 Ping 服務要打哪一個廠區的網址。
+    # 廠區：一次專案只有一個廠區，決定 Ping 服務要打哪一個廠區的網址。
     # 舊資料可能為 NULL，加入設備前必須先設定。
     tenant_group = Column(Enum(TenantGroup), nullable=True)
 
@@ -108,7 +108,7 @@ DEVICE_VENDOR_OPTIONS = ["HPE", "Cisco-IOS", "Cisco-NXOS"]
 
 
 class Device(Base):
-    """歲修設備 — 以 IP 為單位。
+    """專案設備 — 以 IP 為單位。
 
     使用者只需要提供 IP；hostname、廠牌、型號、序號都由系統探測後填入。
     同一個 IP 背後的實體設備可能被更換，每一台出現過的實體設備
@@ -159,14 +159,14 @@ class Device(Base):
     # 設備換成另一台實體（identity 不同）後不再適用，改回用新設備第一次撈到的。
     error_baseline: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
-    # 使用者核對過的 Uplink：按「通過」時把當時看到的內容存下來，之後撈到的
+    # 使用者核對過的 UPLINK：按「通過」時把當時看到的內容存下來，之後撈到的
     # 不一樣就退回待確認。
     # {"links": [{"port_channel", "local", "peer", "remote"}], "by": "pm", "at": "...",
     #  "verdict": "pass" / "fail"}（沒有 verdict 的舊資料是通過）
     uplink_confirmed: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 使用者確認過的上游對：同一對的設備存同一個值（那一對裡最小的設備 id）。
     upstream_group: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Uplink 畫面上的標記：{"tracked": true, "ai": {"key": "...", "text": "..."}}
+    # UPLINK 畫面上的標記：{"tracked": true, "ai": {"key": "...", "text": "..."}}
     uplink_review: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # ── 目前這台實體設備（DeviceIdentity.is_current 那筆的快取）──
@@ -269,7 +269,7 @@ class DeviceIdentity(Base):
 class CollectionRun(Base):
     """一次探索 / 撈取的執行紀錄。
 
-    畫面的進度、「同一個歲修同時只跑一個」的保護、事後追查都靠這一筆。
+    畫面的進度、「同一個專案同時只跑一個」的保護、事後追查都靠這一筆。
     """
 
     __tablename__ = "collection_runs"
@@ -696,8 +696,8 @@ class Judgement(Base):
     """一個「這題的答案」— AI 判定的快取，以及人工覆寫。
 
     同一題（kind + input_hash）只問 AI 一次。
-    maintenance_id = "" 是 AI 的答案（所有歲修共用）；
-    有值的是那場歲修的人工覆寫，優先於 AI。
+    maintenance_id = "" 是 AI 的答案（所有專案共用）；
+    有值的是那個專案的人工覆寫，優先於 AI。
     """
 
     __tablename__ = "judgements"
@@ -863,8 +863,26 @@ class ThresholdConfig(Base):
 # ══════════════════════════════════════════════════════════════════
 
 
+class AcceptanceHistory(Base):
+    """每隔一段時間記下當時的驗收統計，總覽的趨勢圖用。"""
+
+    __tablename__ = "acceptance_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    maintenance_id: Mapped[str] = mapped_column(String(100), index=True)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime, index=True)  # UTC
+    client_total: Mapped[int] = mapped_column(Integer, default=0)
+    client_pass: Mapped[int] = mapped_column(Integer, default=0)
+    client_fail: Mapped[int] = mapped_column(Integer, default=0)
+    client_pending: Mapped[int] = mapped_column(Integer, default=0)
+    device_total: Mapped[int] = mapped_column(Integer, default=0)
+    device_pass: Mapped[int] = mapped_column(Integer, default=0)
+    device_fail: Mapped[int] = mapped_column(Integer, default=0)
+    device_pending: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class Checkpoint(Base):
-    """歲修檢查點。"""
+    """專案檢查點。"""
 
     __tablename__ = "checkpoints"
 
@@ -887,6 +905,8 @@ class ClientRecord(Base):
     __table_args__ = (
         Index("ix_cr_mid_mac_ts", "maintenance_id", "mac_address", "collected_at"),
         Index("ix_cr_mid_cid_ts", "maintenance_id", "client_id", "collected_at"),
+        # 「某一次快照的全部客戶端」和清理舊資料都是用這兩欄找
+        Index("ix_cr_mid_ts", "maintenance_id", "collected_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -1001,7 +1021,7 @@ class Contact(Base):
 
 
 class MaintenanceMacList(Base):
-    """歲修 MAC 清單。"""
+    """專案 MAC 清單。"""
 
     __tablename__ = "maintenance_mac_list"
     __table_args__ = (
@@ -1061,7 +1081,7 @@ class Case(Base):
     )
 
     # 這個 Client 第一次的 Ping 結果：驗收的基準，記下來就不再變。
-    # 第一次就不通的 Client 之後不通不算不通過（不是歲修造成的）。
+    # 第一次就不通的 Client 之後不通不算不通過（不是這次維修造成的）。
     first_ping_reachable: Mapped[bool | None] = mapped_column(
         Boolean, nullable=True,
     )
@@ -1088,6 +1108,43 @@ class Case(Base):
     )
 
 
+class GuestName(Base):
+    """訪客取的名字：一個名字同時只給一個人用，備註和關注才知道是誰。"""
+
+    __tablename__ = "guest_names"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    # 比對用的（去掉前後空白、不分大小寫）；唯一
+    name_key: Mapped[str] = mapped_column(String(100), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+    # 發給這個人的憑證編號：同一個人回來才認得
+    holder: Mapped[str] = mapped_column(String(32))
+    last_seen: Mapped[datetime] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(),
+    )
+
+
+class CaseWatch(Base):
+    """誰正在關注這個客戶端（自己認領，不用別人指派）。"""
+
+    __tablename__ = "case_watches"
+    __table_args__ = (
+        UniqueConstraint("case_id", "watcher_key", name="uk_case_watch"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    case_id: Mapped[int] = mapped_column(
+        ForeignKey("cases.id", ondelete="CASCADE"), index=True,
+    )
+    # 有帳號的是 u:<id>，訪客是 g:<名字>
+    watcher_key: Mapped[str] = mapped_column(String(120))
+    watcher_name: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(),
+    )
+
+
 class CaseNote(Base):
     """案件筆記（歷史保留，不覆寫）。"""
 
@@ -1103,27 +1160,6 @@ class CaseNote(Base):
     content: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(),
-    )
-
-
-class MealZone(Base):
-    """餐點配送區域。"""
-
-    __tablename__ = "meal_zones"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    maintenance_id: Mapped[str] = mapped_column(String(100), index=True)
-    zone_code: Mapped[str] = mapped_column(String(20))
-    zone_name: Mapped[str] = mapped_column(String(50))
-    status: Mapped[MealDeliveryStatus] = mapped_column(Enum(MealDeliveryStatus))
-    expected_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    arrived_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    meal_count: Mapped[int] = mapped_column(Integer, server_default="0")
-    notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    updated_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime, server_default=func.now(), onupdate=func.now(),
     )
 
 

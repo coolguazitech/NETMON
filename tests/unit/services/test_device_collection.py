@@ -347,7 +347,7 @@ async def test_load_targets_filters_and_names(
     await add_device(factory, "10.0.0.1", hostname="SW-01", serial="SN-1")
     await add_device(factory, "10.0.0.2", hostname=None, serial=None, status="no_serial")
     await add_device(factory, "10.0.0.3", hostname="SW-03", reachable=False)
-    # 不列入驗收的設備照常撈（它身上的 Client 是歲修前的基準）
+    # 不列入驗收的設備照常撈（它身上的 Client 是維修前的基準）
     await add_device(factory, "10.0.0.4", hostname="SW-04", in_acceptance=False)
     await add_device(factory, "10.0.0.5", hostname="SW-05", status="unconfirmed")
     await add_device(factory, "10.0.0.6", hostname=None, status="no_access")

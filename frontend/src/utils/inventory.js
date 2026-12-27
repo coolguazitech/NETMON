@@ -7,7 +7,7 @@ import dayjs from 'dayjs'
 // ── 探索狀態 ─────────────────────────────────────────
 
 export const PROBE_STATUS = {
-  ok: { label: '正常', tone: 'ok' },
+  ok: { label: '連線正常', tone: 'ok', hint: 'Ping 得到，而且拿得到設備資料' },
   no_serial: { label: '無序號', tone: 'warn', hint: 'SNMP 與 API 都取不到序號，無法偵測換機' },
   unconfirmed: { label: '未確認', tone: 'warn', hint: '有回應但取不到序號，無法確認是否仍是同一台；這次沒有更新它的資料' },
   unreachable: { label: 'Ping 不通', tone: 'bad', hint: 'Ping 不通' },
@@ -23,13 +23,18 @@ export const TONE_CLASS = {
   idle: 'bg-slate-700/40 text-slate-400 border-slate-600/40',
 }
 
+// 同一組嚴重度用在狀態標籤（.tag）上
+export const TONE_TAG = { ok: 'fine', warn: 'warn', bad: 'bad', idle: '' }
+
 // 版本檢查結果的呈現
 export const VERSION_VERDICT = {
   match: { mark: '✓', label: '符合標準', tone: 'ok' },
-  mismatch: { mark: '✗', label: '不符合標準', tone: 'bad' },
-  uncertain: { mark: '?', label: '需人工確認', tone: 'warn' },
+  mismatch: { mark: '✕', label: '不符合標準', tone: 'bad' },
+  uncertain: { mark: '?', label: '待確認', tone: 'warn' },
   pending: { mark: '…', label: 'AI 判定中', tone: 'idle' },
 }
+// 判定結果畫成圖示；AI 還在判的沒有圖示，照舊顯示 …
+export const VERDICT_ICON = { ok: 'ok', bad: 'bad', warn: 'warn' }
 export const VERDICT_SOURCE = { ai: 'AI 判定', human: '人工判定', exact: '和標準一樣' }
 
 export const STAGE_LABEL = {
@@ -43,7 +48,7 @@ export const STAGE_LABEL = {
 export const TRIGGER_LABEL = {
   manual: '手動',
   hourly: '定時自動',
-  activation: '歲修啟動',
+  activation: '專案啟動',
 }
 
 // 執行結果摘要裡值得顯示的項目（順序即顯示順序）
@@ -66,8 +71,7 @@ export const ITEMS = [
   { key: 'get_version', label: '版本' },
   { key: 'get_fan', label: '風扇' },
   { key: 'get_power', label: '電源' },
-  { key: 'get_uplink_lldp', label: '鄰居 (LLDP)' },
-  { key: 'get_uplink_cdp', label: '鄰居 (CDP)' },
+  { key: 'get_uplink_lldp', label: '鄰居' },
   { key: 'get_channel_group', label: 'Port-Channel' },
   { key: 'get_gbic_details', label: '光模組' },
   { key: 'get_error_count', label: '介面錯誤計數', large: true },
@@ -112,9 +116,9 @@ export const COLUMN_LABEL = {
 // 不當成一般欄位顯示的鍵
 const HIDDEN_COLUMNS = new Set(['remote_device_id'])
 
-/** 「判定」欄：不是正常就要醒目。 */
+/** 「判定」欄：不是通過就要醒目。 */
 export function isBadCheck(column, value) {
-  return column === 'check' && !!value && !String(value).startsWith('正常')
+  return column === 'check' && !!value && !String(value).startsWith('通過')
 }
 
 export function columnsOf(rows) {
@@ -202,7 +206,7 @@ export function deviceFlags(device, entry, majority) {
     if (check.verdict === 'mismatch') {
       flags.version = { tone: 'bad', hint: `不符合標準 ${check.standard}：${check.reason || ''}` }
     } else if (check.verdict === 'uncertain') {
-      flags.version = { tone: 'warn', hint: `需人工確認（標準 ${check.standard}）：${check.reason || ''}` }
+      flags.version = { tone: 'warn', hint: `待確認（標準 ${check.standard}）：${check.reason || ''}` }
     }
   } else {
     const expected = majority[modelKey(device)]
@@ -225,15 +229,46 @@ export function deviceFlags(device, entry, majority) {
       tone: 'bad', hint: `${entry.transceiver_alarms} 個介面的光模組超出模組自己的告警門檻`,
     }
   }
-  if (entry.error_interfaces > 0) {
+  // 有錯誤計數不等於有問題：比基準增加的才標
+  if (entry.error_growing > 0) {
     flags.error_interfaces = {
-      tone: 'warn', hint: `${entry.error_interfaces} 個介面有錯誤計數`,
+      tone: 'bad', hint: `${entry.error_growing} 個介面的錯誤計數比基準增加`,
     }
   }
   if (entry.failed_items?.length) {
     flags.failed_items = {
       tone: 'bad',
       hint: `撈取失敗：${entry.failed_items.map((k) => ITEM_LABEL[k] || k).join('、')}`,
+    }
+  }
+  return entry.accept ? byAcceptance(flags, entry.accept) : flags
+}
+
+// 這一頁的欄位 → 「總覽」的驗收項目。UPLINK 標在鄰居那一欄；
+// Port-Channel 沒有自己的驗收項目，沒 up 的只留說明
+const COLUMN_CHECK = {
+  version: 'version', fan: 'fan', power: 'power', transceivers: 'transceiver',
+  error_interfaces: 'error_count', neighbors: 'uplink', port_channel: '',
+}
+const ACCEPT_TONE = { fail: 'bad', pending: 'warn' }
+const ACCEPT_WORD = { fail: '不通過', pending: '待確認' }
+const CHECK_NAME = {
+  version: '版本', fan: '風扇', power: '電源', transceiver: '光模組', error_count: '介面錯誤', uplink: 'UPLINK',
+}
+
+// 顏色以驗收結果為準：紅 = 不通過、黃 = 待確認，和「總覽」同一個答案。
+// 驗收沒有意見的（例如不在 UPLINK 上的 Port-Channel 沒 up）只留說明，不上色。
+function byAcceptance(flags, accept) {
+  for (const [column, check] of Object.entries(COLUMN_CHECK)) {
+    const state = accept[check]
+    const tone = ACCEPT_TONE[state] || ''
+    const had = flags[column]
+    if (tone) {
+      const note = `${CHECK_NAME[check]}${ACCEPT_WORD[state]}`
+      flags[column] = { tone, hint: had?.hint ? `${note}：${had.hint}` : note }
+    } else if (had) {
+      const why = state === 'ignored' ? '已略過' : '不影響驗收'
+      flags[column] = { tone: '', hint: `${had.hint}（${why}）` }
     }
   }
   return flags

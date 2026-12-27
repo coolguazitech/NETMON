@@ -29,10 +29,10 @@ const HINT = {
   align-items: center;
   padding: 0 0.375rem;
   border-radius: 0.25rem;
-  border: 1px solid #52525b;
+  border: 1px solid var(--line);
   background: transparent;
-  color: #c9c9cf;
-  font-size: 0.6875rem;
+  color: var(--muted);
+  font-size: 0.75rem;
   font-weight: 500;
   line-height: 1.25rem;
   white-space: nowrap;

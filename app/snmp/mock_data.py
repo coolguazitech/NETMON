@@ -10,7 +10,7 @@ Mock SNMP data generators.
 - 使用 deterministic hash（基於 IP）確保同一設備每次回傳一致
 - 每次採集週期有 ~5% 機率觸發硬體故障（風扇、電源），模擬真實環境
 - Client 與 Uplink 相關的資料（MAC 表、ARP、埠的狀態 / 速率 / 雙工、鄰居、
-  Port-Channel 成員）不隨機變動，只隨「歲修前 / 歲修後」切換而變
+  Port-Channel 成員）不隨機變動，只隨「維修前 / 維修後」切換而變
 - 第三台非閘道的設備故意接錯：第二條成員接到旁邊那台，不是閘道
 - 標了閘道之後，其他每台設備各有一組兩條成員的 Port-Channel 往上接到閘道；
   閘道對每台下游設備各有一組 Port-Channel，綁在真的接過去的埠上

@@ -98,24 +98,12 @@ class CaseStatus(str, Enum):
     IGNORED = "IGNORED"             # 不處理
 
 
-class MealDeliveryStatus(str, Enum):
-    """
-    餐點配送狀態。
-
-    Values are uppercase to match production DB enum definitions.
-    """
-
-    NO_MEAL = "NO_MEAL"
-    PENDING = "PENDING"
-    ARRIVED = "ARRIVED"
-
-
 class UserRole(str, Enum):
     """
     使用者角色定義。
 
-    - ROOT: 超級管理員，可管理歲修 ID 和使用者
-    - PM: 專案經理，有除了歲修/用戶管理外的所有寫入權限
+    - ROOT: 超級管理員，可管理專案 ID 和使用者
+    - PM: 專案經理，有除了專案/用戶管理外的所有寫入權限
     - GUEST: 訪客，只有讀取權限，所有寫入操作都禁止
 
     Values are uppercase to match production DB enum definitions.

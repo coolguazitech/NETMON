@@ -13,6 +13,7 @@ from app.api.endpoints.auth import check_maintenance_access, get_current_user
 from app.db.base import get_async_session
 from app.services import assistant
 from app.services.ai_client import AiError, get_ai_client
+from app.services.system_log import write_log
 
 router = APIRouter(prefix="/assistant")
 
@@ -31,6 +32,17 @@ def _throttle(user: dict[str, Any]) -> None:
     mine.append(now)
 
 
+FEEDBACK_MAX = 1000
+FEEDBACK_PER_MINUTE = 3
+_suggested: dict[str, deque[float]] = defaultdict(deque)
+
+
+class FeedbackIn(BaseModel):
+    text: str = Field(min_length=1, max_length=FEEDBACK_MAX)
+    maintenance_id: str | None = Field(default=None, max_length=100)
+    page: str | None = Field(default=None, max_length=100)
+
+
 class Turn(BaseModel):
     role: str = Field(pattern="^(user|assistant)$")
     text: str = Field(max_length=2000)
@@ -41,15 +53,44 @@ class AskIn(BaseModel):
     history: list[Turn] = Field(default_factory=list, max_length=20)
 
 
+@router.post("/feedback")
+async def post_feedback(
+    body: FeedbackIn,
+    user: Annotated[dict[str, Any], Depends(get_current_user)],
+) -> dict[str, str]:
+    """使用者給開發者的建議：誰都可以寫（訪客也是），root 在「日誌」看。"""
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="建議不能是空的")
+    who = str(user.get("username") or user.get("display_name") or "訪客")
+    now = time.monotonic()
+    mine = _suggested[who]
+    while mine and now - mine[0] > 60:
+        mine.popleft()
+    if len(mine) >= FEEDBACK_PER_MINUTE:
+        raise HTTPException(status_code=429, detail="寫得太快了，等一下再送。")
+    mine.append(now)
+    first = text.splitlines()[0][:80]
+    await write_log(
+        level="INFO", source="user", module="feedback",
+        summary=f"給開發者的建議：{first}",
+        detail=text + (f"\n\n（頁面 {body.page}）" if body.page else ""),
+        username=who, user_id=user.get("user_id"),
+        maintenance_id=body.maintenance_id,
+    )
+    return {"status": "ok"}
+
+
 @router.get("/{maintenance_id}")
 async def get_alerts(
     maintenance_id: str,
     user: Annotated[dict[str, Any], Depends(get_current_user)],
     session: AsyncSession = Depends(get_async_session),
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """目前要人注意的事項（規則算的，不靠 AI）。"""
     check_maintenance_access(user, maintenance_id)
-    return await assistant.overview(session, maintenance_id)
+    return await assistant.overview(session, maintenance_id, fresh=fresh)
 
 
 @router.post("/{maintenance_id}/brief")

@@ -32,7 +32,7 @@ const summary = (extra = {}) => ({
   indicators: {
     ping: check('設備 Ping', 10, 10),
     version: check('版本', 8, 6, 1, 1),
-    uplink: check('Uplink', 4, 3, 0, 1),
+    uplink: check('UPLINK', 4, 3, 0, 1),
     transceiver: check('光模組', 10, 10),
     power: check('電源', 10, 10),
     fan: check('風扇', 10, 10),
@@ -65,6 +65,7 @@ function install() {
   api.get.mockImplementation(async (url) => {
     if (url === '/dashboard/config/frontend') return { data: { polling_interval_seconds: 30 } }
     if (url.endsWith('/summary')) return { data: structuredClone(server.summary) }
+    if (url.endsWith('/history')) return { data: { points: structuredClone(server.history || []), interval_seconds: 600 } }
     const match = url.match(/indicator\/(\w+)\/details$/)
     if (match) return { data: structuredClone(server.details[match[1]] || { failures: [] }) }
     if (url === `/inventory/${MID}/uplinks`) return { data: { devices: [], unmarked_gateways: [], counts: {} } }
@@ -127,21 +128,22 @@ describe('Dashboard', () => {
 
     const devices = wrapper.find('[data-test="devices"]')
     expect(devices.find('[data-test="device-rate"]').text()).toBe('95%')
+    await devices.find('[data-test="device-help"]').trigger('click')
     expect(devices.text()).toContain('只看列入驗收的 10 台設備')
     expect(devices.text()).toContain('另有 3 台')
-    expect(devices.text()).toContain('2 待處理')
+    expect(devices.text()).toContain('2 待確認')
   })
 
   it('renders one card per check, with failed and pending counted apart', async () => {
     const wrapper = await mountPage()
     expect(wrapper.findAll('[data-test^="card-"]').length).toBe(7)
     const version = wrapper.find('[data-test="card-version"]').text()
-    // 主數字是「還有幾台要處理」，不是百分比
-    expect(wrapper.find('[data-test="main-version"]').text()).toBe('1 台不通過 · 1 台待處理')
-    expect(version).toContain('6/8 台通過')
-    expect(wrapper.find('[data-test="main-uplink"]').text()).toBe('1 台待處理')
-    expect(wrapper.find('[data-test="main-ping"]').text()).toBe('10/10')
-    expect(wrapper.find('[data-test="card-uplink"]').text()).toContain('3/4 台通過')
+    // 圓環寫通過率，旁邊寫幾台過、幾台不過；沒有待確認的就不列那一行
+    expect(wrapper.find('[data-test="main-version"]').text().replace(/\s+/g, ' ')).toBe('75%6 通過1 不通過1 待確認')
+    expect(wrapper.find('[data-test="main-version"] .ico').exists()).toBe(false)
+    expect(version).toContain('版本')
+    expect(wrapper.find('[data-test="main-uplink"]').text().replace(/\s+/g, ' ')).toBe('75%3 通過0 不通過1 待確認')
+    expect(wrapper.find('[data-test="main-ping"]').text().replace(/\s+/g, ' ')).toBe('100%10 通過0 不通過')
     expect(wrapper.find('[data-test="card-port_channel"]').exists()).toBe(false)
   })
 
@@ -151,7 +153,10 @@ describe('Dashboard', () => {
     expect(panel.text()).toContain('版本')
     expect(panel.find('[data-test="item-SW-7"]').text()).toContain('不通過')
     expect(panel.find('[data-test="item-SW-7"]').text()).toContain('目前 17.6.5，標準 17.9.4')
-    expect(panel.find('[data-test="item-SW-8"]').text()).toContain('待處理')
+    // 先看不通過的；待確認的在自己的分頁
+    expect(panel.find('[data-test="item-SW-8"]').exists()).toBe(false)
+    await wrapper.find('[data-test="tab-pending"]').trigger('click')
+    expect(panel.find('[data-test="item-SW-8"]').text()).toContain('待確認')
 
     await wrapper.find('[data-test="card-ping"]').trigger('click')
     await flushPromises()
@@ -182,92 +187,89 @@ describe('Dashboard', () => {
     expect(wrapper.find('[data-test="details"]').find('tr.cursor-pointer').exists()).toBe(false)
   })
 
-  it('lists the setup that is still missing and opens the right screen', async () => {
+  it('shows a change the moment the numbers move, without waiting for the next record', async () => {
+    // 上一次記錄時是 3 不通過、0 待確認；現在的摘要是 1 不通過、2 待確認
+    server.history = [
+      { at: '2026-01-01T00:00:00', device_total: 62, device_fail: 3, device_pending: 0, client_total: 200, client_fail: 10, client_pending: 0 },
+      { at: '2026-01-01T00:10:00', device_total: 62, device_fail: 3, device_pending: 0, client_total: 200, client_fail: 10, client_pending: 0 },
+    ]
     const wrapper = await mountPage()
-    // 步驟照順序：設備已加 → 版本標準是下一步
-    expect(wrapper.find('[data-test="step-devices"]').text()).toContain('10 台列入驗收')
-    expect(wrapper.find('[data-test="step-version"] [data-test="next-step"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="step-uplink"] [data-test="next-step"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="todo-results"]').text()).toContain('1 項不通過、1 項待處理')
-    expect(wrapper.find('[data-test="todo-client-results"]').text()).toContain('10 個不通過')
-    expect(wrapper.find('[data-test="todo-version"]').text()).toContain('1 個型號還沒設定')
-    expect(wrapper.find('[data-test="todo-links"]').text()).toContain('1 台等你核對')
-
-    await wrapper.find('[data-test="todo-links"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-test="uplink-review"]').exists()).toBe(true)
+    const device = wrapper.find('[data-test="device-changes"]')
+    expect(device.findAll('li')).toHaveLength(1)
+    expect(device.find('[data-test="change-fail"]').text()).toBe('3→1')
+    expect(device.find('[data-test="change-pending"]').text()).toBe('0→2')
+    // 客戶端的數字沒變：不多出一筆
+    expect(wrapper.find('[data-test="client-changes"]').find('li').exists()).toBe(false)
   })
 
-  it('asks for both gateways and for the upstream of devices that have none', async () => {
-    server.summary.setup.gateways = 1
-    server.summary.setup.links.unmarked_gateways = ['core-2']
-    server.summary.setup.links.no_upstream = 2
-    let wrapper = await mountPage()
-    expect(wrapper.find('[data-test="todo-gateway-pair"]').text()).toContain('core-2')
-    expect(wrapper.find('[data-test="todo-upstream"]').text()).toContain('2 台設備沒有看到 Uplink')
-
-    // 看不出誰是一對時，只標 1 台也提醒
-    server.summary.setup.links.unmarked_gateways = []
-    wrapper = await mountPage()
-    expect(wrapper.find('[data-test="todo-gateway-pair"]').text()).toContain('閘道只有 1 台')
-
-    server.summary.setup.gateways = 0
-    wrapper = await mountPage()
-    expect(wrapper.find('[data-test="todo-gateways"]').text()).toContain('閘道 IP 清單')
-    expect(wrapper.find('[data-test="todo-upstream"]').exists()).toBe(false)
-  })
-
-  it('says when confirmed uplinks no longer look the same', async () => {
-    server.summary.setup.links.changed = 2
+  it('searches the devices of any check by name or IP', async () => {
     const wrapper = await mountPage()
-    expect(wrapper.find('[data-test="todo-uplink-changed"]').text()).toContain('2 台跟你核對時不一樣')
+    await wrapper.find('[data-test="tab-all"]').trigger('click')
+    const shown = () => ['SW-7', 'SW-8'].filter((n) => wrapper.find(`[data-test="item-${n}"]`).exists())
+    expect(shown()).toEqual(['SW-7', 'SW-8'])
+
+    await wrapper.find('[data-test="detail-search"]').setValue('sw-8')
+    expect(shown()).toEqual(['SW-8'])
+    await wrapper.find('[data-test="detail-search"]').setValue('10.0.0.7')
+    expect(shown()).toEqual(['SW-7'])
+    // 分頁上的數量不跟著搜尋變
+    expect(wrapper.find('[data-test="tab-all"]').text()).toContain('2')
   })
 
-  it('marks every step done when nothing is left', async () => {
-    server.summary.setup.version.models_without_standard = []
-    server.summary.setup.links.to_confirm = 0
-    server.summary.indicators.version = check('版本', 8, 8)
-    server.summary.indicators.uplink = check('Uplink', 4, 4)
-    server.summary.clients.fail = 0
-    const wrapper = await mountPage()
-    expect(wrapper.find('[data-test="next-step"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-test^="todo-"]')).toHaveLength(0)
-    expect(wrapper.find('[data-test="step-results"]').text()).toContain('沒有不通過的項目')
-  })
-
-  it('points at adding devices first when there are none', async () => {
-    server.summary.devices = { in_scope: 0, not_in_scope: 0 }
-    server.summary.setup.version.models_without_standard = []
-    server.summary.setup.links.to_confirm = 0
-    const wrapper = await mountPage()
-    expect(wrapper.find('[data-test="step-devices"] [data-test="next-step"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="todo-devices"]').text()).toContain('加入 IP 並撈取')
-    expect(wrapper.find('[data-test="todo-version-wait"]').text()).toContain('先完成前面的步驟')
-  })
-
-  it('lets a writer exclude one device from one check', async () => {
+  it('lets a writer tick devices and exclude them from one check in one go', async () => {
     api.put.mockResolvedValue({ data: { ignored: true } })
     const wrapper = await mountPage()
-    // 略過前先問；按取消就不送
+    expect(wrapper.find('[data-test="picked-bar"]').exists()).toBe(false)
+    // 勾選本身不問、不送
     window.confirm = vi.fn(() => false)
-    await wrapper.find('[data-test="ignore-SW-7"]').setValue(true)
+    await wrapper.find('[data-test="pick-SW-7"]').setValue(true)
+    expect(window.confirm).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 1 台')
+    expect(wrapper.find('[data-test="unskip-picked"]').exists()).toBe(false)
+
+    // 整批只問一次；按取消就不送
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
     await flushPromises()
-    expect(window.confirm.mock.calls[0][0]).toContain('SW-7 的「版本」會算通過')
+    expect(window.confirm).toHaveBeenCalledTimes(1)
+    expect(window.confirm.mock.calls[0][0]).toContain('所選 1 台設備的「版本」都略過')
     expect(api.put).not.toHaveBeenCalled()
 
     window.confirm = vi.fn(() => true)
-    await wrapper.find('[data-test="ignore-SW-7"]').setValue(true)
+    await wrapper.find('[data-test="tab-all"]').trigger('click')
+    await wrapper.find('[data-test="pick-all"]').setValue(true)
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
     await flushPromises()
-    expect(api.put).toHaveBeenCalledWith(
+    expect(window.confirm).toHaveBeenCalledTimes(1)
+    expect(api.put.mock.calls.map((c) => c[0])).toEqual([
       `/dashboard/maintenance/${MID}/device/7/toggle-ignore/version`,
-    )
+      `/dashboard/maintenance/${MID}/device/8/toggle-ignore/version`,
+    ])
   })
 
-  it('judges versions and skips everything listed without opening each device', async () => {
+  it('puts skipped devices back without asking, and leaves the others alone', async () => {
+    server.details.version = { failures: [
+      { device_id: 7, device: 'SW-7', ip: '10.0.0.7', state: 'fail', reason: '目前 17.6.5，標準 17.9.4', ignored: true },
+      { device_id: 8, device: 'SW-8', ip: '10.0.0.8', state: 'fail', reason: '目前 17.6.5，標準 17.9.4', ignored: false },
+    ] }
+    api.put.mockResolvedValue({ data: {} })
+    window.confirm = vi.fn(() => true)
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="tab-all"]').trigger('click')
+    await wrapper.find('[data-test="pick-all"]').setValue(true)
+    await wrapper.find('[data-test="unskip-picked"]').trigger('click')
+    await flushPromises()
+    expect(window.confirm).not.toHaveBeenCalled()
+    expect(api.put.mock.calls.map((c) => c[0])).toEqual([
+      `/dashboard/maintenance/${MID}/device/7/toggle-ignore/version`,
+    ])
+    expect(wrapper.find('[data-test="picked-bar"]').exists()).toBe(false)
+  })
+
+  it('judges versions without opening each device', async () => {
     server.summary.indicators.version = check('版本', 10, 8, 0)
     server.details.version = { failures: [
-      { device_id: 7, device: 'SW-7', ip: '10.0.0.7', state: 'pending', reason: '需人工確認：目前 17.9.4a，標準 17.9.4', ignored: false },
-      { device_id: 8, device: 'SW-8', ip: '10.0.0.8', state: 'pending', reason: '需人工確認：目前 17.9.4a，標準 17.9.4', ignored: false },
+      { device_id: 7, device: 'SW-7', ip: '10.0.0.7', state: 'pending', reason: '待確認：目前 17.9.4a，標準 17.9.4', ignored: false },
+      { device_id: 8, device: 'SW-8', ip: '10.0.0.8', state: 'pending', reason: '待確認：目前 17.9.4a，標準 17.9.4', ignored: false },
     ] }
     api.put.mockResolvedValue({ data: {} })
     window.confirm = vi.fn(() => true)
@@ -285,13 +287,38 @@ describe('Dashboard', () => {
     await flushPromises()
     expect(api.put).toHaveBeenCalledTimes(2)
 
-    api.put.mockClear()
-    await wrapper.find('[data-test="ignore-all"]').trigger('click')
+  })
+
+  it('lists devices that passed too, so a verdict can be overturned', async () => {
+    server.summary.indicators.version = check('版本', 10, 10, 0)
+    server.details.version = { failures: [], passed: [
+      { device_id: 7, device: 'SW-7', ip: '10.0.0.7', state: 'pass', reason: '', detail: '目前 17.9.4，標準 17.9.4', manual: false, ai: '', ignored: false },
+      { device_id: 9, device: 'SW-9', ip: '10.0.0.9', state: 'pass', reason: '', detail: '目前 17.09.04，標準 17.9.4', manual: false, ai: 'AI 判定', ignored: false },
+      { device_id: 8, device: 'SW-8', ip: '10.0.0.8', state: 'pass', reason: '', detail: '目前 17.9.4a，標準 17.9.4', manual: true, ignored: false },
+    ] }
+    api.put.mockResolvedValue({ data: {} })
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="card-version"]').trigger('click')
     await flushPromises()
-    expect(api.put.mock.calls.map((c) => c[0])).toEqual([
-      `/dashboard/maintenance/${MID}/device/7/toggle-ignore/version`,
-      `/dashboard/maintenance/${MID}/device/8/toggle-ignore/version`,
-    ])
+
+    // 沒有不通過也沒有待確認：直接停在已通過，看得到每一台是拿什麼比的
+    expect(wrapper.find('[data-test="tab-passed"]').text()).toContain('3')
+    expect(wrapper.find('[data-test="reason-SW-7"]').text()).toContain('目前 17.9.4，標準 17.9.4')
+    expect(wrapper.find('[data-test="pick-SW-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="version-match-SW-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="version-clear-SW-7"]').exists()).toBe(false)
+
+    // 字面一模一樣的不用人判；AI 判的才給改
+    expect(wrapper.find('[data-test="version-mismatch-SW-7"]').exists()).toBe(false)
+    await wrapper.find('[data-test="version-mismatch-SW-9"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith(`/inventory/${MID}/version-override`, { device_id: 9, verdict: 'mismatch' })
+    await wrapper.find('[data-test="version-clear-SW-8"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(`/inventory/${MID}/version-override`, { device_id: 8, verdict: null })
+
+    await wrapper.find('[data-test="tab-pending"]').trigger('click')
+    expect(wrapper.find('[data-test="tab-empty"]').exists()).toBe(true)
   })
 
   it('lets a writer start the interface error count over, for one device or all', async () => {
@@ -367,25 +394,54 @@ describe('Dashboard — 匯出', () => {
 
 describe('Dashboard — 客戶端自動發現', () => {
   it('顯示消失、位置不確定、沒有 IP，並提醒還沒指定閘道', async () => {
-    Object.assign(server.summary.clients, { missing: 4, uncertain: 2, no_ip: 7, outside: 3 })
+    Object.assign(server.summary.clients, { uncertain: 2, no_ip: 7, outside: 3 })
     server.summary.setup.gateways = 0
     const wrapper = await mountPage()
 
-    expect(wrapper.find('[data-test="client-missing"]').text()).toContain('4')
+    // 不通過不再細分；位置的事只在下面列數字
+    expect(wrapper.find('[data-test="client-fail-kinds"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="clients"]').text()).not.toContain('曾通過')
+    expect(wrapper.find('[data-test="clients"]').text()).not.toContain('從未通')
     const notes = wrapper.find('[data-test="client-notes"]').text()
     expect(notes).toContain('3 個不在這批設備底下')
     expect(notes).toContain('2 個位置不確定')
     expect(notes).toContain('7 個沒有 IP')
-    expect(wrapper.find('[data-test="todo-gateways"]').exists()).toBe(true)
   })
 
   it('有閘道而且沒有異常時不多顯示任何東西', async () => {
     server.summary.setup.gateways = 1
     const wrapper = await mountPage()
 
-    expect(wrapper.find('[data-test="client-missing"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="client-fail-kinds"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="client-pending"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="client-notes"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="todo-gateways"]').exists()).toBe(false)
+  })
+
+  it('有待確認的客戶端時另外列出來，沒有就不佔位置', async () => {
+    Object.assign(server.summary.clients, {
+      total: 200, ok: 150, moved: 30, fail: 6, pending: 14, pass_count: 180, pass_rate: 90,
+    })
+    const wrapper = await mountPage()
+    const clients = wrapper.find('[data-test="clients"]')
+    const pending = clients.find('[data-test="client-pending"]')
+    expect(pending.text().replace(/\s+/g, ' ')).toBe('14 待確認')
+    expect(pending.attributes('title')).toContain('從來沒有 Ping 通過')
+    // 三個數字分開寫，待確認不混進不通過或通過
+    expect(clients.text()).toContain('6 不通過')
+    expect(clients.text()).toContain('180 通過')
+    expect(clients.find('[data-test="client-rate"]').text()).toBe('90%')
+    expect(clients.find('[data-test="client-fail-kinds"]').exists()).toBe(false)
+
+    // 待確認的都處理完了：那一格跟著消失
+    server.summary.clients.pending = 0
+    await vi.advanceTimersByTimeAsync(30000)
+    await flushPromises()
+    expect(wrapper.find('[data-test="client-pending"]').exists()).toBe(false)
+
+    // 後端舊版本沒有這個欄位時也一樣不顯示
+    delete server.summary.clients.pending
+    const old = await mountPage()
+    expect(old.find('[data-test="client-pending"]').exists()).toBe(false)
   })
 })
 

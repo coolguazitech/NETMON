@@ -22,7 +22,9 @@ ROOT = {"user_id": 1, "username": "root", "role": "ROOT", "maintenance_id": None
 OTHER_PM = {"user_id": 4, "username": "pm2", "role": "PM", "maintenance_id": "OTHER"}
 
 
-async def client(s, index: int, flags: dict[str, Any], status=CaseStatus.ASSIGNED) -> str:
+async def client(
+    s, index: int, flags: dict[str, Any], status=CaseStatus.ASSIGNED, ping: bool | None = True,
+) -> str:
     entry = MaintenanceMacList(
         maintenance_id=MID, mac_address=f"00:00:00:00:00:{index:02X}",
         ip_address=f"10.1.0.{index}", tenant_group=TenantGroup.F18,
@@ -32,15 +34,15 @@ async def client(s, index: int, flags: dict[str, Any], status=CaseStatus.ASSIGNE
     await s.flush()
     s.add(Case(
         maintenance_id=MID, client_id=entry.id, mac_address=entry.mac_address,
-        status=status, change_flags=flags,
+        status=status, change_flags=flags, last_ping_reachable=ping,
     ))
     return entry.mac_address
 
 
 async def a_maintenance(s) -> dict[str, str]:
-    """兩台列入（一台風扇壞、一台風扇壞但被略過）、一台不列入；四個客戶端。"""
+    """兩台列入（一台風扇壞、一台風扇壞但被略過）、一台不列入；七個客戶端。"""
     s.add(MaintenanceConfig(
-        maintenance_id=MID, name="<b>年度歲修</b>", tenant_group=TenantGroup.F18,
+        maintenance_id=MID, name="<b>年度專案</b>", tenant_group=TenantGroup.F18,
     ))
     bad = await add_device(s, "sw-bad", "10.0.0.1")
     skipped = await add_device(s, "sw-skipped", "10.0.0.2", ignored_checks=["fan"])
@@ -52,9 +54,13 @@ async def a_maintenance(s) -> dict[str, str]:
     macs = {
         "ok": await client(s, 1, {}),
         "moved": await client(s, 2, {"interface_name": True}),
-        "fail": await client(s, 3, {"vlan_id": True}),
-        "pending": await client(s, 4, {"_unseen": True}),
+        "changed": await client(s, 3, {"vlan_id": True, "_ever_ok": True}),
+        "unseen": await client(s, 4, {"_unseen": True}),
         "ignored": await client(s, 5, {"missing": True}, CaseStatus.IGNORED),
+        # 以前 Ping 得到、現在不通
+        "fail": await client(s, 6, {"_ever_ok": True}, ping=False),
+        # 從來沒通過，而且被略過
+        "never": await client(s, 7, {}, CaseStatus.IGNORED, ping=False),
     }
     await s.commit()
     return macs
@@ -74,8 +80,8 @@ async def test_the_report_says_fail_when_anything_fails_whatever_the_percentage(
 
     assert data["conclusion"] == report_service.FAILED
     assert f'data-test="conclusion">{report_service.FAILED}<' in html
-    # 歲修名稱是使用者打的字，不能被當成 HTML
-    assert "&lt;b&gt;年度歲修&lt;/b&gt;" in html and "<b>年度歲修</b>" not in html
+    # 專案名稱是使用者打的字，不能被當成 HTML
+    assert "&lt;b&gt;年度專案&lt;/b&gt;" in html and "<b>年度專案</b>" not in html
     assert "Sanity" not in html and "PASS" not in html
 
 
@@ -106,9 +112,9 @@ async def test_every_count_is_accounted_for_and_skipped_items_are_listed(db):
     assert "不通過 1" in detail and "已略過 1" in detail
     assert detail.index("sw-bad") < detail.index("已略過") < detail.index("sw-skipped")
     assert "sw-good" not in detail
-    # 待處理有自己的欄位，數字加得起來
+    # 待確認有自己的欄位，數字加得起來
     counts = section(html, "check-counts")
-    for title in ("總數", "通過", "不通過", "待處理", "已略過"):
+    for title in ("總數", "通過", "不通過", "待確認", "已略過"):
         assert title in counts
 
 
@@ -131,11 +137,34 @@ async def test_clients_are_part_of_the_report_but_only_the_ones_to_look_at(db):
         macs = await a_maintenance(s)
         html = await report_service.html_report(s, MID)
 
-    assert macs["fail"] in section(html, "clients-fail")
-    assert macs["pending"] in section(html, "clients-pending")
-    assert macs["ignored"] in section(html, "clients-ignored")
+    failing = section(html, "clients-fail")
+    pending = section(html, "clients-pending")
+    ignored = section(html, "clients-ignored")
+    # 不通過只有「以前 Ping 得到、現在不通」的
+    assert macs["fail"] in failing and "不通過 1" in failing
+    assert not any(macs[k] in failing for k in ("changed", "never", "unseen", "ignored"))
+    # 指標變了的、從來沒通過的：待確認。略過的照常驗收，也列在這裡
+    assert macs["changed"] in pending and macs["never"] in pending and "待確認 2" in pending
+    assert macs["fail"] not in pending
+    assert macs["never"] in ignored and macs["ignored"] in ignored and "已略過 2" in ignored
+    # 這次沒看到 / 消失只標出來：Ping 得到就是通過，不列在要看的裡面
+    assert macs["unseen"] not in html
+    assert macs["ignored"] not in failing and macs["ignored"] not in pending
     assert macs["ok"] not in html and macs["moved"] not in html
-    assert "客戶端 4 個：通過 2（其中換位置 1）、不通過 1、待確認 1" in section(html, "summary")
+    assert "客戶端 7 個：通過 4（其中換位置 1）、不通過 1、待確認 2" in section(html, "summary")
+
+
+async def test_the_report_lists_every_pending_client_skipped_or_not(db):
+    async with db() as s:
+        macs = await a_maintenance(s)
+        data = await report_service.build(s, MID)
+
+    assert [r["mac_address"] for r in data["clients_fail"]] == [macs["fail"]]
+    assert {r["mac_address"] for r in data["clients_pending"]} == {macs["changed"], macs["never"]}
+    assert all(r["verdict"] == "pending" for r in data["clients_pending"])
+    assert {r["mac_address"] for r in data["clients_ignored"]} == {macs["never"], macs["ignored"]}
+    clients = data["report"]["clients"]
+    assert (clients["fail"], clients["pending"], clients["ok"], clients["moved"]) == (1, 2, 3, 1)
 
 
 async def test_the_device_list_shows_who_was_accepted_and_who_was_left_out(db):
@@ -163,7 +192,7 @@ async def test_the_device_csv_has_one_row_per_device_and_check(db):
     assert {row[3] for row in table[1:]} <= set(titles)
 
 
-async def test_only_people_who_may_see_the_maintenance_can_export_it(db):
+async def test_anyone_can_export_any_maintenance(db):
     async with db() as s:
         await a_maintenance(s)
 
@@ -178,13 +207,18 @@ async def test_only_people_who_may_see_the_maintenance_can_export_it(db):
     app.dependency_overrides[get_current_user] = lambda: user["current"]
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        # 別的專案的負責人 和沒登入的訪客都能匯出
         for path in ("export", "devices-csv"):
-            assert (await http.get(f"/reports/maintenance/{MID}/{path}")).status_code == 403
+            assert (await http.get(f"/reports/maintenance/{MID}/{path}")).status_code == 200
         assert (await http.get(f"/reports/maintenance/{MID}/preview")).status_code == 404
+        app.dependency_overrides.pop(get_current_user)
+        for path in ("export", "devices-csv"):
+            assert (await http.get(f"/reports/maintenance/{MID}/{path}")).status_code == 200
+        app.dependency_overrides[get_current_user] = lambda: user["current"]
 
         user["current"] = ROOT
         page = await http.get(f"/reports/maintenance/{MID}/export")
         sheet = await http.get(f"/reports/maintenance/{MID}/devices-csv")
-    assert page.status_code == 200 and "歲修驗收報告" in page.text
+    assert page.status_code == 200 and "驗收報告" in page.text
     assert page.headers["content-disposition"].startswith(f'attachment; filename="acceptance_report_{MID}_')
     assert sheet.status_code == 200 and sheet.text.startswith("﻿設備,IP")

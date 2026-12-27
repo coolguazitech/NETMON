@@ -6,6 +6,7 @@ Ping 服務客戶端。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 # 一次請求最多送幾個 IP
 CHUNK_SIZE = 500
+# 同時最多送幾批（太多會把 Ping 服務壓垮）
+CHUNK_CONCURRENCY = 4
 # 連線到 Ping 服務本身的逾時（秒）
 CONNECT_TIMEOUT = 5.0
 
@@ -126,9 +129,12 @@ async def ping_addresses(
         verify=False,
     )
     results: dict[str, bool] = {}
-    try:
-        for start in range(0, len(unique), CHUNK_SIZE):
-            chunk = unique[start:start + CHUNK_SIZE]
+    # 幾千個 IP 分成好幾批；一批一批排隊送的話，很多不通時一輪要將近一分鐘
+    slots = asyncio.Semaphore(CHUNK_CONCURRENCY)
+
+    async def one(start: int) -> None:
+        chunk = unique[start:start + CHUNK_SIZE]
+        async with slots:
             try:
                 resp = await client.post(
                     url,
@@ -150,12 +156,14 @@ async def ping_addresses(
                     "Ping request failed for fab %s (%d IPs from #%d): %s",
                     tenant_group.value, len(chunk), start, e,
                 )
-                continue
+                return
+        wanted = set(chunk)
+        for item in parse_ping_response(resp.text):
+            if item.target in wanted:
+                results[item.target] = item.is_reachable
 
-            wanted = set(chunk)
-            for item in parse_ping_response(resp.text):
-                if item.target in wanted:
-                    results[item.target] = item.is_reachable
+    try:
+        await asyncio.gather(*(one(start) for start in range(0, len(unique), CHUNK_SIZE)))
     finally:
         if owns_client:
             await client.aclose()

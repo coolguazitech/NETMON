@@ -244,14 +244,14 @@ describe('通訊錄', () => {
   })
 
   it('says so when the address book cannot be loaded', async () => {
-    api.get.mockRejectedValueOnce({ response: { data: { detail: '您沒有權限訪問此歲修' } } })
+    api.get.mockRejectedValueOnce({ response: { data: { detail: '您沒有權限訪問此專案' } } })
     const wrapper = await mountPage()
-    expect(wrapper.find('[data-test="load-error"]').text()).toContain('您沒有權限訪問此歲修')
+    expect(wrapper.find('[data-test="load-error"]').text()).toContain('您沒有權限訪問此專案')
   })
 
   it('asks for a maintenance first', async () => {
     const wrapper = await mountPage(null)
-    expect(wrapper.text()).toContain('請先在上方選擇歲修')
+    expect(wrapper.text()).toContain('請先在上方選擇專案')
     expect(api.get).not.toHaveBeenCalled()
   })
 })

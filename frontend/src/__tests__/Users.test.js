@@ -86,7 +86,7 @@ describe('Users', () => {
   it('renders page title', async () => {
     const wrapper = createWrapper()
     await flushPromises()
-    expect(wrapper.find('h1').text()).toBe('使用者管理')
+    expect(wrapper.find('h1').text()).toContain('使用者管理')
   })
 
   it('renders create user button', async () => {
@@ -126,7 +126,7 @@ describe('Users', () => {
     await flushPromises()
 
     const html = wrapper.html()
-    expect(html).toContain('待啟用')
+    expect(html).toContain('已停用')
     expect(html).toContain('pending1')
   })
 
@@ -162,7 +162,7 @@ describe('Users', () => {
     ]
     const roles = [
       { value: 'ROOT', label: '管理員', description: '' },
-      { value: 'PM', label: '執秘', description: '' },
+      { value: 'PM', label: '專案負責人', description: '' },
       { value: 'GUEST', label: '訪客', description: '' },
     ]
 
@@ -189,7 +189,7 @@ describe('Users', () => {
       await wrapper.findAll('button').find((b) => b.text().includes('新增使用者')).trigger('click')
       await flushPromises()
 
-      expect(wrapper.find('[data-test="user-role"]').element.value).toBe('GUEST')
+      expect(wrapper.find('[data-test="user-role"]').element.value).toBe('PM')
       const inputs = wrapper.findAll('form input')
       await inputs[0].setValue('newbie')
       await wrapper.find('[data-test="user-password"]').setValue('short')
@@ -203,23 +203,37 @@ describe('Users', () => {
       await wrapper.find('form').trigger('submit')
       await flushPromises()
 
-      // M1 已經有一位執秘（amy）也照樣可以再加
+      // M1 已經有一位專案負責人（amy）也照樣可以再加
       expect(api.post).toHaveBeenCalledWith('/users', expect.objectContaining({
         username: 'newbie', password: 'long-enough', role: 'PM', maintenance_id: 'M1',
       }))
     })
 
-    it('lets root change someone else\'s role and maintenance, but not their own', async () => {
+    it('does not let a project owner be moved to another project', async () => {
       const wrapper = createWrapper()
       await flushPromises()
       await wrapper.find('[data-test="edit-amy"]').trigger('click')
       await flushPromises()
-      await wrapper.find('[data-test="user-role"]').setValue('GUEST')
+      const project = wrapper.find('[data-test="user-maintenance"]')
+      expect(project.attributes('disabled')).toBeDefined()
+      expect(project.attributes('title')).toContain('不能換專案')
+      // 也不能升成管理員
+      const role = wrapper.find('[data-test="user-role"]')
+      expect(role.attributes('disabled')).toBeDefined()
+      expect(role.attributes('title')).toContain('不能改成管理員')
+    })
+
+    it('lets root change someone else\'s role and maintenance, but not their own', async () => {
+      const wrapper = createWrapper()
+      await flushPromises()
+      await wrapper.find('[data-test="edit-boss2"]').trigger('click')
+      await flushPromises()
+      await wrapper.find('[data-test="user-role"]').setValue('PM')
       await wrapper.find('[data-test="user-maintenance"]').setValue('M2')
       await wrapper.find('form').trigger('submit')
       await flushPromises()
-      expect(api.put).toHaveBeenCalledWith('/users/2', expect.objectContaining({
-        role: 'GUEST', maintenance_id: 'M2', is_active: true,
+      expect(api.put).toHaveBeenCalledWith('/users/3', expect.objectContaining({
+        role: 'PM', maintenance_id: 'M2', is_active: true,
       }))
 
       await wrapper.find('[data-test="edit-root"]').trigger('click')

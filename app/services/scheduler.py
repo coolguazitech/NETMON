@@ -4,7 +4,7 @@ Scheduler Service — 只決定「什麼時候做」，不管「怎麼做」。
 沒有連續採集迴圈。設備資料只在三種時候撈：
 
 - 使用者按下撈取（API 觸發，不經過這裡）
-- 歲修啟動時（API 觸發，不經過這裡）
+- 專案啟動時（API 觸發，不經過這裡）
 - 定時（預設每 20 分鐘）自動撈一次 Client 相關項目（這裡的 auto_collect）
 
 定時工作：
@@ -15,8 +15,9 @@ Scheduler Service — 只決定「什麼時候做」，不管「怎麼做」。
 | client_ping        | 15 秒    | Ping MAC 清單裡的 Client                    |
 | client_assembly    | 60 秒    | 用已存的資料重組 Client 狀態、同步案件      |
 | auto_collect       | 1 小時   | 探索 + 撈 Client 相關項目                   |
-| expire_maintenances| 60 秒    | 停用超過天數上限的歲修                      |
+| expire_maintenances| 60 秒    | 停用超過天數上限的專案                      |
 | retention_cleanup  | 30 分鐘  | 清理舊資料                                  |
+| acceptance_history | 10 分鐘  | 記下當時的驗收統計（趨勢圖用）              |
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 async def get_active_maintenance_ids() -> list[str]:
-    """所有進行中的歲修 ID。純讀取，沒有副作用。"""
+    """所有進行中的專案 ID。純讀取，沒有副作用。"""
     from sqlalchemy import select
 
     from app.db.base import get_session_context
@@ -63,7 +64,7 @@ async def _log(
         if exc is not None:
             detail = format_error_detail(
                 exc=exc,
-                context={"歲修": maintenance_id} if maintenance_id else {},
+                context={"專案": maintenance_id} if maintenance_id else {},
             )
         await write_log(
             level=level,
@@ -78,7 +79,7 @@ async def _log(
 
 
 class SchedulerService:
-    """定時工作。每個工作對所有進行中的歲修各做一次。"""
+    """定時工作。每個工作對所有進行中的專案各做一次。"""
 
     def __init__(self) -> None:
         self.scheduler = AsyncIOScheduler(
@@ -117,6 +118,9 @@ class SchedulerService:
     def add_auto_collect_job(self, interval_seconds: int = 3600) -> str:
         return self._add("auto_collect", self._run_auto_collect, interval_seconds)
 
+    def add_history_job(self, interval_seconds: int = 600) -> str:
+        return self._add("acceptance_history", self._run_history, interval_seconds)
+
     def add_retention_job(self, interval_minutes: int = 30) -> str:
         return self._add(
             "retention_cleanup", self._run_retention, interval_minutes * 60,
@@ -141,7 +145,7 @@ class SchedulerService:
         label: str,
         action: Callable[[str], Awaitable[Any]],
     ) -> None:
-        """對每個進行中的歲修執行 action；一個失敗不影響其他歲修。"""
+        """對每個進行中的專案執行 action；一個失敗不影響其他專案。"""
         try:
             maintenance_ids = await get_active_maintenance_ids()
         except Exception as e:
@@ -178,6 +182,11 @@ class SchedulerService:
 
         await self._for_each_active("client_ping", "Client Ping", ping_clients)
 
+    async def _run_history(self) -> None:
+        from app.services.history import record
+
+        await self._for_each_active("acceptance_history", "驗收統計紀錄", record)
+
     async def _run_client_assembly(self) -> None:
         from app.services.client_assembly import assemble_clients
 
@@ -186,8 +195,8 @@ class SchedulerService:
         )
 
     async def _run_auto_collect(self) -> None:
-        """定時：探索 + 撈 Client 相關項目。歲修一個接一個跑，
-        避免兩個歲修涵蓋同一批設備時同時查同一台。"""
+        """定時：探索 + 撈 Client 相關項目。專案一個接一個跑，
+        避免兩個專案涵蓋同一批設備時同時查同一台。"""
         from app.services.device_collection import SCOPE_CLIENT, SCOPE_FULL
         from app.services.discovery import DiscoveryError, get_discovery_service
 
@@ -197,7 +206,7 @@ class SchedulerService:
         service = get_discovery_service()
 
         async def collect(maintenance_id: str) -> None:
-            # 每個歲修有自己的頻率；還沒到時間（或設成不自動撈）就跳過
+            # 每個專案有自己的頻率；還沒到時間（或設成不自動撈）就跳過
             async with get_session_context() as session:
                 if not await auto_collect.is_due(session, maintenance_id):
                     return
@@ -218,7 +227,7 @@ class SchedulerService:
         await self._for_each_active("auto_collect", "自動撈取", collect)
 
     async def _run_retention(self) -> None:
-        """清掉太舊的批次和系統日誌。暫停的歲修不會被清：資料只在刪除歲修時才刪。"""
+        """清掉太舊的批次和系統日誌。暫停的專案不會被清：資料只在刪除施工時才刪。"""
         from app.services.retention import RetentionService
 
         try:
@@ -291,10 +300,13 @@ async def setup_scheduled_jobs(job_configs: list[dict[str, Any]] | None = None) 
     scheduler.add_device_ping_job(settings.device_ping_interval_seconds)
     scheduler.add_client_ping_job(client_ping_interval)
     scheduler.add_client_assembly_job(settings.client_assembly_interval_seconds)
-    # 每分鐘看一次哪些歲修到時間了；實際多久撈一次由各歲修自己設定
+    # 每分鐘看一次哪些專案到時間了；實際多久撈一次由各專案自己設定
     # （預設 AUTO_COLLECT_INTERVAL_SECONDS，使用者可在設備頁調整）
     from app.services.auto_collect import TICK_SECONDS
 
     scheduler.add_auto_collect_job(TICK_SECONDS)
     scheduler.add_retention_job(interval_minutes=30)
+    from app.services.history import RECORD_SECONDS
+
+    scheduler.add_history_job(RECORD_SECONDS)
     scheduler.start()

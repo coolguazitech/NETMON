@@ -1,16 +1,17 @@
 <template>
   <!-- 版本標準：每個型號寫一條，系統自動判斷每台符不符合 -->
   <div data-test="version-standards">
-    <p class="text-xs text-slate-400 mb-3 leading-relaxed">
-      每個型號一條標準版本，不用逐台填；直接點「目前」的版本就能採用。和設備回報的一模一樣時直接算符合，{{ aiEnabled
+    <p class="flex items-center gap-2 mb-3 text-xs text-slate-400">
+      每個型號一條標準版本
+      <HelpTip data-test="standards-help">不用逐台填；直接點「目前」的版本就能採用。和設備回報的一模一樣時直接算符合，{{ aiEnabled
         ? '寫法不同時由 AI 判斷是不是同一版。'
-        : '寫法不同的會列為「需人工確認」（AI 尚未設定）。' }}
+        : '寫法不同的會列為「待確認」（AI 尚未設定）。' }}</HelpTip>
     </p>
 
     <div v-if="canWrite && adoptable.length" class="mb-3 text-xs">
       <button
         type="button"
-        class="px-2 py-1 rounded-md border border-slate-600/60 text-slate-200 hover:border-cyan-500/60"
+        class="px-2 py-1 rounded-md border border-slate-600 text-slate-200 hover:border-cyan-500/60"
         title="還沒寫標準的型號，填入目前最多台在跑的版本；已經寫的不動。填完按「儲存」才生效"
         data-test="adopt-all"
         @click="adoptAll"
@@ -18,14 +19,14 @@
     </div>
 
     <div v-if="canWrite && others.length" class="flex items-center gap-2 mb-3 text-xs">
-      <span class="text-slate-400 shrink-0">沿用其他歲修的設定</span>
+      <span class="text-slate-400 shrink-0">沿用其他專案的設定</span>
       <select
         v-model="copyFrom"
         class="form-input !py-1 !text-xs !w-auto"
         data-test="copy-from"
         @change="copyStandards"
       >
-        <option value="">選擇歲修…</option>
+        <option value="">選擇專案…</option>
         <option v-for="m in others" :key="m.id" :value="m.id">{{ m.name || m.id }}</option>
       </select>
       <span v-if="copyNote" class="text-slate-500" data-test="copy-note">{{ copyNote }}</span>
@@ -38,7 +39,7 @@
       <div
         v-for="row in rows"
         :key="row.model"
-        class="rounded-lg border border-slate-700/40 bg-slate-900/40 px-3 py-2"
+        class="rounded-lg border border-slate-600 bg-slate-900/40 px-3 py-2"
         :data-test="'standard-row-' + row.model"
       >
         <div class="flex items-baseline gap-2 text-xs">
@@ -55,17 +56,17 @@
           v-model="draft[row.model]"
           type="text"
           class="form-input !py-1 !text-xs mt-1.5 font-mono"
-          :placeholder="row.model === ANY ? '沒有專屬標準的型號都用這條（可留空）' : '標準版本，含修補版號，例如 R6723P01H02；留空 = 不檢查'"
+          :placeholder="row.model === ANY ? '沒有專屬標準的型號都用這條（可留空）' : '標準版本，含補丁，例如 R6723P01H02；留空 = 不檢查'"
           :disabled="!canWrite"
           :data-test="'standard-input-' + row.model"
         />
-        <div v-if="row.versions.length" class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+        <div v-if="row.versions.length" class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
           <span class="text-slate-500">目前：</span>
           <button
             v-for="v in row.versions"
             :key="v.version"
             type="button"
-            class="px-1.5 py-0.5 rounded border border-slate-600/50 text-slate-300 font-mono hover:border-cyan-500/50 hover:text-cyan-200 transition disabled:pointer-events-none"
+            class="px-1.5 py-0.5 rounded border border-slate-600 text-slate-300 font-mono hover:border-cyan-500/50 hover:text-cyan-200 transition disabled:pointer-events-none"
             :disabled="!canWrite"
             title="點一下採用為標準"
             :data-test="'adopt-' + row.model"
@@ -79,8 +80,8 @@
     <div v-if="canWrite && !loading && !error" class="mt-4 flex items-center justify-end gap-2">
       <span v-if="saveError" class="text-xs text-red-300 mr-auto">{{ saveError }}</span>
       <span v-else-if="savedNote" class="text-xs text-emerald-300 mr-auto" data-test="saved-note">{{ savedNote }}</span>
-      <button class="std-btn bg-slate-700/60 hover:bg-slate-600/70 text-slate-200" @click="$emit('close')">關閉</button>
-      <button class="std-btn bg-cyan-600/90 hover:bg-cyan-500 text-white font-medium" :disabled="saving" data-test="save-standards" @click="save">
+      <button class="btn-secondary btn-sm" @click="$emit('close')">關閉</button>
+      <button class="btn-primary btn-sm" :disabled="saving" data-test="save-standards" @click="save">
         {{ saving ? '儲存中…' : '儲存' }}
       </button>
     </div>
@@ -90,6 +91,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import api from '@/utils/api'
+import HelpTip from '@/components/HelpTip.vue'
 
 const ANY = '*'
 
@@ -122,7 +124,7 @@ function resultText(model) {
   if (r.match) parts.push(`${r.match} 台符合`)
   if (r.mismatch) parts.push(`${r.mismatch} 台不符合`)
   if (r.pending) parts.push(`${r.pending} 台 AI 判定中`)
-  if (r.uncertain) parts.push(`${r.uncertain} 台需人工確認`)
+  if (r.uncertain) parts.push(`${r.uncertain} 台待確認`)
   return parts.join(' · ')
 }
 function resultClass(model) {
@@ -190,7 +192,7 @@ onMounted(async () => {
 
 onUnmounted(() => clearTimeout(pollTimer))
 
-// 把另一場歲修的標準帶進輸入框（只帶這場歲修有的型號和「其他型號」），還沒儲存
+// 把另一個專案的標準帶進輸入框（只帶這個專案有的型號和「其他型號」），還沒儲存
 async function copyStandards() {
   copyNote.value = ''
   if (!copyFrom.value) return
@@ -201,9 +203,9 @@ async function copyStandards() {
     for (const [model, standard] of taken) draft[model] = standard
     copyNote.value = taken.length
       ? `已帶入 ${taken.length} 個型號，確認後按儲存`
-      : '那場歲修沒有這裡用得到的標準'
+      : '那個專案沒有這裡用得到的標準'
   } catch (e) {
-    copyNote.value = e.response?.data?.detail || '讀不到那場歲修的設定'
+    copyNote.value = e.response?.data?.detail || '讀不到那個專案的設定'
   }
 }
 
@@ -227,8 +229,3 @@ async function save() {
 }
 </script>
 
-<style scoped>
-.std-btn {
-  @apply px-3 py-1.5 text-xs rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed;
-}
-</style>

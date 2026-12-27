@@ -1,6 +1,7 @@
 """Clients are found by the system: every MAC the devices see, IP from the gateway's ARP."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from app.db.models import (
     StaticAclRecord,
 )
 from app.services import acceptance, client_collection_service
-from app.services.case_service import CaseService, change_verdict
+from app.services.case_service import CaseService, change_verdict, fail_reasons
 from app.services.client_collection_service import ClientCollectionService
 
 from ._db import make_database, session_context
@@ -137,14 +138,53 @@ async def assemble(snapshot: bool = True) -> None:
     await ClientCollectionService().collect_client_data(MID, snapshot=snapshot)
 
 
-async def judge(factory) -> dict[str, str]:
-    """MAC → 驗收結果。"""
+async def answer_pings(s, down: Collection[str] = ()) -> None:
+    """測試裡沒有 Ping 服務：把結果直接寫在每個 Client 最新的那筆紀錄上（down 以外的都通）。"""
+    newest: dict[int, ClientRecord] = {}
+    for record in (
+        await s.execute(
+            select(ClientRecord)
+            .where(ClientRecord.client_id.is_not(None))
+            .order_by(ClientRecord.id)
+        )
+    ).scalars():
+        newest[record.client_id] = record
+    for record in newest.values():
+        record.ping_reachable = record.mac_address not in down
+    await s.commit()
+
+
+async def judge(
+    factory, down: Collection[str] = (), answer: bool = True,
+) -> dict[str, str]:
+    """一次撈取結束後的整套判定；回傳 MAC → 驗收結果。
+
+    通過要「現在 Ping 得到」：預設每個 Client 都 Ping 得到，down 裡的不通；
+    answer=False 是完全沒有 Ping 結果。
+    """
     async with factory() as s:
         cases = CaseService()
         await cases.sync_cases(MID, s)
-        await cases.update_change_flags(MID, s)
-        rows = (await s.execute(select(Case.mac_address, Case.change_flags))).all()
-    return {m: change_verdict(flags) for m, flags in rows}
+        if answer:
+            await answer_pings(s, down)
+        await cases.update_ping_status(MID, s)
+        await cases.record_first_pings(MID, s)
+        await cases.update_change_flags(MID, s, full=True)
+        rows = (
+            await s.execute(
+                select(Case.mac_address, Case.change_flags, Case.last_ping_reachable)
+            )
+        ).all()
+    return {m: change_verdict(flags, ping) for m, flags, ping in rows}
+
+
+async def reasons_of(factory, mac_address: str) -> set[str]:
+    """這個 MAC 現在不通過的原因（空的就是通過）。"""
+    async with factory() as s:
+        case = (
+            await s.execute(select(Case).where(Case.mac_address == mac_address))
+        ).scalar_one()
+    return fail_reasons(case.change_flags, case.last_ping_reachable)
 
 
 async def latest_records(factory) -> dict[str, ClientRecord]:
@@ -221,8 +261,8 @@ async def test_running_again_adds_nothing_and_fills_in_an_ip_later(db) -> None:
     assert ips[SERVER] == "10.1.100.30"  # 已經有的不會被改掉
 
 
-async def test_swap_to_a_new_switch_passes_as_moved_and_a_change_fails(db) -> None:
-    """舊設備換成新設備：只換位置算通過；速率變了、整個消失都不通過。"""
+async def test_swap_to_a_new_switch_passes_as_moved_and_a_change_is_pending(db) -> None:
+    """舊設備換成新設備：只換位置算通過；速率變了要人確認；沒看到 / 消失只標出來。"""
     async with db() as s:
         devices = await before_maintenance(s)
         await s.commit()
@@ -248,23 +288,38 @@ async def test_swap_to_a_new_switch_passes_as_moved_and_a_change_fails(db) -> No
     records = await latest_records(db)
     assert (records[A].switch_hostname, records[A].interface_name) == ("NEW-ACC", "GE1/0/5")
     assert records[SERVER].parsed_data["location"] == "missing"
-    # 只有這一次沒看到：先等下一次，還不算不通過
-    assert await judge(db) == {A: "moved", B: "fail", SERVER: "pending"}
+    # 只有這一次沒看到：還不叫消失，而且位置的事不算 — Ping 得到就通過
+    assert await judge(db) == {A: "moved", B: "pending", SERVER: "ok"}
+    assert await reasons_of(db, B) == {"speed"}
+    assert await reasons_of(db, SERVER) == set()
 
     async with db() as s:
         summary = await acceptance.client_acceptance(s, MID)
-    assert (summary["total"], summary["ok"], summary["moved"], summary["fail"]) == (3, 0, 1, 1)
+        flags = (
+            await s.execute(select(Case.change_flags).where(Case.mac_address == SERVER))
+        ).scalar_one()
+    assert (flags["_unseen"], flags["missing"]) == (True, False)
+    assert (summary["total"], summary["ok"], summary["moved"], summary["fail"]) == (3, 1, 1, 0)
     assert (summary["pending"], summary["missing"]) == (1, 0)
+    assert "fail_by" not in summary
 
-    await assemble()  # 下一次撈取還是沒有：這才算消失
-    assert await judge(db) == {A: "moved", B: "fail", SERVER: "fail"}
+    await assemble()  # 下一次撈取還是沒有：這才算消失 — 照樣只標出來
+    assert await judge(db) == {A: "moved", B: "pending", SERVER: "ok"}
+    assert await reasons_of(db, SERVER) == set()
 
     async with db() as s:
         summary = await acceptance.client_acceptance(s, MID)
-    assert (summary["total"], summary["ok"], summary["moved"], summary["fail"]) == (3, 0, 1, 2)
-    assert (summary["pending"], summary["missing"]) == (0, 1)
+    assert (summary["total"], summary["ok"], summary["moved"], summary["fail"]) == (3, 1, 1, 0)
+    assert (summary["pending"], summary["missing"]) == (1, 1)
     assert (summary["no_ip"], summary["uncertain"]) == (1, 0)
-    assert summary["pass_rate"] == 33
+    assert (summary["pass_count"], summary["pass_rate"]) == (2, 66)
+
+    # 消失的那個 Ping 也不通了：以前通過，所以不通過
+    assert await judge(db, down={SERVER}) == {A: "moved", B: "pending", SERVER: "fail"}
+    assert await reasons_of(db, SERVER) == {"ping"}
+    async with db() as s:
+        summary = await acceptance.client_acceptance(s, MID)
+    assert (summary["ok"], summary["moved"], summary["pending"], summary["fail"]) == (0, 1, 1, 1)
 
 
 async def test_stale_table_of_a_device_that_stopped_answering_is_not_trusted(db) -> None:
@@ -326,6 +381,9 @@ async def test_a_client_that_was_never_seen_is_not_called_missing(db) -> None:
         await s.commit()
     await assemble()
 
+    # 還沒有 Ping 結果：待確認，原因只有 Ping，不是消失
+    assert (await judge(db, answer=False))["00:0C:29:FF:FF:FF"] == "pending"
+    assert await reasons_of(db, "00:0C:29:FF:FF:FF") == {"ping"}
     assert (await judge(db))["00:0C:29:FF:FF:FF"] == "ok"
 
 
@@ -407,12 +465,14 @@ async def test_a_device_that_still_pings_keeps_its_last_table_for_a_while(db) ->
     assert (await judge(db))[A] == "ok"
 
 
-async def test_the_client_list_loads_and_puts_failures_first(db) -> None:
-    """案件頁的清單：消失和不通過的排最前面，只換位置的其次。"""
+async def test_the_client_list_loads_and_puts_what_needs_a_look_first(db) -> None:
+    """客戶端頁的清單：要確認的排在通過的前面，只換位置、這次沒看到的算通過。"""
     async with db() as s:
         devices = await before_maintenance(s)
         await s.commit()
     await assemble()
+    await judge(db)
+    await judge(db)  # 沒有變化的一輪：基準這時候記下來
     async with db() as s:
         (await s.get(Device, devices["old"].id)).is_reachable = False
         new = await device(s, "NEW-ACC", "10.0.0.21")
@@ -434,19 +494,26 @@ async def test_the_client_list_loads_and_puts_failures_first(db) -> None:
     async with db() as s:
         result = await client_timeline.list_clients(s, MID)
     listed = [(c["mac_address"], c["status"]) for c in result["items"]]
-    # 只有一次沒看到：排在「有變化」前面，但還不叫消失
-    assert listed[0] == (SERVER, "unseen")
-    assert result["items"][0]["missing"] is False and result["items"][0]["unseen"] is True
+    # 速率變了的待確認；只換位置的、只有一次沒看到的（還不叫消失）都通過
+    assert listed == [(B, "pending"), (A, "ok"), (SERVER, "ok")]
+    assert all("kind" not in c for c in result["items"])
+    assert [c["verdict"] for c in result["items"]] == ["pending", "moved", "ok"]
+    assert result["items"][2]["missing"] is False and result["items"][2]["unseen"] is True
+    assert result["items"][0]["changed"] == ["速率"]
+    # 變了的指標寫出「原本 → 現在」；位置和沒變的不在裡面
+    assert result["items"][0]["changes"] == {"速率": {"from": "1000M", "to": "100M"}}
+    assert result["items"][1]["moved"] is True and result["items"][1]["changes"] == {}
+    assert result["items"][2]["changes"] == {}
 
     await assemble()
     await judge(db)
     async with db() as s:
         result = await client_timeline.list_clients(s, MID)
     listed = [(c["mac_address"], c["status"]) for c in result["items"]]
-    # 消失的排在「有變化」前面；只換位置的不算有變化
-    assert listed[0] == (SERVER, "lost")
-    assert sorted(status for _, status in listed[1:]) == ["changed", "ok"]
-    assert result["items"][0]["missing"] is True
+    # 連續兩次沒看到：這才叫消失。只標出來，狀態不變
+    assert listed == [(B, "pending"), (A, "ok"), (SERVER, "ok")]
+    assert result["items"][2]["missing"] is True and result["items"][2]["unseen"] is False
+    assert result["counts"] == {"fail": 0, "pending": 1, "ok": 2, "ignored": 0}
 
 
 # ── 快照時間軸 ───────────────────────────────────────────────────
@@ -462,17 +529,17 @@ async def test_every_collection_leaves_a_snapshot_column(db) -> None:
     await assemble()
     await assemble(snapshot=False)
     await assemble()
-    await judge_after_snapshot(db)
+    await judge_after_snapshot(db, answer=False)
 
     async with db() as s:
         listing = await client_timeline.list_clients(s, MID)
     assert listing["snapshot_count"] == 2 and len(listing["times"]) == 2
-    assert listing["counts"] == {
-        "ping_fail": 0, "lost": 0, "unseen": 0, "changed": 0, "ok": 3,
-        "new": 0, "ignored": 0, "was_down": 0,
-    }
+    # 沒有 Ping 結果、也從來沒通過：沒辦法說它通過，三個都是待確認
+    assert listing["counts"] == {"fail": 0, "pending": 3, "ok": 0, "ignored": 0}
     row = next(r for r in listing["items"] if r["mac_address"] == A)
-    assert row["pings"] == ["none", "none"]  # 沒有 Ping 結果，不是不通
+    assert row["pings"] == ["none", "none"]  # 燈號照實顯示：沒有 Ping 結果，不是不通
+    assert (row["status"], row["verdict"], row["ping"]) == ("pending", "pending", "none")
+    assert "kind" not in row
     assert (row["switch_hostname"], row["interface_name"]) == ("OLD-ACC", "GE1/0/1")
 
     async with db() as s:
@@ -495,6 +562,10 @@ async def test_every_collection_leaves_a_snapshot_column(db) -> None:
         detail = await client_timeline.client_detail(s, MID, row["client_id"])
     assert row["ping"] == "ok" and row["pings"] == ["none", "ok"]
     assert [c["ping"] for c in detail["columns"]] == ["none", "ok"]
+    # Ping 通了、指標也沒變：通過
+    assert (row["status"], row["verdict"]) == ("ok", "ok")
+    assert (detail["status"], detail["reasons"]) == ("ok", [])
+    assert listing["counts"]["ok"] == 1
 
 
 def test_the_latest_ping_cell_follows_the_current_ping() -> None:
@@ -506,12 +577,10 @@ def test_the_latest_ping_cell_follows_the_current_ping() -> None:
     assert _latest_ping(CELL_ABSENT, "ok") == CELL_ABSENT  # 那次根本沒看到它
 
 
-async def judge_after_snapshot(factory) -> None:
-    async with factory() as s:
-        cases = CaseService()
-        await cases.sync_cases(MID, s)
-        await cases.update_ping_status(MID, s)
-        await cases.update_change_flags(MID, s, full=True)
+async def judge_after_snapshot(
+    factory, down: Collection[str] = (), answer: bool = True,
+) -> None:
+    await judge(factory, down, answer)
 
 
 async def test_a_failed_collection_leaves_a_gap_and_the_latest_gap_is_flagged(db) -> None:
@@ -537,9 +606,9 @@ async def test_a_failed_collection_leaves_a_gap_and_the_latest_gap_is_flagged(db
         listing = await client_timeline.list_clients(s, MID)
         row = next(r for r in listing["items"] if r["mac_address"] == A)
         detail = await client_timeline.client_detail(s, MID, row["client_id"])
-    # 這次沒撈到不是它沒有：先不判，等下一次，不算不通過
-    assert row["status"] == "unseen" and row["lost"] == []
-    assert "速率" in row["not_collected"] and row["verdict"] == "pending"
+    # 這次沒撈到不是它沒有：不算「最新無資料」，也不算變了
+    assert row["lost"] == [] and row["changed"] == [] and row["changes"] == {}
+    assert row["not_collected"] == ["連線狀態", "速率", "雙工"]
     speed = next(r for r in detail["rows"] if r["attribute"] == "speed")
     assert [c["state"] for c in speed["cells"]] == ["value", "none"]
     assert detail["columns"][1]["not_collected"] == ["interface"]
@@ -562,6 +631,44 @@ async def test_a_failed_collection_leaves_a_gap_and_the_latest_gap_is_flagged(db
     assert [c["state"] for c in speed["cells"]] == ["value", "none", "value"]
 
 
+async def test_an_interface_that_could_not_be_read_makes_its_clients_pending(db) -> None:
+    """介面狀態這次沒撈到：指標沒得比，Ping 得到也只能待確認；撈到了就回到通過。"""
+    from app.db.models import CollectionError
+    from app.services import client_timeline
+
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    assert (await judge(db))[A] == "ok"
+
+    async with db() as s:
+        s.add(CollectionError(
+            maintenance_id=MID, collection_type="get_interface_status",
+            switch_hostname="OLD-ACC", error_message="SNMP: timeout",
+        ))
+        await s.commit()
+    await assemble()
+    assert (await judge(db))[A] == "pending"
+    assert await reasons_of(db, A) == {"not_collected"}
+
+    async with db() as s:
+        listing = await client_timeline.list_clients(s, MID)
+        row = next(r for r in listing["items"] if r["mac_address"] == A)
+        detail = await client_timeline.client_detail(s, MID, row["client_id"])
+        summary = await acceptance.client_acceptance(s, MID)
+    assert (row["status"], row["verdict"]) == ("pending", "pending")
+    assert (detail["status"], detail["reasons"]) == ("pending", ["not_collected"])
+    assert (summary["pending"], summary["ok"], summary["fail"]) == (3, 0, 0)
+
+    async with db() as s:
+        for error in (await s.execute(select(CollectionError))).scalars():
+            await s.delete(error)
+        await s.commit()
+    await assemble()
+    assert (await judge(db))[A] == "ok"
+
+
 async def test_ping_failure_is_listed_first_and_filterable(db) -> None:
     from app.services import client_timeline
 
@@ -581,15 +688,19 @@ async def test_ping_failure_is_listed_first_and_filterable(db) -> None:
 
     async with db() as s:
         listing = await client_timeline.list_clients(s, MID)
-        only = await client_timeline.list_clients(s, MID, status="ping_fail")
+        only = await client_timeline.list_clients(s, MID, status="fail")
+        pending = await client_timeline.list_clients(s, MID, status="pending")
         found = await client_timeline.list_clients(s, MID, search="10.1.100.10")
         summary = await acceptance.client_acceptance(s, MID)
     assert listing["items"][0]["mac_address"] == SERVER
-    assert listing["items"][0]["status"] == "ping_fail"
-    assert listing["counts"]["ping_fail"] == 1
+    # 之前 Ping 得到、現在不通：不通過
+    assert (listing["items"][0]["status"], listing["items"][0]["verdict"]) == ("fail", "fail")
+    assert listing["counts"] == {"fail": 1, "pending": 0, "ok": 2, "ignored": 0}
     assert [r["mac_address"] for r in only["items"]] == [SERVER]
+    assert pending["items"] == [] and pending["counts"] == listing["counts"]
     assert [r["mac_address"] for r in found["items"]] == [A]
-    assert summary["fail"] == 1  # Ping 不通就是不通過
+    assert (summary["fail"], summary["pending"], summary["ok"]) == (1, 0, 2)
+    assert "fail_by" not in summary
 
 
 async def test_a_round_is_one_collection_run_however_often_it_runs(db) -> None:
@@ -643,14 +754,15 @@ async def test_export_lists_clients_like_the_page_and_every_snapshot_on_request(
 
     async with db() as s:
         table = await client_timeline.export_table(s, MID)
-        only = await client_timeline.export_table(s, MID, status="ping_fail")
+        only = await client_timeline.export_table(s, MID, status="fail")
         history = await client_timeline.export_table(s, MID, history=True)
 
     header, *rows = table
     assert header[:6] == ["狀態", "MAC", "IP", "說明", "目前 Ping", "需要注意"]
     assert len(rows) == 3
-    assert rows[0][:2] == ["Ping 不通", SERVER]          # 跟畫面一樣：最嚴重的在最前
-    assert rows[0][header.index("需要注意")] == "Ping 不通"
+    # 跟畫面一樣：有備註的在最前，再來是不通過的
+    assert [r[:2] for r in rows] == [["通過", A], ["不通過", SERVER], ["通過", B]]
+    assert rows[1][header.index("需要注意")] == "Ping 不通"
     a = next(r for r in rows if r[1] == A)
     assert a[header.index("交換器")] == "OLD-ACC"
     assert a[header.index("ACL")] == "3001"
@@ -675,15 +787,15 @@ def test_cells_that_would_run_as_formulas_are_neutralised() -> None:
     assert _safe(None) == "" and _safe(100) == "100"
 
 
-async def test_a_client_that_did_not_ping_from_the_start_is_not_failed_for_it(db) -> None:
-    """Ping 的基準是第一次的結果：本來就不通的不算，本來通現在不通才算。"""
+async def test_a_client_that_did_not_ping_from_the_start_is_pending_not_failed(db) -> None:
+    """現在不通：以前 Ping 得到的是不通過，從一開始就不通的是待確認。"""
     from app.services import client_timeline
 
     async with db() as s:
         await before_maintenance(s)
         await s.commit()
     await assemble()
-    await judge_after_snapshot(db)
+    await judge_after_snapshot(db, answer=False)
 
     async with db() as s:
         records = (
@@ -691,12 +803,11 @@ async def test_a_client_that_did_not_ping_from_the_start_is_not_failed_for_it(db
         ).scalars().all()
         for record in records:
             record.ping_reachable = record.mac_address != SERVER
-        await s.commit()
-        cases = CaseService()
-        assert await cases.record_first_pings(MID, s) == 3
         for case in (await s.execute(select(Case))).scalars():
             case.last_ping_reachable = case.mac_address == B  # A 壞了、SERVER 一直不通
         await s.commit()
+        cases = CaseService()
+        assert await cases.record_first_pings(MID, s) == 3
         assert await cases.record_first_pings(MID, s) == 0  # 基準記下來就不再變
         await cases.update_change_flags(MID, s, full=False)
 
@@ -704,27 +815,96 @@ async def test_a_client_that_did_not_ping_from_the_start_is_not_failed_for_it(db
         listing = await client_timeline.list_clients(s, MID)
         summary = await acceptance.client_acceptance(s, MID)
     rows = {r["mac_address"]: r for r in listing["items"]}
-    assert rows[A]["status"] == "ping_fail"
-    assert (rows[SERVER]["status"], rows[SERVER]["ping_was_down"]) == ("ok", True)
-    assert listing["counts"]["ping_fail"] == 1
-    # 判定上是正常，但清單裡和「正常」分開數、分開篩
-    assert rows[SERVER]["was_down"] and not rows[A]["was_down"]
-    assert (listing["counts"]["was_down"], listing["counts"]["ok"]) == (1, 1)
+    assert (rows[A]["status"], rows[A]["verdict"]) == ("fail", "fail")
+    assert (rows[SERVER]["status"], rows[SERVER]["verdict"]) == ("pending", "pending")
+    assert (rows[B]["status"], rows[B]["verdict"]) == ("ok", "ok")
+    # 舊的分類欄位都不在了
+    assert not {"new", "was_down", "ping_was_down", "kind"} & set(rows[SERVER])
+    assert listing["counts"] == {"fail": 1, "pending": 1, "ok": 1, "ignored": 0}
+    # 不通過 → 待確認 → 通過
+    assert [r["mac_address"] for r in listing["items"]] == [A, SERVER, B]
     async with db() as s:
-        only = await client_timeline.list_clients(s, MID, status="was_down")
+        only = await client_timeline.list_clients(s, MID, status="pending")
+        broke = await client_timeline.list_clients(s, MID, status="fail")
         normal = await client_timeline.list_clients(s, MID, status="ok")
+        # 舊的分類不再是篩選條件：一個也對不到
+        old = await client_timeline.list_clients(s, MID, status="never")
     assert [r["mac_address"] for r in only["items"]] == [SERVER]
-    assert SERVER not in [r["mac_address"] for r in normal["items"]] and len(normal["items"]) == 1
-    assert (summary["fail"], summary["ok"]) == (1, 2)
+    assert [r["mac_address"] for r in broke["items"]] == [A]
+    assert [r["mac_address"] for r in normal["items"]] == [B]
+    assert old["items"] == [] and old["counts"] == listing["counts"]
+    assert (summary["fail"], summary["ok"], summary["pending"]) == (1, 1, 1)
+    assert "fail_by" not in summary
 
     # 整份重算（撈取結束時）結果一樣
     async with db() as s:
         await CaseService().update_change_flags(MID, s, full=True)
         summary = await acceptance.client_acceptance(s, MID)
-    assert (summary["fail"], summary["ok"]) == (1, 2)
+    assert (summary["fail"], summary["ok"], summary["pending"]) == (1, 1, 1)
+
+    # 從未通的 Ping 通了就通過；之後再斷就是不通過
+    async def server_pings(reachable: bool) -> dict[str, Any]:
+        async with db() as s:
+            case = (await s.execute(select(Case).where(Case.mac_address == SERVER))).scalar_one()
+            case.last_ping_reachable = reachable
+            await s.commit()
+            await CaseService().record_first_pings(MID, s)
+            await CaseService().update_change_flags(MID, s, full=False)
+            listing = await client_timeline.list_clients(s, MID)
+        return next(r for r in listing["items"] if r["mac_address"] == SERVER)
+
+    assert ((await server_pings(True))["status"]) == "ok"
+    row = await server_pings(False)
+    assert (row["status"], row["verdict"]) == ("fail", "fail")
 
 
-async def test_a_skipped_client_is_left_out_of_acceptance_and_can_come_back(db) -> None:
+async def test_a_client_without_an_ip_is_pending_until_someone_passes_it(db) -> None:
+    """沒有 IP 就沒有 Ping 結果：從來沒通過，待確認（不是不通過）。"""
+    from app.services import client_accept, client_timeline
+
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    async with db() as s:
+        cases = CaseService()
+        await cases.sync_cases(MID, s)
+        # B 沒有 IP：Ping 服務不會回它的結果
+        for record in (
+            await s.execute(select(ClientRecord).where(ClientRecord.client_id.is_not(None)))
+        ).scalars():
+            record.ping_reachable = None if record.mac_address == B else True
+        await s.commit()
+        await cases.update_ping_status(MID, s)
+        await cases.record_first_pings(MID, s)
+        await cases.update_change_flags(MID, s, full=True)
+
+    case = await _case_of(db, B)
+    assert (case.last_ping_reachable, case.first_ping_reachable) == (None, None)
+    assert case.change_flags["_ever_ok"] is False
+    assert await reasons_of(db, B) == {"ping"}
+    async with db() as s:
+        listing = await client_timeline.list_clients(s, MID)
+        summary = await acceptance.client_acceptance(s, MID)
+    rows = {r["mac_address"]: r for r in listing["items"]}
+    assert (rows[B]["ip_address"], rows[B]["ping"]) == (None, "none")
+    assert (rows[B]["status"], rows[B]["verdict"]) == ("pending", "pending")
+    assert listing["counts"] == {"fail": 0, "pending": 1, "ok": 2, "ignored": 0}
+    assert listing["items"][0]["mac_address"] == B
+    assert (summary["pending"], summary["fail"], summary["ok"], summary["no_ip"]) == (1, 0, 2, 1)
+    assert summary["pass_rate"] == 66
+
+    # 負責人看過、按了通過：通過
+    async with db() as s:
+        assert await client_accept.accept(s, MID, [case.client_id], "owner") == 1
+        summary = await acceptance.client_acceptance(s, MID)
+    row = await _row(db, B)
+    assert (row["status"], row["accepted"]["by"]) == ("ok", "owner")
+    assert (summary["pending"], summary["ok"]) == (0, 3)
+
+
+async def test_a_skipped_client_is_still_counted_sinks_to_the_end_and_can_come_back(db) -> None:
+    """略過只影響排序：照常算在通過 / 不通過和驗收裡。"""
     from fastapi import HTTPException
 
     from app.api.endpoints import clients as endpoint
@@ -753,12 +933,13 @@ async def test_a_skipped_client_is_left_out_of_acceptance_and_can_come_back(db) 
         fine = await client_timeline.list_clients(s, MID, status="ok")
         detail = await client_timeline.client_detail(s, MID, client_id)
         summary = await acceptance.client_acceptance(s, MID)
-    assert (listing["counts"]["ignored"], listing["counts"]["ok"]) == (1, 2)
+    assert (listing["counts"]["ignored"], listing["counts"]["ok"]) == (1, 3)
     assert listing["items"][-1]["mac_address"] == A and listing["items"][-1]["ignored"]
     assert [r["mac_address"] for r in only["items"]] == [A]
-    assert A not in [r["mac_address"] for r in fine["items"]]
+    # 略過的還是通過的：在「通過」裡也找得到，只是排最後
+    assert [r["mac_address"] for r in fine["items"]] == [B, SERVER, A]
     assert detail["ignored"] is True
-    assert summary["total"] == 2
+    assert (summary["total"], summary["ok"]) == (3, 3)
 
     async with db() as s:
         await endpoint.put_ignore(MID, client_id, endpoint.IgnoreIn(ignored=False), root, s)
@@ -790,14 +971,15 @@ async def test_a_skipped_client_is_left_out_of_acceptance_and_can_come_back(db) 
         many = endpoint.IgnoreManyIn(client_ids=[*ids, 999999], ignored=True)
         assert await endpoint.put_ignore_many(MID, many, root, s) == {"changed": len(ids)}
         assert await endpoint.put_ignore_many(MID, many, root, s) == {"changed": 0}
-        assert (await acceptance.client_acceptance(s, MID))["total"] == 0
+        # 全部略過，驗收的數字一個也沒少
+        assert (await acceptance.client_acceptance(s, MID))["total"] == len(ids)
         back = endpoint.IgnoreManyIn(client_ids=ids, ignored=False)
         assert await endpoint.put_ignore_many(MID, back, root, s) == {"changed": len(ids)}
         assert (await acceptance.client_acceptance(s, MID))["total"] == len(ids)
 
 
-async def test_a_client_first_seen_after_the_start_is_marked_new(db) -> None:
-    """歲修開始後才出現的：標出來、可以篩，但不影響通過率。"""
+async def test_a_client_first_seen_after_the_start_is_judged_like_any_other(db) -> None:
+    """專案開始後才出現的：沒有自己的分類，和其他的一樣只看通過 / 不通過。"""
     from app.services import client_timeline
 
     late = "00:0C:29:00:00:0D"
@@ -823,13 +1005,19 @@ async def test_a_client_first_seen_after_the_start_is_marked_new(db) -> None:
 
     async with db() as s:
         listing = await client_timeline.list_clients(s, MID)
-        only = await client_timeline.list_clients(s, MID, status="new")
         summary = await acceptance.client_acceptance(s, MID)
-    assert listing["counts"]["new"] == 1
-    assert [(r["mac_address"], r["new"], r["status"]) for r in only["items"]] == [
-        (late, True, "ok"),
-    ]
+    assert "new" not in listing["counts"] and "new" not in client_timeline.FILTERS
+    row = next(r for r in listing["items"] if r["mac_address"] == late)
+    assert "new" not in row and (row["status"], row["verdict"]) == ("ok", "ok")
+    assert listing["counts"]["ok"] == 4
     assert (summary["total"], summary["fail"], summary["pass_rate"]) == (4, 0, 100)
+
+    # 之後它不通了就是不通過：它之前 Ping 得到
+    await assemble()
+    await judge_after_snapshot(db, down={late})
+    async with db() as s:
+        listing = await client_timeline.list_clients(s, MID, status="fail")
+    assert [(r["mac_address"], r["status"]) for r in listing["items"]] == [(late, "fail")]
 
 
 async def test_long_maintenances_compare_the_first_snapshot_with_the_recent_ones(db) -> None:
@@ -861,13 +1049,13 @@ async def test_long_maintenances_compare_the_first_snapshot_with_the_recent_ones
     # B 的速率在第二份就變了，早就不在「最近幾份」裡；和第一份比仍然看得出來
     assert analyses[ids[B]].changed == ["speed"]
     assert analyses[ids[A]].changed == [] and not analyses[ids[A]].new
-    assert (await judge(db))[B] == "fail"
+    assert (await judge(db))[B] == "pending"
 
 
 # ── 位置判定與發現 ───────────────────────────────────────────────
 
 
-async def test_a_client_seen_only_towards_the_upper_layer_is_outside_and_fails(db) -> None:
+async def test_a_client_seen_only_towards_the_upper_layer_is_outside_but_not_failed(db) -> None:
     from app.services import client_timeline
 
     async with db() as s:
@@ -892,18 +1080,33 @@ async def test_a_client_seen_only_towards_the_upper_layer_is_outside_and_fails(d
     assert record.switch_hostname is None
     assert record.parsed_data["location"] == "outside"
     assert record.parsed_data["candidates"] == ["OLD-ACC BAGG1"]
-    assert (await judge(db))[A] == "fail"
+    # 不在這批設備底下是位置的事：只標出來，Ping 得到就通過
+    assert (await judge(db))[A] == "ok"
 
     async with db() as s:
         listing = await client_timeline.list_clients(s, MID)
         summary = await acceptance.client_acceptance(s, MID)
     row = next(r for r in listing["items"] if r["mac_address"] == A)
-    assert (row["status"], row["outside"], row["uncertain"]) == ("lost", True, False)
-    assert (summary["outside"], summary["uncertain"], summary["fail"]) == (1, 0, 1)
-    # 匯出的狀態欄直接寫是哪一種，不是籠統的「最新無資料」
+    assert (row["status"], row["outside"], row["uncertain"]) == ("ok", True, False)
+    assert row["lost"] == [] and row["changes"] == {}
+    assert await reasons_of(db, A) == set()
+    assert (summary["outside"], summary["uncertain"]) == (1, 0)
+    assert (summary["fail"], summary["pending"], summary["ok"]) == (0, 0, 3)
+    # 匯出的狀態欄只寫通過 / 待確認 / 不通過；是哪一種問題寫在「需要注意」
     async with db() as s:
         table = await client_timeline.export_table(s, MID)
-    assert next(r[0] for r in table if r[1] == A) == "不在這批設備底下"
+    exported = next(r for r in table if r[1] == A)
+    assert exported[0] == "通過"
+    assert exported[table[0].index("需要注意")] == "不在這批設備底下"
+
+    # 它也 Ping 不到了：以前通過，所以不通過 — 原因是 Ping，不是位置
+    assert (await judge(db, down={A}))[A] == "fail"
+    assert await reasons_of(db, A) == {"ping"}
+    async with db() as s:
+        table = await client_timeline.export_table(s, MID)
+    exported = next(r for r in table if r[1] == A)
+    assert exported[0] == "不通過"
+    assert exported[table[0].index("需要注意")] == "Ping 不通；不在這批設備底下"
 
 
 async def test_neighbor_data_tells_a_loose_switch_link_from_a_client_port(db) -> None:
@@ -961,7 +1164,7 @@ async def test_the_ip_follows_the_arp_table_and_is_only_a_note(db) -> None:
 
 
 async def test_the_arp_table_of_a_gateway_that_went_offline_does_not_hold_the_ip_back(db) -> None:
-    """閘道汰換：舊閘道留著歲修前的 ARP 表，不能讓它蓋過新閘道看到的。"""
+    """閘道汰換：舊閘道留著維修前的 ARP 表，不能讓它蓋過新閘道看到的。"""
     async with db() as s:
         devices = await before_maintenance(s)
         await s.commit()
@@ -994,7 +1197,7 @@ async def test_the_arp_table_of_a_gateway_that_went_offline_does_not_hold_the_ip
 
 
 async def test_an_ip_now_answered_by_another_mac_is_pointed_out_on_the_old_one(db) -> None:
-    """機台換網卡：舊 MAC 消失（照樣不通過），但提示它的 IP 現在是誰。"""
+    """機台換網卡：舊 MAC 消失、Ping 不到（不通過），並提示它的 IP 現在是誰。"""
     from app.services import client_timeline
 
     new_card = "00:0C:29:00:00:AA"
@@ -1026,14 +1229,19 @@ async def test_an_ip_now_answered_by_another_mac_is_pointed_out_on_the_old_one(d
     assert record.parsed_data["location"] == "missing"
     assert record.parsed_data["ip_taken_by"] == new_card
     assert record.ip_address == "10.1.100.10"  # 舊的那筆不會被改掉
-    assert (await judge(db))[A] == "fail"
+    # 舊網卡不在了，Ping 不到；之前通過，所以不通過（原因是 Ping，消失只標出來）
+    assert (await judge(db, down={A}))[A] == "fail"
+    assert await reasons_of(db, A) == {"ping"}
 
     async with db() as s:
         listing = await client_timeline.list_clients(s, MID)
     rows = {r["mac_address"]: r for r in listing["items"]}
     assert rows[A]["ip_taken_by"] == new_card
     assert f"這個 IP 現在是 {new_card}（可能換了網卡）" in client_timeline._attention(rows[A])
-    assert rows[new_card]["ip_taken_by"] is None and rows[new_card]["new"] is True
+    assert rows[new_card]["ip_taken_by"] is None and "new" not in rows[new_card]
+    # 新網卡是另一個 MAC：自己 Ping 得到、沒有變化，通過
+    assert (rows[new_card]["status"], rows[A]["status"]) == ("ok", "fail")
+    assert rows[A]["missing"] is True
 
 
 async def test_adding_devices_without_collecting_does_not_start_a_new_round(db) -> None:
@@ -1108,12 +1316,27 @@ async def test_the_first_snapshot_of_every_client_survives_the_cleanup(db) -> No
     assert again == 0
 
 
-def test_a_client_that_appeared_already_down_is_not_called_down_before_the_maintenance() -> None:
-    from app.services.client_timeline import _status_text
+def test_the_exported_status_is_just_pass_pending_or_fail() -> None:
+    from app.services.client_timeline import STATUS_LABELS, _attention, _status_text
 
-    row = {"status": "ok", "missing": False, "outside": False, "uncertain": False, "was_down": True}
-    assert _status_text({**row, "new": False}) == "歲修前就不通"
-    assert _status_text({**row, "new": True}) == "出現時就不通"
+    assert _status_text({"status": "ok"}) == "通過"
+    assert _status_text({"status": "pending"}) == "待確認"
+    assert _status_text({"status": "fail"}) == "不通過"
+    assert STATUS_LABELS == {"fail": "不通過", "pending": "待確認", "ok": "通過"}
+
+    # 從未通、這次又沒看到的：「需要注意」只寫現況，不再猜是不是維修造成的
+    row = {
+        "ignored": False, "accepted": None, "ping": "fail", "missing": False,
+        "unseen": True, "outside": False, "ip_taken_by": None, "ip_changed": False,
+        "lost": [], "changed": [], "not_collected": [], "flapped": [],
+        "uncertain": False, "moved": False,
+    }
+    assert _attention(row) == "Ping 不通；這次沒看到"
+    assert _attention({**row, "accepted": {"by": "owner", "at": None}}).startswith(
+        "人工通過（owner）；"
+    )
+    for old in ("第一次就不通", "等下一次撈取確認", "專案開始後才出現"):
+        assert old not in _attention({**row, "uncertain": True, "moved": True})
 
 
 async def test_a_dynamic_acl_belongs_to_the_session_not_to_everyone_on_the_port(db) -> None:
@@ -1138,3 +1361,259 @@ async def test_a_dynamic_acl_belongs_to_the_session_not_to_everyone_on_the_port(
     records = await latest_records(db)
     assert records[B].acl_rules_applied == "3240"
     assert records[A].acl_rules_applied == "3001"
+
+
+# ── 還沒通過的基準跟著走、人工通過 ───────────────────────────────
+
+
+async def _set_speed_of_a(db, devices: dict[str, Device], speed: str, hours: int) -> None:
+    """A 接的那個介面換了速率，再撈一次。"""
+    async with db() as s:
+        old = await s.get(Device, devices["old"].id)
+        await put(s, old, "get_interface_status", [
+            port("GE1/0/1", speed), port("GE1/0/2"), port("BAGG120", "20G"),
+        ], T0 + timedelta(hours=hours))
+        await s.commit()
+    await assemble()
+
+
+async def _case_of(db, mac_address: str) -> Case:
+    async with db() as s:
+        return (
+            await s.execute(select(Case).where(Case.mac_address == mac_address))
+        ).scalar_one()
+
+
+async def test_the_baseline_follows_the_latest_values_until_the_first_good_ping(db) -> None:
+    """還沒 Ping 通過的：指標變了不算，基準跟著最新的值走；第一次通的那一刻才定下來。"""
+    async with db() as s:
+        devices = await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    assert (await judge(db, down={A}))[A] == "pending"
+    assert (await _case_of(db, A)).baseline["speed"] == {"value": "1000M"}
+
+    await _set_speed_of_a(db, devices, "100M", 1)
+    assert (await judge(db, down={A}))[A] == "pending"
+    case = await _case_of(db, A)
+    assert case.first_ping_reachable is False
+    assert case.change_flags["speed"] is False and case.change_flags["_ever_ok"] is False
+    assert await reasons_of(db, A) == {"ping"}
+    assert case.baseline["speed"] == {"value": "100M"}
+
+    # Ping 通了：通過，基準就是這一刻的值
+    assert (await judge(db))[A] == "ok"
+    case = await _case_of(db, A)
+    assert case.first_ping_reachable is True and case.change_flags["_ever_ok"] is True
+
+    # 之後再變就要人確認，基準不再跟著走
+    await _set_speed_of_a(db, devices, "10M", 2)
+    assert (await judge(db))[A] == "pending"
+    assert await reasons_of(db, A) == {"speed"}
+    assert (await _case_of(db, A)).baseline["speed"] == {"value": "100M"}
+    assert (await _row(db, A))["changes"] == {"速率": {"from": "100M", "to": "10M"}}
+    # 又不通了：以前通過，所以是不通過；已經通過過的不會回頭改基準
+    assert (await judge(db, down={A}))[A] == "fail"
+    assert await reasons_of(db, A) == {"ping", "speed"}
+    assert (await _case_of(db, A)).baseline["speed"] == {"value": "100M"}
+
+
+async def test_a_change_right_after_the_first_good_ping_still_says_what_it_was(db) -> None:
+    """第一輪就 Ping 得到、第二輪指標就變了：清單上的「原本 → 現在」要有原本的值。"""
+    async with db() as s:
+        devices = await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    assert (await judge(db))[A] == "ok"
+    await _set_speed_of_a(db, devices, "100M", 1)
+    assert (await judge(db))[A] == "pending"
+    assert (await _row(db, A))["changes"] == {"速率": {"from": "1000M", "to": "100M"}}
+
+
+async def _row(db, mac_address: str) -> dict[str, Any]:
+    from app.services import client_timeline
+
+    async with db() as s:
+        listing = await client_timeline.list_clients(s, MID)
+    return next(r for r in listing["items"] if r["mac_address"] == mac_address)
+
+
+async def test_accepting_a_client_passes_it_as_it_is_now_until_it_changes_again(db) -> None:
+    """人工通過接受的是當下的樣子：之後指標再變一樣要確認；復原就回到系統自己的判定。"""
+    from app.db.models import Judgement
+    from app.services import client_accept
+
+    async with db() as s:
+        devices = await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    assert (await judge(db))[A] == "ok"
+    await assemble()  # 沒有變化的一輪：基準這時候記下來
+    assert (await judge(db))[A] == "ok"
+    assert (await _case_of(db, A)).baseline["speed"] == {"value": "1000M"}
+    await _set_speed_of_a(db, devices, "100M", 1)
+    assert (await judge(db))[A] == "pending"
+    assert await reasons_of(db, A) == {"speed"}
+    client_id = (await _case_of(db, A)).client_id
+    row = await _row(db, A)
+    assert (row["status"], row["verdict"]) == ("pending", "pending")
+    assert row["changes"] == {"速率": {"from": "1000M", "to": "100M"}}
+
+    async with db() as s:
+        assert await client_accept.accept(s, MID, [client_id, 999999], "owner") == 1
+        stored = (await s.execute(select(Judgement))).scalars().all()
+        summary = await acceptance.client_acceptance(s, MID)
+    assert [(j.kind, j.input_hash, j.verdict, j.decided_by) for j in stored] == [
+        ("client_accept", str(client_id), "pass", "owner"),
+    ]
+    # 現在的值成為新的基準，不是「速率這一項不看了」
+    assert stored[0].input["allow"] == []
+    assert stored[0].input["values"]["speed"] == {"value": "100M"}
+    row = await _row(db, A)
+    assert (row["status"], row["verdict"], row["changes"]) == ("ok", "ok", {})
+    assert row["accepted"]["by"] == "owner" and row["accepted"]["at"]
+    assert (summary["fail"], summary["pending"], summary["ok"]) == (0, 0, 3)
+    # 人工通過記在 Judgement，不寫回 Case 的基準
+    assert ((await _case_of(db, A)).baseline or {}).get("speed") != {"value": "100M"}
+
+    # 已經通過的再按一次：不重複記
+    async with db() as s:
+        assert await client_accept.accept(s, MID, [client_id], "someone-else") == 0
+    assert (await _row(db, A))["accepted"]["by"] == "owner"
+    # 下一次撈取沒變：維持通過
+    await assemble()
+    assert (await judge(db))[A] == "ok"
+
+    # 通過之後指標又變了：要再確認一次，但看得到之前有人按過通過
+    await _set_speed_of_a(db, devices, "10M", 2)
+    assert (await judge(db))[A] == "pending"
+    assert await reasons_of(db, A) == {"speed"}
+    row = await _row(db, A)
+    assert (row["status"], row["verdict"]) == ("pending", "pending")
+    assert row["accepted"]["by"] == "owner"
+    # 「原本」是按通過時的值，不是最初的
+    assert row["changes"] == {"速率": {"from": "100M", "to": "10M"}}
+
+    # 復原：回到系統自己的判定（和最初的基準比）
+    async with db() as s:
+        assert await client_accept.restore(s, MID, [client_id]) == 1
+        assert await client_accept.restore(s, MID, [client_id]) == 0
+        assert (await s.execute(select(Judgement))).scalars().all() == []
+    row = await _row(db, A)
+    assert (row["status"], row["accepted"]) == ("pending", None)
+    assert row["changes"] == {"速率": {"from": "1000M", "to": "10M"}}
+    assert await reasons_of(db, A) == {"speed"}
+    # 值回到最初的樣子就通過：證明比的是原本的基準
+    await _set_speed_of_a(db, devices, "1000M", 3)
+    assert (await judge(db))[A] == "ok"
+
+
+async def test_accepting_an_unreachable_client_stops_the_ping_from_counting_until_restored(db) -> None:
+    """沒有值可以記成基準的原因（Ping 不通）：記成「這個原因不算」。"""
+    from app.services import client_accept
+
+    async with db() as s:
+        devices = await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    # 從一開始就 Ping 不到：待確認
+    assert (await judge(db, down={SERVER}))[SERVER] == "pending"
+    client_id = (await _case_of(db, SERVER)).client_id
+    assert (await _row(db, SERVER))["status"] == "pending"
+
+    async with db() as s:
+        assert await client_accept.accept(s, MID, [client_id], "owner") == 1
+        accepted = await client_accept.load(s, MID)
+    assert accepted[client_id]["allow"] == ["ping"] and accepted[client_id]["by"] == "owner"
+    row = await _row(db, SERVER)
+    assert (row["status"], row["ping"]) == ("ok", "fail")
+    # 下一次撈取還是不通：照樣通過
+    await assemble()
+    assert (await judge(db, down={SERVER}))[SERVER] == "ok"
+    # 兩次撈取之間只更新 Ping：人工通過不會被洗掉
+    async with db() as s:
+        await CaseService().update_change_flags(MID, s, full=False)
+    assert (await _row(db, SERVER))["status"] == "ok"
+
+    async with db() as s:
+        assert await client_accept.restore(s, MID, [client_id]) == 1
+    row = await _row(db, SERVER)
+    assert (row["status"], row["verdict"], row["accepted"]) == ("pending", "pending", None)
+    assert devices["old"].id
+
+
+async def test_accepting_a_client_that_stopped_answering_passes_it_until_restored(db) -> None:
+    """以前 Ping 得到、現在不通（不通過）：按了通過就通過，復原又是不通過。"""
+    from app.services import client_accept
+
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    assert (await judge(db))[SERVER] == "ok"
+    await assemble()
+    assert (await judge(db, down={SERVER}))[SERVER] == "fail"
+    client_id = (await _case_of(db, SERVER)).client_id
+
+    async with db() as s:
+        assert await client_accept.accept(s, MID, [client_id], "owner") == 1
+        accepted = await client_accept.load(s, MID)
+        summary = await acceptance.client_acceptance(s, MID)
+    assert accepted[client_id]["allow"] == ["ping"]
+    row = await _row(db, SERVER)
+    assert (row["status"], row["verdict"], row["ping"]) == ("ok", "ok", "fail")
+    assert (summary["fail"], summary["ok"]) == (0, 3)
+
+    async with db() as s:
+        assert await client_accept.restore(s, MID, [client_id]) == 1
+        summary = await acceptance.client_acceptance(s, MID)
+    row = await _row(db, SERVER)
+    assert (row["status"], row["verdict"], row["accepted"]) == ("fail", "fail", None)
+    assert (summary["fail"], summary["ok"]) == (1, 2)
+
+
+async def test_accepting_an_accepted_client_again_changes_nothing(db) -> None:
+    """已經人工通過的再按一次（或另一個人也按）：不重複記，第一個按的人不會被蓋掉。"""
+    from app.services import client_accept
+
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    await judge(db, down={SERVER})
+    client_id = (await _case_of(db, SERVER)).client_id
+
+    async with db() as s:
+        assert await client_accept.accept(s, MID, [client_id], "owner") == 1
+        again = await client_accept.accept(s, MID, [client_id], "someone-else")
+        by = (await client_accept.load(s, MID))[client_id]["by"]
+    assert (again, by) == (0, "owner")
+
+
+async def test_restoring_through_the_endpoint_also_brings_a_skipped_client_back(db) -> None:
+    from app.api.endpoints import clients as endpoint
+
+    root = {"role": "ROOT", "username": "root"}
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    await judge(db, down={SERVER})
+    client_id = (await _case_of(db, SERVER)).client_id
+    other_id = (await _case_of(db, A)).client_id
+
+    async with db() as s:
+        accept = endpoint.AcceptIn(client_ids=[client_id, client_id, other_id], accepted=True)
+        # A 本來就通過：只記還沒通過的那一個
+        assert await endpoint.put_accept(MID, accept, root, s) == {"changed": 1}
+        await endpoint.put_ignore(MID, client_id, endpoint.IgnoreIn(ignored=True), root, s)
+    row = await _row(db, SERVER)
+    assert (row["status"], row["ignored"], row["accepted"]["by"]) == ("ok", True, "root")
+
+    async with db() as s:
+        restore = endpoint.AcceptIn(client_ids=[client_id], accepted=False)
+        # 取消一個人工通過 + 一個略過
+        assert await endpoint.put_accept(MID, restore, root, s) == {"changed": 2}
+        assert await endpoint.put_accept(MID, restore, root, s) == {"changed": 0}
+    row = await _row(db, SERVER)
+    assert (row["status"], row["ignored"], row["accepted"]) == ("pending", False, None)

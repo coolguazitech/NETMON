@@ -19,6 +19,11 @@ def role_of(hostname: str | None) -> str | None:
     return role if role in _RANK else None
 
 
+def can_be_gateway(hostname: str | None) -> bool:
+    role = role_of(hostname)
+    return role is None or role == RT
+
+
 def rank_of(hostname: str | None) -> int | None:
     role = role_of(hostname)
     return None if role is None else _RANK[role]

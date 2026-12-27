@@ -53,6 +53,7 @@ function install() {
     if (url === `/inventory/${MID}`) return { data: structuredClone(server.inventory) }
     if (url === `/inventory/${MID}/summary`) return { data: structuredClone(server.summary) }
     if (url.endsWith('/data')) return { data: structuredClone(server.detail) }
+    if (url.endsWith('/removal-impact')) return { data: structuredClone(server.impact || {}) }
     if (url === '/maintenance') return { data: structuredClone(server.maintenances || []) }
     if (url === '/inventory/OLD-MAINT/version-standards') return { data: { standards: server.otherStandards } }
     if (url.endsWith('/version-standards')) return { data: structuredClone(server.standards) }
@@ -122,7 +123,7 @@ describe('empty maintenance', () => {
 
   it('asks for a maintenance when none is selected', async () => {
     const wrapper = await mountPage('')
-    expect(wrapper.text()).toContain('請先在右上角選擇歲修')
+    expect(wrapper.text()).toContain('請先在右上角選擇專案')
     expect(api.get).not.toHaveBeenCalled()
   })
 })
@@ -145,9 +146,14 @@ describe('device table', () => {
   it('shows one comparable line per device', async () => {
     const wrapper = await mountPage()
     const row = wrapper.find('[data-test="row-10.0.0.1"]').text()
-    for (const text of ['10.0.0.1', 'SW-1', 'FF 5710', 'SN-1', 'R1', '2/2', '10/48', '30']) {
+    // 序號不佔一欄（展開明細才看），但還是搜得到
+    // 風扇、電源都正常：只有一顆綠點，數字在提示裡
+    expect(wrapper.find('[data-test="hardware-10.0.0.1"] span').attributes('title')).toContain('2/2')
+    expect(wrapper.find('[data-test="hardware-10.0.0.1"] .ico').classes()).toContain('ok')
+    for (const text of ['10.0.0.1', 'SW-1', 'FF 5710', 'R1', '10/48', '30']) {
       expect(row).toContain(text)
     }
+    expect(row).not.toContain('SN-1')
     // 沒撈過的顯示破折號，不是 0
     expect(wrapper.find('[data-test="row-10.0.0.4"]').text()).toContain('—')
     expect(wrapper.find('[data-test="row-10.0.0.4"]').text()).toContain('不通')
@@ -229,6 +235,19 @@ describe('collecting', () => {
   beforeEach(() => {
     server.inventory.devices = [device(1, '10.0.0.1')]
     server.summary = { 1: entry({ version: 'OLD' }) }
+  })
+
+  it('says the list changed and waits for the user to collect', async () => {
+    let wrapper = await mountPage()
+    expect(wrapper.find('[data-test="list-changed-banner"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    server.inventory.list_changed = true
+    api.post.mockResolvedValue({ data: { run_id: 7, started: true } })
+    wrapper = await mountPage()
+    await wrapper.find('[data-test="list-changed-collect"]').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith(`/inventory/${MID}/collect`, { scope: 'full' })
   })
 
   it('starts a collection, follows progress and refreshes when it ends', async () => {
@@ -435,11 +454,18 @@ describe('one device, everything laid out', () => {
     expect(api.patch).toHaveBeenCalledWith(`/inventory/${MID}/devices/1`, { in_acceptance: false })
   })
 
-  it('does not remove a device when the user cancels', async () => {
+  it('says what else changes before removing a device, and stops when the user cancels', async () => {
+    server.impact = { clients: 4, is_gateway: true, other_gateways: 0, downstream: 2, pair_with: ['SW-B'] }
     showConfirm.mockResolvedValueOnce(false)
     const wrapper = await open()
     await wrapper.find('[data-test="remove"]').trigger('click')
     await flushPromises()
+    const text = showConfirm.mock.calls.at(-1)[0]
+    expect(text).toContain('撈到的資料會一起刪掉')
+    expect(text).toContain('4 個客戶端')
+    expect(text).toContain('唯一的閘道')
+    expect(text).toContain('2 台設備的上游是它')
+    expect(text).toContain('SW-B')
     expect(api.delete).not.toHaveBeenCalled()
   })
 
@@ -485,13 +511,13 @@ describe('version standard', () => {
   it('marks each device against the standard', async () => {
     const wrapper = await mountPage()
 
-    expect(wrapper.find('[data-test="verdict-10.0.0.1"]').text()).toBe('✓')
-    expect(wrapper.find('[data-test="verdict-10.0.0.2"]').text()).toBe('✗')
+    expect(wrapper.find('[data-test="verdict-10.0.0.1"] .ico').classes()).toContain('ok')
+    expect(wrapper.find('[data-test="verdict-10.0.0.2"] .ico').classes()).toContain('bad')
     // 先講結論和標準，設備回報的原始字串排在後面
     const said = wrapper.find('[data-test="verdict-text-10.0.0.2"]').text()
     expect(said).toContain('不符合標準')
     expect(said).toContain('標準 ')
-    expect(wrapper.find('[data-test="verdict-10.0.0.3"]').text()).toBe('?')
+    expect(wrapper.find('[data-test="verdict-10.0.0.3"] .ico').classes()).toContain('warn')
     expect(wrapper.find('[data-test="version-10.0.0.2"]').classes()).toContain('text-red-300')
     expect(wrapper.find('[data-test="version-10.0.0.3"]').classes()).toContain('text-amber-300')
     // 符合的不算「需要注意」
@@ -513,7 +539,7 @@ describe('version standard', () => {
     await vi.advanceTimersByTimeAsync(2100)
     await flushPromises()
 
-    expect(wrapper.find('[data-test="verdict-10.0.0.1"]').text()).toBe('✓')
+    expect(wrapper.find('[data-test="verdict-10.0.0.1"] .ico').classes()).toContain('ok')
   })
 
   it('edits standards per model, adopting a version that is already running', async () => {
@@ -532,6 +558,7 @@ describe('version standard', () => {
 
     await wrapper.find('[data-test="open-standards"]').trigger('click')
     await flushPromises()
+    await wrapper.find('[data-test="standards-help"]').trigger('click')
     expect(wrapper.find('[data-test="version-standards"]').text()).toContain('AI 尚未設定')
     expect(wrapper.find('[data-test="standard-input-*"]').element.value).toBe('ANY')
     expect(wrapper.find('[data-test="result-5130"]').exists()).toBe(false)
@@ -566,7 +593,7 @@ describe('version standard', () => {
     await flushPromises()
 
     const select = wrapper.find('[data-test="copy-from"]')
-    expect(select.findAll('option').map((o) => o.text())).toEqual(['選擇歲修…', '去年'])
+    expect(select.findAll('option').map((o) => o.text())).toEqual(['選擇專案…', '去年'])
     await select.setValue('OLD-MAINT')
     await flushPromises()
 
@@ -662,7 +689,7 @@ describe('transceivers and AI parsing', () => {
           collected_at: '2026-12-18T01:00:00', error: null, parsed_by_ai: true,
           rows: [
             { interface_name: 'Te1/1/1', rx_power: -18.2, check: 'Rx 過低（-18.2，下限 -14.4）' },
-            { interface_name: 'Te1/1/2', rx_power: -3.1, check: '正常' },
+            { interface_name: 'Te1/1/2', rx_power: -3.1, check: '通過' },
           ],
         },
         get_static_acl: {

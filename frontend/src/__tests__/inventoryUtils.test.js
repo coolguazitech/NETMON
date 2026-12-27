@@ -49,6 +49,29 @@ describe('majorityVersions', () => {
   })
 })
 
+describe('deviceFlags follows the acceptance result', () => {
+  const entry = (accept) => ({
+    version: 'R1', port_channel: { ok: 1, total: 2 }, fan: { ok: 1, total: 2 }, accept,
+  })
+
+  it('does not colour a down Port-Channel the acceptance has no objection to', () => {
+    const flags = deviceFlags({ id: 1 }, entry({ uplink: 'pass', fan: 'fail' }), {})
+    expect(flags.port_channel.tone).toBe('')
+    expect(flags.port_channel.hint).toContain('不影響驗收')
+    expect(flags.fan.tone).toBe('bad')
+  })
+
+  it('colours the column by the check it belongs to', () => {
+    const flags = deviceFlags({ id: 1 }, entry({ uplink: 'pending', fan: 'ignored', transceiver: 'fail' }), {})
+    // UPLINK 標在鄰居欄；Port-Channel 自己沒有驗收項目，不上色
+    expect(flags.neighbors).toEqual({ tone: 'warn', hint: 'UPLINK待確認' })
+    expect(flags.port_channel.tone).toBe('')
+    expect(flags.fan.tone).toBe('')
+    expect(flags.fan.hint).toContain('已略過')
+    expect(flags.transceivers).toEqual({ tone: 'bad', hint: '光模組不通過' })
+  })
+})
+
 describe('deviceFlags', () => {
   const majority = { 'HPE|FF 5710': 'R1' }
 
@@ -69,13 +92,15 @@ describe('deviceFlags', () => {
   it('flags unhealthy hardware, down port-channels, errors and failed items', () => {
     const flags = deviceFlags(dev(1), {
       version: 'R1', fan: { ok: 1, total: 2 }, power: { ok: 0, total: 2 },
-      port_channel: { ok: 1, total: 3 }, error_interfaces: 4,
+      port_channel: { ok: 1, total: 3 }, error_interfaces: 4, error_growing: 2,
       failed_items: ['get_fan', 'something_new'],
     }, majority)
     expect(flags.fan.tone).toBe('bad')
     expect(flags.power.hint).toContain('2')
     expect(flags.port_channel.hint).toContain('2')
-    expect(flags.error_interfaces.tone).toBe('warn')
+    expect(flags.error_interfaces.tone).toBe('bad')
+    // 有計數但沒有比基準增加：不標
+    expect(deviceFlags(dev(1), { version: 'R1', error_interfaces: 4, error_growing: 0 }, majority).error_interfaces).toBeUndefined()
     expect(flags.failed_items.hint).toContain('風扇')
     expect(flags.failed_items.hint).toContain('something_new')
   })
@@ -175,7 +200,7 @@ describe('status words reported with extra detail', () => {
     for (const good of ['up(s)', 'OK(Active)', '正常']) expect(valueTone(good), good).toBe('good')
     expect(valueTone('0 failed')).toBe('')
     expect(valueTone('download')).toBe('')
-    expect(isBadCheck('check', '正常（介面沒有 up，不判收發光）')).toBe(false)
+    expect(isBadCheck('check', '通過（介面沒有 up，不判收發光）')).toBe(false)
     expect(isBadCheck('check', 'Rx 過低')).toBe(true)
   })
 })

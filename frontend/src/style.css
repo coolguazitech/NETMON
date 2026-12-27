@@ -4,15 +4,38 @@
 
 /* ═══════════════════════════════════════════════════════════
    NETMON — 介面樣式
-   原則：中性灰底、平面、一條細邊框；顏色只用來表示狀態；
-   不用漸層、光暈、毛玻璃。色票在 tailwind.config.js。
+   原則：深藍灰底、稍亮的面板、一條細邊框；顏色只用來表示狀態；
+   不用厚陰影、漸層、裝飾圖示。色票在 tailwind.config.js。
    ═══════════════════════════════════════════════════════════ */
 
+/* 元件裡直接寫顏色的地方（SVG、box-shadow）用這些，數值和 tailwind.config.js 一致 */
+:root {
+  color-scheme: dark;
+  --panel: #151d2b;
+  --line: #3b4a63;
+  --grid: #243044;
+  --ink: #d5deeb;
+  --muted: #7584a0;
+  --action: #7aa5f2;
+  --ok: #22b3a0;
+  --warn: #e09a1f;
+  --bad: #e45252;
+  --info: #3d9bd6;
+  --ok-text: #74d9c9;
+  --warn-text: #f5c56b;
+  --bad-text: #f59595;
+  --info-text: #8cc9ee;
+}
+
+/* 底色放在 body：整個畫面只有一個疊放層，右側面板（掛在 body 底下）和頁面裡的對話框、選單
+   才能照 z-index 排先後。底色放在外層容器並把它隔成自己一層的話，面板會蓋住所有對話框 */
 body {
+  background: #0d131e;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang TC',
     'Noto Sans TC', 'Microsoft JhengHei', Roboto, sans-serif;
   font-feature-settings: 'tnum', 'cv11';
   -webkit-font-smoothing: antialiased;
+  font-size: 14px;
   @apply bg-slate-950 text-slate-200;
 }
 
@@ -26,14 +49,20 @@ body {
   animation: fade-in 0.15s ease-out both;
 }
 
+/* 按鈕上的字不折行（手機上按鈕會被擠成直排） */
+button { white-space: nowrap; }
+
+/* 可以左右滑、但不顯示捲軸的一排（手機的導覽） */
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+
 /* ── 卡片 ─────────────────────────────────────────── */
-.card,
-.holo-card {
-  @apply relative bg-slate-900 rounded-lg overflow-hidden border border-slate-800;
+.card {
+  @apply relative bg-slate-900 rounded-2xl overflow-hidden border border-slate-700;
 }
 
 .card {
-  @apply p-5;
+  padding: 18px;
 }
 
 .card-title {
@@ -41,120 +70,160 @@ body {
 }
 
 /* ── 狀態標籤 ──────────────────────────────────────── */
-.badge {
-  @apply inline-flex items-center px-2 py-0.5 rounded text-xs font-medium;
+/* 全系統同一個形狀；顏色只代表嚴重度：bad 紅、warn 黃、ok 綠、info 藍，不加就是灰 */
+.tag {
+  @apply inline-flex items-center px-2 py-px text-[12px] leading-4 rounded-full border border-slate-600
+         text-slate-400 whitespace-nowrap;
 }
+.tag.bad { @apply text-red-200 border-red-500/50 bg-red-500/15; }
+.tag.warn { @apply text-amber-200 border-amber-500/40 bg-amber-500/10; }
+.tag.ok { @apply text-emerald-200 border-emerald-500/40 bg-emerald-500/10; }
+.tag.info { @apply text-sky-200 border-sky-500/40 bg-sky-500/10; }
+/* 正常：綠字不加框，不跟有問題的搶眼 */
+.tag.fine, .tag.status.ok { @apply text-emerald-300 border-transparent bg-transparent px-0; }
+.tag.fine::before { content: ''; margin-right: 4px; }
+/* 一列的驗收狀態：只用字的顏色加圖示，不加框 */
+.tag.plain { @apply border-transparent bg-transparent px-0 font-semibold; }
+.tag.plain.bad { @apply text-red-300; }
+.tag.plain.warn { @apply text-amber-300; }
+/* 最嚴重的那一級：實心 */
+.tag.solid.bad { @apply bg-red-500 text-white border-transparent font-semibold; }
 
-.badge-success {
-  @apply bg-emerald-500/10 text-emerald-300 border border-emerald-500/25;
+/* ── 狀態圖示 ──────────────────────────────────────── */
+/* 「通過」是綠色打勾（和 Ping 的圓點分開，不會混在一起），其餘狀態是圓點。sym-*：ok 圓圈打勾、bad 圓圈叉、warn 三角、info 圓圈問號、none 圓圈橫線、move 圓圈左右箭頭。
+   顏色跟著所在的文字走（currentColor），所以放在紅字裡就是紅的 */
+:root {
+  --sym-ok: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm3.6 5.2-4 4.4a.8.8 0 0 1-1.2 0L4.4 8.5l1.2-1.1L7 8.9l3.4-3.8 1.2 1.1Z'/%3E%3C/svg%3E");
+  --ico-ok: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6.4 12.6 2.300 8.500l1.500-1.500 2.600 2.600 5.800-5.800 1.500 1.500z'/%3E%3C/svg%3E");
+  --sym-bad: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm2.9 8.8-1.1 1.1L8 9.1l-1.8 1.8-1.1-1.1L6.9 8 5.1 6.2l1.1-1.1L8 6.9l1.8-1.8 1.1 1.1L9.1 8l1.8 1.8Z'/%3E%3C/svg%3E");
+  --ico-bad: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='4.5'/%3E%3C/svg%3E");
+  --sym-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M8 1.2 15.4 14H.6L8 1.2Zm-.8 4.9v4h1.6v-4H7.2Zm0 5v1.6h1.6v-1.6H7.2Z'/%3E%3C/svg%3E");
+  --ico-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='4.5'/%3E%3C/svg%3E");
+  --ico-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='4.5'/%3E%3C/svg%3E");
+  --ico-move: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm1.6 2.9 2.9 2.4-2.9 2.4V7.1H4.5V5.5h5.1V3.9ZM6.4 7.3v1.6h5.1v1.6H6.4v1.6L3.5 9.7l2.9-2.4Z'/%3E%3C/svg%3E");
+  --ico-edit: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M12.1 1.5a1.5 1.5 0 0 1 2.1 0l.3.3a1.5 1.5 0 0 1 0 2.1l-1 1-2.4-2.4 1-1ZM10 3.6 12.4 6l-7 7-3.2.8.8-3.2 7-7Z'/%3E%3C/svg%3E");
+  --ico-trash: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M6 1.5h4l.6 1.2H14v1.6H2V2.7h3.4L6 1.5ZM3.2 5.5h9.6l-.7 8.1a1.2 1.2 0 0 1-1.2 1.1H5.1a1.2 1.2 0 0 1-1.2-1.1l-.7-8.1Zm2.9 1.7.3 5.3h1.2l-.3-5.3H6.1Zm2.6 0-.3 5.3h1.2l.3-5.300H8.7Z'/%3E%3C/svg%3E");
+  --ico-x: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.6 2.5 8 6.9l4.4-4.4 1.1 1.1L9.1 8l4.400 4.400-1.100 1.100L8 9.1l-4.400 4.400-1.100-1.100L6.9 8 2.5 3.6z'/%3E%3C/svg%3E");
+  --ico-none: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M8 3.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 1.800a2.7 2.7 0 1 1 0 5.4 2.7 2.7 0 0 1 0-5.4Z'/%3E%3C/svg%3E");
 }
+.ico, .tag.fine::before {
+  display: inline-block; flex: none; width: 1em; height: 1em; vertical-align: -0.125em;
+  background-color: currentColor;
+  -webkit-mask: var(--ico) center / contain no-repeat; mask: var(--ico) center / contain no-repeat;
+}
+.ico.ok, .tag.fine::before { --ico: var(--ico-ok); }
+.ico.bad { --ico: var(--ico-x); }   /* 不通過：全站都是紅色叉 */
+.ico.warn { --ico: var(--sym-warn); }   /* 待確認：全站都是三角形驚嘆號 */
+.ico.info { --ico: var(--ico-info); }
+.ico.none { --ico: var(--ico-none); }
+.ico.move { --ico: var(--ico-move); }
+/* 動作用的圖示：鉛筆＝修改、垃圾桶＝刪除、叉＝取消 */
+.ico.edit { --ico: var(--ico-edit); }
+.ico.trash { --ico: var(--ico-trash); }
+.ico.x { --ico: var(--ico-x); }
+/* 狀態是一顆有顏色的圓點，通過是綠色打勾；只有「打勾完成」「對話框」這種不是狀態的地方才用符號 */
+.ico.sym-ok { --ico: var(--sym-ok); }
+.ico.sym-bad { --ico: var(--sym-bad); }
+.ico.sym-warn { --ico: var(--sym-warn); }
 
-.badge-warning {
-  @apply bg-amber-500/10 text-amber-300 border border-amber-500/25;
+/* ── 篩選籤：可以多選一的條件，數字是筆數 ─────────────── */
+.filter-chip {
+  @apply inline-flex items-center gap-2 pl-3 pr-1.5 py-1 text-xs leading-4 rounded-lg border border-slate-700
+         bg-slate-900/60 text-slate-300 whitespace-nowrap transition-colors;
 }
+.filter-chip:hover { @apply border-slate-600 bg-slate-800 text-slate-100; }
+/* 數量放在自己的小格子裡：一排看下來是「名稱｜數量」，數字對得齊 */
+.filter-chip b {
+  @apply inline-flex items-center justify-center min-w-[22px] h-[18px] px-1.5 rounded-md
+         text-[11px] font-semibold tabular-nums bg-slate-800 text-slate-200;
+}
+.filter-chip:hover b { @apply bg-slate-700; }
+/* 數量是 0 的條件退到後面：有東西的才顯眼 */
+.filter-chip.zero:not(.on) { @apply text-slate-500 bg-transparent; }
+.filter-chip.zero:not(.on) b { @apply bg-transparent text-slate-600; }
+/* 有問題的那幾類，數量的格子上色 */
+.filter-chip.bad b { @apply bg-red-500/20 text-red-200; }
+.filter-chip.warn b { @apply bg-amber-500/20 text-amber-200; }
+.filter-chip.info b { @apply bg-sky-500/20 text-sky-200; }
+/* 篩選籤是扁平的、選中的那個整顆上色；會「做事」的按鈕有厚度：兩種一眼分得出來 */
+.filter-chip.on {
+  @apply text-white;
+  border-color: color-mix(in srgb, var(--action) 70%, transparent);
+  background: color-mix(in srgb, var(--action) 24%, transparent);
+}
+.filter-chip.on b { background: var(--action); @apply text-slate-950; }
 
-.badge-danger {
-  @apply bg-red-500/10 text-red-300 border border-red-500/25;
-}
+/* ── 切換鈕：幾個選項裡選一個（時間範圍這類） ─────────── */
+.seg { @apply inline-flex rounded-lg border border-slate-600 overflow-hidden; }
+.seg button { @apply px-3 py-1 text-xs text-slate-400 bg-slate-900 border-l border-slate-600 transition-colors; }
+.seg button:first-child { border-left: 0; }
+.seg button:hover { @apply bg-slate-800; }
+.seg button.on { @apply bg-cyan-600 text-white; }
 
 /* ── 表格 ──────────────────────────────────────────── */
-.data-table {
-  @apply min-w-full divide-y divide-slate-800;
-}
+/* 標題列、分隔線、滑過的底色全系統一致；格子的疏密各表自己定 */
+/* 表格一定是實心的：背景圖不可以透到字後面 */
+.tbl { background: var(--panel); }
+.tbl > thead th { @apply text-left text-xs font-medium text-slate-400 bg-slate-800 whitespace-nowrap; }
+.tbl > tbody > tr { @apply border-t border-slate-700; }
+.tbl > tbody > tr:hover { @apply bg-slate-800/60; }
+/* 展開的明細、空白提示這種不是資料的列：滑過不變色 */
+.tbl > tbody > tr.flat:hover { background: transparent; }
 
-.data-table th {
-  @apply px-4 py-2.5 text-left text-xs font-medium text-slate-400 bg-slate-900;
-}
-
-.data-table td {
-  @apply px-4 py-2.5 whitespace-nowrap text-sm text-slate-200;
-}
-
-.data-table tbody tr {
-  @apply border-b border-slate-800 transition-colors duration-100;
-}
-
-.data-table tbody tr:hover {
-  @apply bg-slate-800/60;
+/* ── 對話框右上角的關閉 ─────────────────────────────── */
+.modal-close {
+  @apply inline-flex items-center justify-center w-7 h-7 rounded-md text-sm text-slate-400
+         hover:bg-slate-800 hover:text-slate-100 transition-colors;
 }
 
 /* ── 按鈕 ──────────────────────────────────────────── */
-.btn {
-  @apply inline-flex items-center px-3.5 py-1.5 border border-transparent text-sm font-medium
-         rounded-md transition-colors duration-100
+/* 一頁只有一種主要按鈕（操作色）、一種次要按鈕（有框）、一種危險按鈕（紅，只用在確認刪除） */
+.btn-primary, .btn-secondary, .btn-danger {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-transparent
+         disabled:opacity-50 disabled:cursor-not-allowed
          focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/60;
 }
-
-.btn-primary {
-  @apply text-white bg-cyan-600 hover:bg-cyan-500 active:bg-cyan-700;
+.btn-primary { @apply text-white bg-cyan-600 hover:bg-cyan-500 active:bg-cyan-700; }
+.btn-secondary { @apply text-slate-100; }
+.btn-quiet {
+  @apply inline-flex items-center justify-center px-3 py-1.5 text-xs font-medium rounded-lg border text-slate-100 whitespace-nowrap
+         disabled:opacity-50 disabled:cursor-not-allowed;
 }
-
-.btn-secondary {
-  @apply text-slate-200 bg-slate-800 border-slate-700 hover:bg-slate-700 hover:text-white;
+/* 會做事的按鈕：實心底、上緣一道亮邊、底下一點影子，按下去會沉 */
+.btn-secondary, .btn-quiet, .btn-mini {
+  border-color: color-mix(in srgb, var(--line) 80%, #fff 20%);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--line) 78%, var(--panel)), color-mix(in srgb, var(--line) 58%, var(--panel)));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.09), 0 1px 2px rgb(0 0 0 / 0.35);
+  transition: filter 0.12s, transform 0.08s;
 }
+.btn-secondary:hover:not(:disabled), .btn-quiet:hover:not(:disabled), .btn-mini:hover:not(:disabled) { filter: brightness(1.18); }
+.btn-secondary:active:not(:disabled), .btn-quiet:active:not(:disabled), .btn-mini:active:not(:disabled) { transform: translateY(1px); box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.4); }
+.btn-danger { @apply text-white bg-red-600 hover:bg-red-500; }
+/* 工具列上比較小的那一級 */
+.btn-sm { @apply px-3.5 py-[5px] text-[13px] leading-5; }
 
 /* 列裡面的小按鈕：有框才看得出可以按 */
 .btn-mini {
-  @apply inline-flex items-center px-2 py-0.5 text-[11px] leading-4 rounded border border-slate-600
-         text-slate-200 whitespace-nowrap hover:bg-slate-700 hover:border-slate-500
-         disabled:opacity-50 transition-colors;
+  @apply inline-flex items-center px-3 py-1 text-xs leading-4 rounded-lg border
+         text-slate-100 whitespace-nowrap disabled:opacity-50;
 }
-.btn-mini.danger { @apply border-red-500/40 text-red-300 hover:bg-red-500/10; }
-
-/* ── 統計卡片 ──────────────────────────────────────── */
-.stat-card {
-  @apply relative overflow-hidden rounded-lg bg-slate-900 border border-slate-800;
-}
-
-.stat-card-body {
-  @apply relative px-4 py-4;
-}
-
-.stat-value {
-  @apply mt-1 text-3xl font-semibold text-slate-50 tabular-nums;
-}
-
-.stat-label {
-  @apply text-sm font-medium text-slate-400 truncate;
-}
-
-.chart-container {
-  @apply w-full h-80;
-}
-
-/* 舊樣式留下的名稱：現在都是平面的 */
-.neon-border {
-  @apply border border-slate-700;
-}
-
-.scan-effect {
-  @apply relative overflow-hidden;
-}
+.btn-mini.danger { @apply border-red-500/50 text-red-200; }
+/* 勾選之後出現的批次動作列 */
+.picked-bar { @apply flex items-center gap-3 mb-2 px-3 py-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-xs text-slate-200; }
+.picked-bar.idle { @apply border-transparent bg-transparent text-slate-400 py-0; }
+/* 只有圖示的小按鈕：方的，字級大一點圖示才看得清楚（用途寫在 title / aria-label） */
+.btn-mini.icon { @apply px-1.5 text-sm; }
 
 /* ── 表單控件 ──────────────────────────────────────── */
 .form-input,
 .form-select {
-  @apply w-full px-3 py-1.5 bg-slate-950 rounded-md border border-slate-700
+  @apply w-full px-3 py-1.5 bg-slate-900 rounded-md border border-slate-600
          text-sm text-slate-100 placeholder-slate-500
          focus:outline-none focus:border-cyan-500 transition-colors duration-100;
 }
 
 .form-label {
   @apply block text-xs font-medium text-slate-400 mb-1.5;
-}
-
-.gradient-border-l {
-  @apply border-l-2 border-cyan-500;
-}
-
-/* ── 載入骨架 ──────────────────────────────────────── */
-@keyframes skeleton-pulse {
-  50% { opacity: 0.5; }
-}
-
-.skeleton {
-  @apply rounded-md bg-slate-800;
-  animation: skeleton-pulse 1.4s ease-in-out infinite;
 }
 
 /* ── 滾動條 ──────────────────────────────────────── */
@@ -167,15 +236,15 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  @apply rounded-full bg-slate-700;
+  @apply rounded-full bg-slate-600;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  @apply bg-slate-600;
+  @apply bg-slate-500;
 }
 
 ::selection {
-  @apply bg-cyan-500/30 text-white;
+  @apply bg-cyan-500/25;
 }
 
 /* ── Modal 過渡動畫 ─────────────────────────────────── */
@@ -205,24 +274,6 @@ body {
 .modal-leave-to .modal-content {
   opacity: 0;
   transform: scale(0.95) translateY(5px);
-}
-
-/* ── 進度條展開動畫 ─────────────────────────────────── */
-@keyframes bar-grow {
-  from { width: 0%; }
-}
-
-.bar-animate {
-  animation: bar-grow 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-/* ── 環形進度動畫 ─────────────────────────────────── */
-@keyframes ring-draw {
-  from { stroke-dashoffset: 87.96; }
-}
-
-.ring-progress {
-  animation: ring-draw 1s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 /* ── 下拉選單動畫 ─────────────────────────────────── */
@@ -268,17 +319,6 @@ body {
   animation: shake 0.4s ease-out;
 }
 
-/* ── 待送達脈衝動畫 ─────────────────────────────────── */
-@keyframes pulse-ring {
-  0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6); }
-  70% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
-}
-
-.pulse-pending {
-  animation: pulse-ring 1.5s ease-out infinite;
-}
-
 /* ── 成功訊息滑入動畫 ─────────────────────────────────── */
 .slide-down-enter-active {
   transition: opacity 0.3s ease-out, transform 0.3s ease-out;
@@ -295,10 +335,103 @@ body {
   transform: translateY(-4px);
 }
 
-/* ── Ping 燈號 ─────────────────────────────────── */
-.ping-dot-green {
-  @apply bg-emerald-500;
+/* ═══ 動態 ═══════════════════════════════════════════════
+   原則：短（0.12–0.25 秒）、只用位移 / 透明度 / 縮放，讓畫面的變化有來處；
+   不做循環的裝飾動畫。系統設定「減少動態效果」時全部關掉。 */
+:root { --ease: cubic-bezier(0.22, 1, 0.36, 1); }
+
+button, a, input, select, textarea {
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease,
+    box-shadow 0.12s ease, opacity 0.12s ease, transform 0.08s ease;
 }
-.ping-dot-red {
-  @apply bg-red-500;
+button:active:not(:disabled) { transform: scale(0.97); }
+
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+/* 彈出視窗：底色淡入，視窗本身往上浮出來（沒包 Transition 的也有） */
+.fixed.inset-0[class*="bg-black"] { animation: fade-in 0.15s ease-out both; }
+.fixed.inset-0[class*="bg-black"] > * { animation: pop-in 0.2s var(--ease) both; }
+/* 新出現的一塊內容（展開的明細、切換的面板） */
+.rise { animation: rise-in 0.2s var(--ease) both; }
+/* 登入表單的欄位一格一格出現（延遲寫在各欄位上） */
+.field-stagger { animation: rise-in 0.25s var(--ease) both; }
+
+/* 小助手面板、右側明細 */
+.float-enter-active { transition: opacity 0.16s ease-out, transform 0.2s var(--ease); }
+.float-leave-active { transition: opacity 0.12s ease-in, transform 0.12s ease-in; }
+.float-enter-from, .float-leave-to { opacity: 0; transform: translateY(8px) scale(0.98); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ── 右側明細面板（設備、客戶端共用）────────────────── */
+/* 清單留在原地，明細從右邊滑出來：不把列往下推 */
+.side-drawer {
+  @apply fixed right-0 bottom-0 z-[41] flex flex-col border-l border-slate-600 bg-slate-900 shadow-2xl;
+  top: 3.5rem; width: 100vw; border-top-left-radius: 16px; overflow: hidden;
+}
+.side-drawer > header { @apply flex items-center gap-3 px-5 py-3 border-b border-slate-700 bg-slate-800 whitespace-nowrap; }
+.side-drawer > header .actions { @apply ml-auto flex items-center gap-1.5 shrink-0 pl-2; }
+.side-drawer > header kbd, kbd.key { @apply ml-1.5 px-1.5 py-px text-[12px] leading-3 font-sans rounded-sm border border-slate-600 text-slate-400 bg-slate-800; }
+.side-drawer > .body { @apply flex-1 overflow-auto px-5 py-4; }
+.drawer-enter-active, .drawer-leave-active { transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease-out; }
+.drawer-enter-from, .drawer-leave-to { transform: translateX(28px); opacity: 0; }
+
+/* 基本資訊：一列一項，左邊欄位名稱、右邊值（設備、客戶端共用） */
+.info-grid { @apply grid gap-x-8 mb-4; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
+.info-grid > div { @apply flex items-baseline gap-3 py-1.5 border-b border-slate-700 min-w-0; }
+.info-grid dt { @apply w-20 shrink-0 text-[13px] text-slate-400; }
+.info-grid dd { @apply min-w-0 flex-1 text-sm text-slate-100 truncate; }
+.info-grid dd.mono { @apply font-mono text-[13px]; }
+.info-grid .note { @apply shrink-0 text-[12px] text-slate-400; }
+.info-grid > div.bad dd, .info-grid > div.bad .note { @apply text-red-300 font-medium; }
+.info-grid > div.warn dd, .info-grid > div.warn .note { @apply text-amber-300 font-medium; }
+/* 面板裡每一段的標題、標題右邊的小按鈕 */
+.drawer-title { @apply flex items-center gap-2 mt-5 mb-2 text-[13px] font-semibold text-slate-200; }
+.drawer-title .count { @apply font-normal text-slate-500; }
+.drawer-title .actions { @apply ml-auto flex items-center gap-1.5; }
+.drawer-actions { @apply flex flex-wrap items-center justify-end gap-1.5 mb-3; }
+
+/* 說明一律收在問號裡：平常不佔版面，要看的人自己點 */
+.help-mark {
+  @apply w-[18px] h-[18px] shrink-0 inline-flex items-center justify-center rounded-full border border-slate-600 text-[11px] leading-none font-medium text-slate-400 transition-colors;
+  cursor: help;
+}
+.help-mark:hover, .help-mark.on { @apply text-slate-100 border-slate-400; }
+
+/* Ping 的燈號：全站同一顆，小而不刺眼。通是綠、不通是紅、沒有結果是沒亮的燈 */
+.ping-light {
+  display: inline-block; width: 9px; height: 9px; border-radius: 9999px; flex: none; vertical-align: middle;
+  background: #334155; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
+}
+.ping-light.ok {
+  background: #2f9e7e; box-shadow: none;
+}
+.ping-light.fail {
+  background: #d0555a; box-shadow: none;
+}
+.ping-light.absent { background: transparent; box-shadow: none; border: 1px dashed #334155; }
+
+/* 產品名稱和它下面的小字：小字的字距拉開，左右剛好和名稱一樣寬 */
+.brand { @apply inline-flex flex-col items-stretch; }
+.brand-sub {
+  @apply text-[9px] leading-3 text-slate-400 whitespace-nowrap;
+  text-align: justify; text-align-last: justify;
+}
+.brand.big .brand-sub { @apply mt-0.5 text-[11px] leading-4 text-slate-200; }
+/* 產品名稱右邊的小字：這一版有 AI（只是字，沒有框） */
+.ai-mark {
+  @apply inline-block ml-1 text-[12px] leading-5 font-bold tracking-wide self-start;
+  color: #fbbf24;
 }

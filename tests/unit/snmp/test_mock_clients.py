@@ -80,7 +80,7 @@ async def test_ping_is_answered_by_the_mock_only_in_mock_mode(monkeypatch: pytes
     assert await ping_service.ping_addresses(TenantGroup.F18, [A]) == {}
 
 
-# ── 歲修後：消失、搬到別台、換埠 ─────────────────────────────────
+# ── 維修後：消失、搬到別台、換埠 ─────────────────────────────────
 
 
 @pytest.fixture
@@ -204,7 +204,7 @@ async def test_a_gateway_bundles_the_ports_that_really_go_down(topology) -> None
     edge = await channels(E1)
     assert len(edge) == 1 and len(next(iter(edge.values())).members) == 2
 
-    # 歲修後第一台掉了往第二台閘道的那條：那台閘道的那一組整組 down
+    # 維修後第一台掉了往第二台閘道的那條：那台閘道的那一組整組 down
     mock_data.set_mock_phase("after")
     statuses = sorted(c.status for c in (await channels(G2)).values())
     assert statuses == ["down", "up"]

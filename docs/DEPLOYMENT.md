@@ -146,7 +146,7 @@ curl http://localhost:8000/health
 
 1. 瀏覽器開 `http://<主機位址>:8000`。
 2. 用預設管理員帳號 `root` / `admin123` 登入。畫面會直接要求改密碼（至少 8 個字元），改完才能繼續操作。
-3. 建立歲修。新建的歲修是暫停的，要由管理員按「啟用」，系統才會開始 Ping 和撈取。
+3. 建立專案。建好就會開始 Ping 和撈取，不用另外啟用。
 4. 到「設備」按「加入 IP」→ 貼上設備 IP（閘道另外貼進「閘道 IP 清單」）→ 按「撈取全部」。
 
 `docker-compose.production.yml` 已經固定 `APP_ENV=production`，不用（也不能）在 `.env` 改掉。
@@ -179,6 +179,74 @@ curl http://localhost:8000/health
 - 「儲存」後馬上生效，不必重啟。之後以畫面上存的為準，`.env` 裡的 `AI__*` 只在還沒存過時使用。
 - 對方回「太頻繁」（HTTP 429）時系統會自己等一下再送，最多再試兩次。
 - 設定存在資料庫裡（含金鑰），所以資料庫備份檔要放在有權限控管的位置。
+
+#### 系統是怎麼呼叫 AI 的（以 ACL 為例）
+
+AI 只在一個情況下會被用到：設備有回應，但內建的解析器從那份輸出裡讀不出資料（通常是韌體的輸出格式變了）。解析器讀得出來就完全不問 AI。
+
+**1. 送出去的請求。** 對 AI 的網址發一個 POST（畫面上填到 `/v1` 時系統會自己接上 `/chat/completions`）：
+
+```bash
+curl -sS -X POST "<AI 服務位址>/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <金鑰>" \
+  -d @request.json
+```
+
+`request.json` 的內容。固定只有 `model`、`messages`（一則 `system` 加一則 `user`）、`temperature: 0`，不串流、不帶其他參數；`Authorization` 那一行只有填了金鑰才會帶：
+
+```json
+{
+  "model": "<模型名稱>",
+  "temperature": 0,
+  "messages": [
+    {
+      "role": "system",
+      "content": "你是網路設備 CLI 輸出的解析器。把使用者給的原始輸出轉成結構化資料。\n\n嚴格規則：\n- 只能使用原始輸出裡真的出現的內容。介面名稱、編號、數值都要照原文，不可以推測或補值。\n- 原文沒有的欄位填 null。\n- 輸出裡沒有任何符合的資料時，回 {\"items\": []}。\n- 只回一個 JSON，不要加任何其他文字：{\"items\": [ ... ]}"
+    },
+    {
+      "role": "user",
+      "content": "設備廠牌 / 系統：HPE\n\n要取出的資料：每個介面上靜態綁定的 ACL（packet-filter / access-group）\n\nitems 裡每一筆的格式：{\"interface_name\": \"介面名稱，照原文\", \"acl_number\": \"ACL 編號或名稱（字串）；該介面沒有綁 ACL 則為 null\"}\n\n原始輸出：\n<<<\ninterface GigabitEthernet1/0/1\n port access vlan 10\n packet-filter 3001 inbound\n#\ninterface GigabitEthernet1/0/2\n port access vlan 20\n#\ninterface GigabitEthernet1/0/3\n packet-filter name GUEST inbound\n#\n>>>"
+    }
+  ]
+}
+```
+
+`user` 那一則就是：廠牌、要取什麼、每一筆的格式，最後是設備回的原始輸出，原封不動夾在 `<<<` 和 `>>>` 中間。
+
+**2. 應該收到的回覆。** 標準格式，系統讀的是 `choices[0].message.content` 這段文字：
+
+```json
+{
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"items\": [{\"interface_name\": \"GigabitEthernet1/0/1\", \"acl_number\": \"3001\"}, {\"interface_name\": \"GigabitEthernet1/0/2\", \"acl_number\": null}, {\"interface_name\": \"GigabitEthernet1/0/3\", \"acl_number\": \"GUEST\"}]}"
+      }
+    }
+  ]
+}
+```
+
+對方不是標準格式也可以：別的 JSON 包著這段文字、或直接回這段文字，系統都讀得懂；文字前後多了說明或包在 ``` 裡也會自己挑出 JSON。讀不懂的是回一整頁 HTML（通常是中間的閘道擋下來的錯誤頁）。
+
+**3. 系統怎麼從回覆得到數值。**
+
+1. 把那段文字當 JSON 讀，取出 `items`。不是合格的 JSON、或沒有 `items` 時，把錯誤告訴 AI 再問一次；還是不行，這一份就算 AI 沒有結果。
+2. 每一筆照欄位檢查：`interface_name` 一定要有，`acl_number` 是字串或 null。不符的那一筆丟掉。
+3. 每一筆的介面名稱和 ACL 編號都要在原始輸出裡**找得到一模一樣的字**，找不到的整筆丟掉。這一步是防 AI 自己編：例如它多回了一筆 `GigabitEthernet1/0/4` / `3002`，原文裡沒有這兩個字，就不會被採用。
+4. 通過的存到那台設備名下，之後和解析器讀出來的資料走同一條路：客戶端所在的介面是 `GigabitEthernet1/0/1`，它的 ACL 就是 `3001`。
+
+以上面的例子，最後存下來的是三筆：`1/0/1` → `3001`、`1/0/2` → 沒有綁、`1/0/3` → `GUEST`。
+
+其他要知道的：
+
+- 同一份輸出只問一次。之後又撈到一模一樣的輸出，直接用上次的結果。
+- 同一種項目、同一個廠牌的幾份輸出會合併成一次請求（幾份、幾個字在「AI 設定」調）。合併時每一份有編號，回覆是 `{"answers": [{"id": 1, "items": [...]}, ...]}`，每一份只拿它自己的原文來檢查。
+- 撈取不會等 AI：讀不出來的先排隊，背景慢慢問，畫面上那一項會標成在等 AI。
+- 會問 AI 的項目只有四種：靜態 ACL、動態 ACL、光模組、ARP 表。
+- **送出去的是設備回的原始輸出，裡面有什麼就送什麼**（介面名稱、ACL；動態 ACL 和 ARP 表會有 MAC 和 IP），所以 AI 服務要是內部可信任的。畫面右下角小助手的問答則不同：設備名稱、IP、MAC 送出前會先換成代號，收到回覆再換回來。
 
 ### 3.6 用 Kubernetes 部署
 
@@ -221,6 +289,59 @@ curl http://localhost:8000/health
 資料庫也可以不用範例裡的 StatefulSet，改接現成的 MariaDB / MySQL：拿掉 `netmon-db` 那兩個物件，把 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER` 和 `DB_PASSWORD` 指過去即可（帳號需要建表的權限，升級資料庫結構時會用到）。
 
 前面有 Ingress 時，把 `FORWARDED_ALLOW_IPS` 設成 Ingress controller 的來源網段，登入失敗的鎖定和操作紀錄才會記到真正的使用者 IP。
+
+### 3.7 Kubernetes 的資源用量
+
+每個容器要多少 CPU、記憶體、磁碟，都在範例裡直接改：
+
+| 要改的 | 在範例的哪裡 |
+|------|------|
+| app 的 CPU、記憶體 | Deployment `netmon-app` 的 `resources` |
+| 資料庫的 CPU、記憶體 | StatefulSet `netmon-db` 的 `resources` |
+| 資料庫的快取大小 | StatefulSet `netmon-db` 的 `args`（`--innodb-buffer-pool-size`） |
+| 資料庫的磁碟 | StatefulSet `netmon-db` 的 `volumeClaimTemplates` |
+| app 的磁碟 | PersistentVolumeClaim `netmon-app-data` |
+
+建議值（範例裡填的就是第一列）。這是依系統的運作方式估的，上線後請看實際用量再調：
+
+| 規模 | 容器 | CPU request | 記憶體 request | 記憶體 limit | 資料庫快取 | 磁碟 |
+|------|------|------|------|------|------|------|
+| 幾百台設備以內 | app | 500m | 512Mi | 2Gi | | 1Gi |
+| | 資料庫 | 500m | 1Gi | 2Gi | 1G | 20Gi |
+| 上千台設備，或同時有很多個專案 | app | 1 | 1Gi | 2Gi | | 1Gi |
+| | 資料庫 | 1 | 2Gi | 4Gi | 2G | 50Gi |
+
+調整時注意四件事：
+
+1. **CPU 不要設上限（limit）。** 撈取是一陣一陣的，設了上限會被節流，撈取和畫面都會變慢。只設 request 就好。
+2. **資料庫的記憶體和快取要一起改。** 資料庫不會因為容器記憶體變多就自己多用，要靠 `--innodb-buffer-pool-size` 指定；設成記憶體上限的一半左右。設得比上限還大，容器會因為記憶體不足被砍掉。
+3. **資料庫的磁碟一開始就給夠。** StatefulSet 建立之後，`volumeClaimTemplates` 的大小不能再改；之後要放大只能改 PVC 本身，而且 storage class 要支援擴充（`allowVolumeExpansion`）。磁碟主要被客戶端的快照紀錄用掉：每次快照每個客戶端一筆，專案跑得越久越多。
+4. **app 和資料庫都只跑 1 份。** 加副本數不會變快，app 跑兩份還會讓排程每件事做兩次（見 3.6）。
+
+### 3.8 Kubernetes 部署速查
+
+第一次部署和之後每次更新都是這幾步：
+
+1. 把 `netmon-base:<版本>` 送進內部 registry 並通過掃描。第一次部署、或資料庫 image 有更新時，`netmon-mariadb:10.11` 也要送。
+2. 不是第一次部署時：**先備份資料庫**（第 5 節）。新版可能會改資料庫結構，退版只能靠備份還原（4.2）。
+3. 第一次部署時：照 3.6 準備 ConfigMap 和 Secret，資源用量照 3.7。
+4. 把 Deployment `netmon-app` 的 image 改成新版本後套用。舊的 Pod 會先停、新的再起來，中間有一小段時間連不上是正常的。
+5. 看日誌，出現 `Alembic migration completed` 或 `already at latest migration` 才算資料庫升級成功：
+   ```bash
+   kubectl -n <namespace> logs deploy/netmon-app | grep -iE "migration|alembic"
+   ```
+6. 確認 `/health` 回傳排程執行中，畫面左上角產品名稱旁邊的版本號是新的。
+7. 第一次部署時照 3.3 登入、改密碼、建專案；要用 AI 的話照 3.5 在畫面上填。
+8. 請使用者重新整理瀏覽器（Ctrl+F5）。
+
+出問題時先對照這張表：
+
+| 現象 | 多半是 |
+|------|------|
+| app 一直重啟，日誌有一行 `ERROR` 提到資料庫 | 資料庫連不上或升級失敗；修好後 Pod 會自己再試 |
+| app 啟動到一半被砍掉重來 | `startupProbe` 給的時間不夠（3.6 第 2 點） |
+| 資料庫被砍掉（`OOMKilled`） | 快取設得比記憶體上限大，或上限太小（3.7 第 2 點） |
+| 畫面開得起來但撈不到資料 | Pod 連不到設備或設備 API（3.6 第 3 點） |
 
 ## 4. 更新版本
 
@@ -353,12 +474,12 @@ docker compose -f docker-compose.production.yml down
 ### 8.1 報告裡有什麼
 
 - 程式版本、資料庫版本是否一致、主要設定的開關（不含任何網址與密碼）。
-- 每個歲修的設備數、各驗收項目的通過／不通過／待處理數，以及每種原因的一個例子。
+- 每個專案的設備數、各驗收項目的通過／不通過／待確認數，以及每種原因的一個例子。
 - 最近的撈取紀錄：有沒有跑完、花多久、錯在哪。
 - 錯誤與警告：同樣的錯誤合併成一組並寫出次數，只附最後一筆的錯誤細節。
 - 檔案日誌最後的錯誤與警告。
 
-被換成代號的資訊：設備名稱（`dev-12`）、IP（`ip-3`）、MAC（`mac-5`）、帳號（`user-2`）、歲修名稱（`mnt-1`）、網址（`http://host-1/…`）、電子郵件、網域，以及 `.env` 裡所有密碼和 token。同一個東西在整份報告裡代號相同，所以仍然看得出是不是同一台設備。
+被換成代號的資訊：設備名稱（`dev-12`）、IP（`ip-3`）、MAC（`mac-5`）、帳號（`user-2`）、專案名稱（`mnt-1`）、網址（`http://host-1/…`）、電子郵件、網域，以及 `.env` 裡所有密碼和 token。同一個東西在整份報告裡代號相同，所以仍然看得出是不是同一台設備。
 
 ### 8.2 取得報告
 

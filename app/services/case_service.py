@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, func, update
+from sqlalchemy import and_, select, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import CaseStatus, UserRole
@@ -22,40 +22,66 @@ from app.services.system_log import write_log
 
 logger = logging.getLogger(__name__)
 
-# 驗收政策：以 MAC 為準，歲修過程中哪些變化可以接受。
+# 這次啟動後已經把整段歷史看過一遍的專案（見 record_first_pings）
+_first_pings_swept: set[str] = set()
+# 一次 UPDATE 最多帶幾個 id
+WRITE_CHUNK = 500
+# 一個客戶端最多幾則備註；同一個人一分鐘內最多寫幾則
+NOTES_PER_CASE = 200
+NOTE_BURST = 20
+NOTE_BURST_WINDOW = timedelta(minutes=1)
+
+# 驗收政策：以 MAC 為準，過程中哪些變化可以接受。
 # 只有「換了位置」（換介面、換交換器）不影響驗收 — 但仍要讓使用者看到；
 # 其餘任何變化（Ping、VLAN、ACL、連線狀態、速率、雙工）都算不通過。
 ALLOWED_CHANGES = frozenset({"interface_name", "switch_hostname"})
 
-VERDICT_OK = "ok"        # 沒有任何變化
-VERDICT_MOVED = "moved"  # 只換了位置：通過，但要提示
-VERDICT_FAIL = "fail"    # 有不允許的變化
-VERDICT_PENDING = "pending"  # 這次沒看到，還不能判：等下一次撈取
+VERDICT_OK = "ok"        # Ping 得到，指標和基準一樣
+VERDICT_MOVED = "moved"  # 同上，只是換了位置：通過，但要標出來
+VERDICT_FAIL = "fail"    # 以前 Ping 得到，現在 Ping 不到
+VERDICT_PENDING = "pending"  # 要人看一下：指標和基準不一樣，或從來沒有 Ping 通過
+
+# 位置那一類的事（換位置、消失、不在這批設備底下）只標出來，不參與判定
+_LOCATION_FLAGS = frozenset({*ALLOWED_CHANGES, "missing", "outside"})
+# 「這次沒撈到」裡不算數的：MAC 表沒撈到是位置的事
+_UNREAD_LOCATION = frozenset({*ALLOWED_CHANGES, "mac"})
 
 
-def change_verdict(flags: dict[str, Any] | None) -> str:
-    """一個 MAC 算不算通過驗收。
+def fail_reasons(flags: dict[str, Any] | None, ping: bool | None) -> set[str]:
+    """這個 MAC 現在為什麼不算通過（空的就是通過）。
 
-    flags 由 client_timeline.analyze 算出：Ping 不通（第一次通、現在不通）、消失
-    （連續兩次沒看到）、指標和第一次不一樣、或最新一次突然沒資料都算不通過，
-    只有「換了位置」例外。
-    底線開頭的是補充資訊，不參與判定。
+    "ping" = 現在 Ping 不到；其餘是和基準不一樣（或後來沒有值）的指標。
+    位置不算。負責人按過「通過」的那幾個原因（flags["_accepted"]["allow"]）不算。
     """
-    changed = {
-        attr for attr, on in (flags or {}).items()
-        if on and not attr.startswith("_")
+    flags = flags or {}
+    reasons = {
+        attr for attr, on in flags.items()
+        if on and not attr.startswith("_") and attr not in _LOCATION_FLAGS
+        and attr != "ping_reachable"   # Ping 看現在的結果，不看存下來的
     }
-    if changed - ALLOWED_CHANGES:
-        return VERDICT_FAIL
-    if (flags or {}).get("_unseen") or (flags or {}).get("_not_collected"):
+    if ping is not True:
+        reasons.add("ping")
+    if set(flags.get("_not_collected") or []) - _UNREAD_LOCATION:
+        reasons.add("not_collected")
+    accepted = flags.get("_accepted")
+    if isinstance(accepted, dict):
+        reasons -= set(accepted.get("allow") or [])
+    return reasons
+
+
+def change_verdict(flags: dict[str, Any] | None, ping: bool | None = None) -> str:
+    """一個 MAC 的驗收結果。
+
+    Ping 得到：指標都和基準一樣 → 通過（換了位置另外標）；不一樣 → 待確認。
+    Ping 不到：以前 Ping 得到過 → 不通過；從來沒通過 → 待確認。
+    """
+    reasons = fail_reasons(flags, ping)
+    if "ping" in reasons:
+        return VERDICT_FAIL if (flags or {}).get("_ever_ok") else VERDICT_PENDING
+    if reasons:
         return VERDICT_PENDING
-    # 本來 Ping 得到，現在沒有 Ping 結果：不知道通不通，不能算通過
-    if (flags or {}).get("_ping_unknown"):
-        return VERDICT_PENDING
-    # 同時出現在好幾個介面、認不出接在哪：速率、雙工、ACL 都沒核對到，不能算通過
-    if (flags or {}).get("_uncertain"):
-        return VERDICT_PENDING
-    return VERDICT_MOVED if changed else VERDICT_OK
+    moved = any((flags or {}).get(attr) for attr in ALLOWED_CHANGES)
+    return VERDICT_MOVED if moved else VERDICT_OK
 
 
 def _was_seen(record: Any) -> bool:
@@ -77,7 +103,7 @@ def is_missing(records: list[Any]) -> bool:
     gone = isinstance(data, dict) and data.get("location") == "missing"
     return gone and any(_was_seen(r) for r in records[:-1])
 
-# 歲修前看得到的 Client 現在整個不見了：不通過
+# 維修前看得到的 Client 現在整個不見了：不通過
 MISSING_FLAG = "missing"
 
 def _speed_mbps(value: Any) -> int | None:
@@ -97,7 +123,7 @@ def _same(attr: str | None, a: Any, b: Any) -> bool:
     return str(a).strip().lower() == str(b).strip().lower()
 
 
-def _wrote(note: CaseNote, user_id: int | None, display_name: str) -> bool:
+def wrote(note: CaseNote, user_id: int | None, display_name: str) -> bool:
     """是不是這則備註的作者。有記使用者 id 的以 id 為準，名稱一樣不算。"""
     if note.author_id is not None:
         return user_id is not None and note.author_id == user_id
@@ -199,6 +225,26 @@ class CaseService:
         if not case:
             return None
 
+        # 備註沒有上限的話，一個人（或一支寫壞的程式）就能把資料庫塞滿
+        total = await session.scalar(
+            select(func.count()).select_from(CaseNote).where(CaseNote.case_id == case_id)
+        )
+        if (total or 0) >= NOTES_PER_CASE:
+            return {"error": f"這個客戶端的備註已經有 {NOTES_PER_CASE} 則，請先刪掉舊的"}
+        # 訪客沒有帳號：同一個名字算同一個人
+        who = (
+            CaseNote.author_id == author_id if author_id is not None
+            else and_(CaseNote.author_id.is_(None), CaseNote.author == author)
+        )
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - NOTE_BURST_WINDOW
+        recent = await session.scalar(
+            select(func.count()).select_from(CaseNote).where(
+                who, CaseNote.created_at >= since,
+            )
+        )
+        if (recent or 0) >= NOTE_BURST:
+            return {"error": "備註寫得太頻繁了，請等一分鐘再寫"}
+
         note = CaseNote(
             case_id=case_id,
             author=author,
@@ -220,7 +266,7 @@ class CaseService:
     async def _note_in(
         session: AsyncSession, maintenance_id: str | None, case_id: int, note_id: int,
     ) -> CaseNote | None:
-        """這場歲修、這個案件底下的這則備註；不屬於這場歲修的當作不存在。"""
+        """這個專案、這個案件底下的這則備註；不屬於這個專案的當作不存在。"""
         stmt = select(CaseNote).join(Case, Case.id == CaseNote.case_id).where(
             CaseNote.id == note_id, CaseNote.case_id == case_id,
         )
@@ -238,17 +284,32 @@ class CaseService:
         session: AsyncSession,
         maintenance_id: str | None = None,
         user_id: int | None = None,
+        moderator: bool = False,
+        previous: str | None = None,
     ) -> dict[str, Any] | None:
-        """修改筆記（只有原作者可修改）。"""
+        """修改備註：原作者，或 moderator（root、這個專案的負責人）。
+
+        previous 是開始改的時候看到的內容：兩個人同時改同一則，後送的那個
+        不會把前一個蓋掉，而是回 conflict。
+        """
         note = await self._note_in(session, maintenance_id, case_id, note_id)
         if not note:
             return None
 
-        if not _wrote(note, user_id, user_display_name):
-            return {"error": "只有原作者可以修改筆記"}
+        if not moderator and not wrote(note, user_id, user_display_name):
+            return {"error": "只有原作者、root 或這個專案的負責人 可以修改"}
 
-        note.content = content.strip()
+        # 比對和寫入是同一句，中間插不進別人的修改
+        unchanged = CaseNote.content == previous if previous is not None else True
+        changed = await session.execute(
+            update(CaseNote)
+            .where(CaseNote.id == note.id, unchanged)
+            .values(content=content.strip())
+            .execution_options(synchronize_session=False)
+        )
         await session.commit()
+        if not changed.rowcount:
+            return {"conflict": True}
         await session.refresh(note)
 
         return {
@@ -267,14 +328,15 @@ class CaseService:
         session: AsyncSession,
         maintenance_id: str | None = None,
         user_id: int | None = None,
+        moderator: bool = False,
     ) -> dict[str, Any] | None:
-        """刪除筆記（只有原作者可刪除）。"""
+        """刪除備註：原作者，或 moderator（root、這個專案的負責人）。"""
         note = await self._note_in(session, maintenance_id, case_id, note_id)
         if not note:
             return None
 
-        if not _wrote(note, user_id, user_display_name):
-            return {"error": "只有原作者可以刪除筆記"}
+        if not moderator and not wrote(note, user_id, user_display_name):
+            return {"error": "只有原作者、root 或這個專案的負責人 可以刪除"}
 
         await session.delete(note)
         await session.commit()
@@ -321,6 +383,7 @@ class CaseService:
             for row in case_result.fetchall()
         }
 
+        changed: dict[tuple[bool | None, datetime | None], list[int]] = {}
         for client_id, ping_reachable in latest_pings:
             old_reachable, old_since = case_states.get(client_id, (None, None))
             # 這次沒有 Ping 結果（Ping 服務漏回、暫時沒 IP）不能把「不通」洗掉
@@ -341,17 +404,22 @@ class CaseService:
 
             if client_id in case_states and (ping_reachable, new_since) == (old_reachable, old_since):
                 continue  # 沒變就不寫：兩萬個客戶端每分鐘各寫一次沒有意義
-            await session.execute(
-                update(Case)
-                .where(
-                    Case.maintenance_id == maintenance_id,
-                    Case.client_id == client_id,
+            changed.setdefault((ping_reachable, new_since), []).append(client_id)
+
+        # 一台交換器斷掉時幾千個客戶端同時變：結果一樣的一次寫完，不要一個一個寫
+        for (ping_reachable, new_since), client_ids in changed.items():
+            for start in range(0, len(client_ids), WRITE_CHUNK):
+                await session.execute(
+                    update(Case)
+                    .where(
+                        Case.maintenance_id == maintenance_id,
+                        Case.client_id.in_(client_ids[start:start + WRITE_CHUNK]),
+                    )
+                    .values(
+                        last_ping_reachable=ping_reachable,
+                        ping_reachable_since=new_since,
+                    )
                 )
-                .values(
-                    last_ping_reachable=ping_reachable,
-                    ping_reachable_since=new_since,
-                )
-            )
 
         await session.commit()
 
@@ -363,7 +431,7 @@ class CaseService:
         """記下每個 Client 第一次的 Ping 結果（驗收的基準）。
 
         用最早一筆有 Ping 結果的紀錄，不是「現在」的結果 — 升級前就在跑的
-        歲修，現在的結果可能已經是歲修後的。回傳這次新記下的個數。
+        專案，現在的結果可能已經是維修後的。回傳這次新記下的個數。
 
         基準記成「不通」的，之後只要看過它通一次就改成「通」：第一次剛好掉一個
         封包，不能讓它從此不管怎麼斷都算「本來就不通」。
@@ -378,6 +446,13 @@ class CaseService:
             .values(first_ping_reachable=True)
         )
         await session.commit()
+        # 從來沒有 Ping 結果的（例如沒有 IP）不用每分鐘都翻它的整段歷史：
+        # 程式啟動後第一次全部看一遍（升級前留下的舊紀錄），之後只看現在有結果的
+        known = (
+            [Case.last_ping_reachable.isnot(None)]
+            if maintenance_id in _first_pings_swept else []
+        )
+        _first_pings_swept.add(maintenance_id)
         without_baseline = [
             client_id
             for (client_id,) in (
@@ -385,6 +460,7 @@ class CaseService:
                     select(Case.client_id).where(
                         Case.maintenance_id == maintenance_id,
                         Case.first_ping_reachable.is_(None),
+                        *known,
                     )
                 )
             ).all()
@@ -413,16 +489,18 @@ class CaseService:
                 .where(earliest.c.rn == 1)
             )
         ).all()
-        for client_id, first in first_pings:
-            await session.execute(
-                update(Case)
-                .where(
-                    Case.maintenance_id == maintenance_id,
-                    Case.client_id == client_id,
-                    Case.first_ping_reachable.is_(None),
+        for value in (True, False):
+            client_ids = [client_id for client_id, first in first_pings if bool(first) is value]
+            for start in range(0, len(client_ids), WRITE_CHUNK):
+                await session.execute(
+                    update(Case)
+                    .where(
+                        Case.maintenance_id == maintenance_id,
+                        Case.client_id.in_(client_ids[start:start + WRITE_CHUNK]),
+                        Case.first_ping_reachable.is_(None),
+                    )
+                    .values(first_ping_reachable=value)
                 )
-                .values(first_ping_reachable=first)
-            )
         await session.commit()
         return len(first_pings)
 
@@ -438,7 +516,8 @@ class CaseService:
         full=True（一次撈取剛結束）：重新比對每個 Client 的所有快照。
         full=False（兩次撈取之間）：快照沒變，只更新 Ping 通不通。
         """
-        from app.services.client_timeline import Analysis, analyze_all
+        from app.services import client_accept
+        from app.services.client_timeline import INDICATORS, Analysis, analyze_all
 
         rows = (
             await session.execute(
@@ -455,7 +534,10 @@ class CaseService:
         if full:
             pings = {r[1]: r[2] for r in rows}
             firsts = {r[1]: r[4] for r in rows}
-            baselines = {r[1]: r[5] for r in rows}
+            accepted = await client_accept.load(session, maintenance_id)
+            baselines = {
+                r[1]: client_accept.effective_baseline(r[5], accepted.get(r[1])) for r in rows
+            }
             analyses = await analyze_all(
                 session, maintenance_id, pings, firsts, baselines,
             )
@@ -466,10 +548,21 @@ class CaseService:
                     ping_unknown=ping is None and first is True,
                 )
                 flags = analysis.flags()
+                flags["_ever_ok"] = first is True
+                if client_id in accepted:
+                    a = accepted[client_id]
+                    flags["_accepted"] = {"by": a["by"], "at": a["at"], "allow": a["allow"]}
                 values: dict[str, Any] = {}
+                if first is not True:
+                    # 還沒 Ping 通過：基準還沒定，跟著最新的值走；第一次通的那一刻才定下來
+                    for attr in INDICATORS:
+                        flags[attr] = False
+                    flags["_lost"] = []
+                    if analysis.current != (baseline or {}):
+                        values["baseline"] = dict(analysis.current)
                 if flags != old:
                     values["change_flags"] = flags
-                if analysis.learned:
+                if first is True and analysis.learned:
                     # 只補還沒記過的指標，記過的不覆蓋
                     values["baseline"] = {**analysis.learned, **(baseline or {})}
                 if values:
@@ -483,6 +576,7 @@ class CaseService:
                 flags["ping_reachable"] = ping is False and first is not False
                 flags["_ping_was_down"] = ping is False and first is False
                 flags["_ping_unknown"] = ping is None and first is True
+                flags["_ever_ok"] = first is True
                 if flags != old:
                     await session.execute(
                         update(Case).where(Case.id == case_id).values(change_flags=flags)

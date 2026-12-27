@@ -10,7 +10,7 @@
    上次是靠 API 才取得的設備，這次直接先走 API，不再浪費時間等 SNMP 逾時。
 3. **存檔** — 每 25 台一個交易寫入，同時更新進度。
 
-網路 I/O 期間不佔用資料庫連線；同一個歲修同時只會有一次執行。
+網路 I/O 期間不佔用資料庫連線；同一個專案同時只會有一次執行。
 """
 from __future__ import annotations
 
@@ -43,14 +43,23 @@ IDENTITY_METHODS: tuple[str, ...] = ("snmp",)
 SAVE_BATCH = 25
 # 「執行中」超過這個時間視為上一個行程已死，允許重新啟動
 STALE_RUN_AFTER = timedelta(minutes=30)
+# 存檔時撞到別的工作正在寫：整批重來，最多試幾次、每次多等一點
+SAVE_ATTEMPTS = 4
+SAVE_RETRY_WAIT = 0.25
 
+
+
+def is_lock_error(error: BaseException) -> bool:
+    """別的工作正好在寫同一批資料（鎖住、死結、等鎖逾時）：不是資料有問題，再試一次通常就過。"""
+    lowered = str(error).lower()
+    return any(word in lowered for word in ("database is locked", "deadlock", "lock wait timeout"))
 
 
 def plain_reason(error: BaseException) -> str:
     """畫面上給人看的失敗原因：一句話。完整的錯誤（含 SQL）只寫進日誌。"""
     text = str(error)
     lowered = text.lower()
-    if "database is locked" in lowered or "deadlock" in lowered or "lock wait timeout" in lowered:
+    if is_lock_error(error):
         return "資料庫正忙，這次沒存成功；下一次撈取會再試"
     if any(word in lowered for word in ("connection refused", "can't connect", "lost connection", "gone away")):
         return "連不到資料庫；下一次撈取會再試"
@@ -77,7 +86,7 @@ class RunStatus(str, Enum):
 
 
 class DiscoveryError(Exception):
-    """探索無法開始（歲修不存在、沒設定廠區…）。"""
+    """探索無法開始（專案不存在、沒設定廠區…）。"""
 
 
 # 辨識完成後的後續動作（可替換，測試時換成假的）
@@ -341,7 +350,7 @@ class DiscoveryService:
             (run_id, started)。已有一次在執行時回傳那一次的 id 與 False。
 
         Raises:
-            DiscoveryError: 歲修不存在或尚未設定廠區。
+            DiscoveryError: 專案不存在或尚未設定廠區。
         """
         async with self._starting:
             async with self._session_factory() as session:
@@ -353,9 +362,9 @@ class DiscoveryService:
                     )
                 ).scalars().first()
                 if maintenance is None:
-                    raise DiscoveryError(f"歲修 {maintenance_id} 不存在")
+                    raise DiscoveryError(f"專案 {maintenance_id} 不存在")
                 if maintenance.tenant_group is None:
-                    raise DiscoveryError(f"歲修 {maintenance_id} 尚未設定廠區")
+                    raise DiscoveryError(f"專案 {maintenance_id} 尚未設定廠區")
                 tenant_group = TenantGroup(maintenance.tenant_group)
 
                 running = await self._find_running(session, maintenance_id)
@@ -380,6 +389,9 @@ class DiscoveryService:
                     started_at=_naive_now(),
                 )
                 session.add(run)
+                if scope == "full":
+                    from app.services import auto_collect
+                    auto_collect.clear_list_changed(maintenance)
                 await session.flush()
                 run_id = run.id
 
@@ -401,7 +413,7 @@ class DiscoveryService:
         return maintenance_id in self._queued
 
     async def cancel(self, maintenance_id: str) -> None:
-        """停掉該歲修正在跑的那一次（刪除歲修時用），排隊中的也取消。"""
+        """停掉該專案正在跑的那一次（刪除施工時用），排隊中的也取消。"""
         # 停掉一次之後，可能剛好又有一次接著啟動：停到沒有為止
         for _ in range(5):
             async with self._starting:
@@ -416,7 +428,7 @@ class DiscoveryService:
                 pass
 
     async def wait(self, maintenance_id: str) -> None:
-        """等待該歲修目前的探索結束（主要給測試用）。"""
+        """等待該專案目前的探索結束（主要給測試用）。"""
         # 這一次跑完可能接著跑排隊中的完整撈取：等到都跑完
         for _ in range(5):
             task = self._tasks.get(maintenance_id)
@@ -578,22 +590,7 @@ class DiscoveryService:
             to_probe, tenant_group, maintenance_id, force_snmp_first,
         ):
             processed += len(batch)
-            async with self._session_factory() as session:
-                for outcome in batch:
-                    # 一台存不進去（例如名稱超過欄位長度）只跳過那一台
-                    try:
-                        async with session.begin_nested():
-                            await self._save_outcome(session, outcome, counts)
-                    except Exception:
-                        counts["save_failed"] += 1
-                        logger.exception(
-                            "Discovery: could not save device %s", outcome.device_id,
-                        )
-                await session.execute(
-                    update(CollectionRun)
-                    .where(CollectionRun.id == run_id)
-                    .values(processed_devices=processed)
-                )
+            counts.update(await self._save_batch(batch, run_id, processed))
 
         # ── 階段 4：撈資料，記到設備 + 序號名下 ──
         if scope is not None:
@@ -664,6 +661,42 @@ class DiscoveryService:
             for task in tasks:
                 if not task.done():
                     task.cancel()
+
+    async def _save_batch(
+        self, batch: list[ProbeOutcome], run_id: int, processed: int,
+    ) -> Counter[str]:
+        """存一批探測結果。撞到別的工作正在寫（鎖、死結）就整批重來，不讓整次撈取失敗。"""
+        for attempt in range(1, SAVE_ATTEMPTS + 1):
+            counts: Counter[str] = Counter()
+            try:
+                async with self._session_factory() as session:
+                    for outcome in batch:
+                        # 一台存不進去（例如名稱超過欄位長度）只跳過那一台
+                        try:
+                            async with session.begin_nested():
+                                await self._save_outcome(session, outcome, counts)
+                        except Exception as e:
+                            if is_lock_error(e):
+                                raise
+                            counts["save_failed"] += 1
+                            logger.exception(
+                                "Discovery: could not save device %s", outcome.device_id,
+                            )
+                    await session.execute(
+                        update(CollectionRun)
+                        .where(CollectionRun.id == run_id)
+                        .values(processed_devices=processed)
+                    )
+                return counts
+            except Exception as e:
+                if not is_lock_error(e) or attempt == SAVE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Discovery: database busy while saving %d devices (attempt %d/%d), retrying",
+                    len(batch), attempt, SAVE_ATTEMPTS,
+                )
+                await asyncio.sleep(SAVE_RETRY_WAIT * attempt)
+        return Counter()
 
     async def _save_outcome(
         self,

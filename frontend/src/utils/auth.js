@@ -5,6 +5,9 @@ import { ref, computed } from 'vue'
 
 const TOKEN_KEY = 'auth_token'
 const USER_KEY = 'auth_user'
+const GUEST_KEY = 'guest_mode'
+const GUEST_NAME_KEY = 'guest_name'
+const GUEST_TOKEN_KEY = 'guest_token'
 
 // 認證狀態
 const token = ref(localStorage.getItem(TOKEN_KEY) || null)
@@ -16,11 +19,54 @@ try {
   localStorage.removeItem(USER_KEY)
 }
 const user = ref(_parsedUser)
+// 不登入、以訪客身分進來看
+const guest = ref(localStorage.getItem(GUEST_KEY) === '1')
+// 訪客自己取的名字：寫備註時才知道是誰
+const guestNameValue = ref(localStorage.getItem(GUEST_NAME_KEY) || '')
+export const guestName = computed(() => guestNameValue.value)
+// 畫面上現在選的專案（App.vue 在切換時更新）：專案負責人 只能改自己的那一個
+const currentMaintenance = ref('')
+export function setCurrentMaintenance(id) {
+  currentMaintenance.value = id || ''
+}
 
 /**
- * 是否已登入
+ * 已經進到系統裡了：登入了，或以訪客身分進來
  */
-export const isAuthenticated = computed(() => !!token.value)
+export const isAuthenticated = computed(() => !!token.value || guest.value)
+
+/** 有帳號登入（root 或專案負責人） */
+export const isLoggedIn = computed(() => !!token.value)
+
+/** 訪客：沒登入，只能看 */
+export const isGuest = computed(() => !token.value)
+
+/** 以訪客身分進入，不用帳號密碼 */
+/**
+ * 以訪客身分進入：名字要跟伺服器登記，一個名字同時只給一個人用。
+ * 之前取過的名字（這個瀏覽器還留著當時的憑證）可以繼續用。
+ * @returns {Promise<{ok: boolean, error?: string}>}
+ */
+export async function enterAsGuest(name = '') {
+  try {
+    const old = localStorage.getItem(GUEST_TOKEN_KEY)
+    const res = await fetch('/api/v1/auth/guest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(old ? { Authorization: `Bearer ${old}` } : {}) },
+      body: JSON.stringify({ name }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) return { ok: false, error: data.detail || '沒辦法進入，等一下再試' }
+    localStorage.setItem(GUEST_TOKEN_KEY, data.token)
+    guestNameValue.value = data.name
+    localStorage.setItem(GUEST_NAME_KEY, data.name)
+    guest.value = true
+    localStorage.setItem(GUEST_KEY, '1')
+    return { ok: true }
+  } catch (e) {
+    return { ok: false, error: '網路錯誤，請稍後再試' }
+  }
+}
 
 /**
  * 當前使用者
@@ -38,11 +84,14 @@ export const isRoot = computed(() => user.value?.role?.toUpperCase() === 'ROOT')
 export const userRole = computed(() => user.value?.role || null)
 
 /**
- * 是否有寫入權限（root 和 pm 有，guest 沒有）
+ * 現在選的這個專案能不能改：root 都可以；專案負責人 只能改自己的專案；訪客不行
  */
 export const canWrite = computed(() => {
+  if (!token.value) return false
   const role = user.value?.role?.toUpperCase()
-  return role === 'ROOT' || role === 'PM'
+  if (role === 'ROOT') return true
+  return role === 'PM' && !!user.value?.maintenance_id
+    && user.value.maintenance_id === currentMaintenance.value
 })
 
 /**
@@ -58,14 +107,7 @@ export const canWrite = computed(() => {
  * @returns {boolean}
  */
 export function hasPermission(permission) {
-  if (!user.value) return false
-  const role = user.value.role?.toUpperCase()
-  // root 擁有所有權限
-  if (role === 'ROOT') return true
-  // pm 有寫入權限
-  if (role === 'PM') return true
-  // guest 沒有權限
-  return false
+  return canWrite.value
 }
 
 /**
@@ -73,10 +115,9 @@ export function hasPermission(permission) {
  * @returns {Object} 包含 Authorization header 的物件
  */
 export function getAuthHeaders() {
-  if (!token.value) return {}
-  return {
-    Authorization: `Bearer ${token.value}`,
-  }
+  // 沒登入的訪客帶訪客憑證（裡面是取的名字）
+  const bearer = token.value || (guest.value ? localStorage.getItem(GUEST_TOKEN_KEY) : null)
+  return bearer ? { Authorization: `Bearer ${bearer}` } : {}
 }
 
 /**
@@ -105,6 +146,8 @@ export async function login(username, password) {
     user.value = data.user
     localStorage.setItem(TOKEN_KEY, data.token)
     localStorage.setItem(USER_KEY, JSON.stringify(data.user))
+    guest.value = false
+    localStorage.removeItem(GUEST_KEY)
 
     return { ok: true }
   } catch (e) {
@@ -121,6 +164,8 @@ export function logout() {
   user.value = null
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+  guest.value = false
+  localStorage.removeItem(GUEST_KEY)
 }
 
 // 防止多個 401 同時觸發重複登出+跳轉

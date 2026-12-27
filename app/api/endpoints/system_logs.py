@@ -55,7 +55,7 @@ async def report_frontend_error(
     user: Annotated[dict[str, Any], Depends(get_current_user)],
 ) -> dict[str, str]:
     """瀏覽器裡的程式錯誤自動回報。超過上限的直接丟掉，不報錯。"""
-    if not _allow_report(user.get("user_id") or user.get("username") or "?"):
+    if not _allow_report(user.get("user_id") or user.get("username") or user.get("guest_name") or "?"):
         return {"status": "dropped"}
     await write_log(
         level="ERROR",
@@ -75,7 +75,7 @@ async def get_diagnostics(
     user: Annotated[dict[str, Any], Depends(require_root)],
     session: AsyncSession = Depends(get_async_session),
     hours: int = Query(72, ge=1, le=336, description="往回看幾小時"),
-    maintenance_id: str | None = Query(None, description="只看這個歲修；不給 = 最近三個"),
+    maintenance_id: str | None = Query(None, description="只看這個專案；不給 = 最近三個"),
 ) -> dict[str, Any]:
     """一段可以直接複製的純文字：現況、最近的撈取、合併後的錯誤，已去識別化。"""
     from app.services import diagnostics
@@ -101,6 +101,8 @@ def _item(log: SystemLog) -> dict[str, Any]:
 
 
 LOGIN_SUMMARY = "登入"
+# 小助手「給開發者建議」寫進來的那幾筆
+FEEDBACK_MODULE = "feedback"
 
 
 @router.get("")
@@ -116,6 +118,7 @@ async def get_system_logs(
     search: str | None = Query(None),
     days: int | None = Query(None, ge=1, le=366, description="只看最近幾天；不給 = 全部"),
     hide_logins: bool = Query(False, description="操作紀錄不列出成功的登入"),
+    feedback_only: bool = Query(False, description="操作紀錄只列出給開發者的建議"),
 ) -> dict[str, Any]:
     """一頁日誌，加上「照同樣的條件」各等級有幾筆。"""
     if kind not in (KIND_OPERATIONS, KIND_SYSTEM):
@@ -127,6 +130,8 @@ async def get_system_logs(
         where.append(SystemLog.username == username)
     if maintenance_id:
         where.append(SystemLog.maintenance_id == maintenance_id)
+    if kind == KIND_OPERATIONS and feedback_only:
+        where.append(SystemLog.module == FEEDBACK_MODULE)
     if kind == KIND_OPERATIONS and hide_logins:
         where.append(SystemLog.summary != LOGIN_SUMMARY)
     if search and search.strip():

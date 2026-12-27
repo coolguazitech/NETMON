@@ -33,6 +33,10 @@ class Env:
             "user_id": 1, "username": "someone", "role": role, "maintenance_id": maintenance_id,
         }
 
+    def guest(self) -> None:
+        """不帶憑證：走真正的 get_current_user，被當成訪客。"""
+        self.app.dependency_overrides.pop(get_current_user, None)
+
     async def book(self, mid: str = A) -> dict[str, Any]:
         return (await self.http.get(f"/contacts/{mid}")).json()
 
@@ -83,16 +87,33 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     await engine.dispose()
 
 
-async def test_people_only_see_and_change_the_maintenance_they_belong_to(env: Env) -> None:
+async def test_guests_only_look_owners_change_their_own_project_and_root_changes_any(env: Env) -> None:
+    async def add(mid: str):
+        return await env.http.post(f"/contacts/{mid}", json={"name": f"新來的 {len(env.logs)}"})
+
+    env.guest()
+    for mid in (A, B):
+        assert (await env.http.get(f"/contacts/{mid}")).status_code == 200
+        refused = await add(mid)
+        assert (refused.status_code, refused.json()["detail"]) == (403, "訪客只能查看，要修改請先登入")
+
+    env.login("PM", A)
+    assert (await env.http.get(f"/contacts/{B}")).status_code == 200
+    assert (await add(A)).status_code == 200
+    refused = await add(B)
+    assert (refused.status_code, refused.json()["detail"]) == (403, "您只能修改自己的專案")
+
+    env.login("ROOT")
+    assert [(await add(mid)).status_code for mid in (A, B)] == [200, 200]
+    assert (len(await env.people(A)), len(await env.people(B))) == (2, 1)
+
+
+async def test_everyone_sees_every_project_but_an_owner_changes_only_their_own(env: Env) -> None:
     category = await env.category("廠商", B)
     person = await env.person("王小明", B, mobile="0911-111-111")
 
-    env.login("GUEST", A)
-    assert (await env.http.get(f"/contacts/{A}")).status_code == 200
-    assert (await env.http.get(f"/contacts/{B}")).status_code == 403
-    assert (await env.http.post(f"/contacts/{A}", json={"name": "x"})).status_code == 403  # 訪客只能看
-
     env.login("PM", A)
+    assert "王小明" in await env.people(B)  # 別人的專案看得到
     assert (await env.http.post(f"/contacts/{A}", json={"name": "自己這場"})).status_code == 200
     for method, path, body in (
         ("POST", f"/contacts/{B}", {"name": "x"}),

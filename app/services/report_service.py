@@ -22,7 +22,7 @@ UNFINISHED = "尚未完成"
 NO_DATA = "沒有資料"
 
 _STATE_LABELS = {
-    acceptance.PASS: "通過", acceptance.FAIL: "不通過", acceptance.PENDING: "待處理",
+    acceptance.PASS: "通過", acceptance.FAIL: "不通過", acceptance.PENDING: "待確認",
 }
 
 
@@ -37,7 +37,7 @@ def _local(value: datetime | str | None) -> str:
 
 
 def conclusion(report: dict[str, Any]) -> str:
-    """有任何不通過就是不通過；沒有不通過但還有待處理的是尚未完成。"""
+    """有任何不通過就是不通過；沒有不通過但還有待確認的是尚未完成。"""
     overall, clients = report["overall"], report["clients"]
     if overall["fail_count"] or clients["fail"]:
         return FAILED
@@ -95,7 +95,6 @@ async def build(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
     rows, _ = await client_timeline._ranked(session, maintenance_id, "", "")
     for row in rows:
         row["attention"] = client_timeline._attention(row)
-    active = [r for r in rows if not r["ignored"]]
     return {
         "maintenance_id": maintenance_id,
         "name": (maintenance.name if maintenance else None) or "",
@@ -104,8 +103,9 @@ async def build(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
         "report": report,
         "in_scope": [entry(d) for d in ordered if d.in_acceptance],
         "not_in_scope": [entry(d) for d in ordered if not d.in_acceptance],
-        "clients_fail": [r for r in active if r["verdict"] == VERDICT_FAIL],
-        "clients_pending": [r for r in active if r["verdict"] == VERDICT_PENDING],
+        # 略過的也列：略過只影響排序，照常驗收
+        "clients_fail": [r for r in rows if r["verdict"] == VERDICT_FAIL],
+        "clients_pending": [r for r in rows if r["verdict"] == VERDICT_PENDING],
         "clients_ignored": [r for r in rows if r["ignored"]],
     }
 
@@ -161,7 +161,7 @@ footer{margin-top:2rem;padding-top:.8rem;border-top:1px solid #e2e8f0;color:#647
 
 _CELL = {
     acceptance.PASS: ("pass", "通過"), acceptance.FAIL: ("fail", "不通過"),
-    acceptance.PENDING: ("wait", "待處理"),
+    acceptance.PENDING: ("wait", "待確認"),
 }
 
 
@@ -208,9 +208,9 @@ def render(data: dict[str, Any]) -> str:
     out: list[str] = []
     add = out.append
 
-    add(f"<h1>歲修驗收報告</h1>")
+    add(f"<h1>驗收報告</h1>")
     add(
-        f'<div class="meta">歲修：<b>{escape(title)}</b>'
+        f'<div class="meta">專案：<b>{escape(title)}</b>'
         + (f"（{escape(data['maintenance_id'])}）" if data["name"] else "")
         + f"　產生時間：{escape(data['generated_at'])}"
         + "　設備資料時間："
@@ -220,7 +220,7 @@ def render(data: dict[str, Any]) -> str:
     add(f'<div class="verdict {verdict_class}" data-test="conclusion">{escape(verdict)}</div>')
     summary = [
         f"設備驗收 {overall['total_count']} 項：通過 {overall['pass_count']}、"
-        f"不通過 {overall['fail_count']}、待處理 {overall['pending_count']}",
+        f"不通過 {overall['fail_count']}、待確認 {overall['pending_count']}",
         f"客戶端 {clients['total']} 個：通過 {clients['pass_count']}"
         f"（其中換位置 {clients['moved']}）、不通過 {clients['fail']}、待確認 {clients['pending']}",
     ]
@@ -234,7 +234,7 @@ def render(data: dict[str, Any]) -> str:
         "已略過的項目算通過，下面另外列出。</div>"
     )
     add(_table(
-        ["項目", "#總數", "#通過", "#不通過", "#待處理", "#已略過"],
+        ["項目", "#總數", "#通過", "#不通過", "#待確認", "#已略過"],
         [
             [
                 _td(check["title"]), _td(check["total_count"], "num"),
@@ -250,7 +250,7 @@ def render(data: dict[str, Any]) -> str:
     for key, check in report["checks"].items():
         groups = (
             ("不通過", "fail", [u for u in check["items"] if not u["ignored"] and u["state"] == acceptance.FAIL]),
-            ("待處理", "wait", [u for u in check["items"] if not u["ignored"] and u["state"] == acceptance.PENDING]),
+            ("待確認", "wait", [u for u in check["items"] if not u["ignored"] and u["state"] == acceptance.PENDING]),
             ("已略過", "skip", [u for u in check["items"] if u["ignored"]]),
         )
         if not any(units for _, _, units in groups):
@@ -275,7 +275,7 @@ def render(data: dict[str, Any]) -> str:
         ]],
         "client-counts",
     ))
-    add('<div class="note">這裡只列不通過、待確認和已略過的；完整清單請在「客戶端比對」頁匯出 CSV。</div>')
+    add('<div class="note">這裡只列不通過、待確認和已略過的；完整清單請在「客戶端」頁匯出 CSV。</div>')
     for label, cls, key in (
         ("不通過", "fail", "clients_fail"), ("待確認", "wait", "clients_pending"),
         ("已略過", "skip", "clients_ignored"),
@@ -323,7 +323,7 @@ def render(data: dict[str, Any]) -> str:
         notes.append("這些型號還沒設定版本標準，版本無法判定：" + "、".join(without))
     link_counts = setup["links"]
     if link_counts.get("to_confirm"):
-        notes.append(f"有 {link_counts['to_confirm']} 台設備的 Uplink 還沒有人核對")
+        notes.append(f"有 {link_counts['to_confirm']} 台設備的 UPLINK 還沒有人核對")
     if not setup["gateways"]:
         notes.append("還沒有指定閘道：客戶端的 IP 查不到，也不會 Ping")
     for check in report["checks"].values():
@@ -335,7 +335,7 @@ def render(data: dict[str, Any]) -> str:
     if waiting:
         notes.append(f"還有 {waiting} 筆資料在等 AI 處理，結果可能還會變")
     if clients.get("no_ip"):
-        notes.append(f"有 {clients['no_ip']} 個客戶端沒有 IP（照常比對位置，只是不 Ping）")
+        notes.append(f"有 {clients['no_ip']} 個客戶端沒有 IP（沒辦法 Ping，算待確認）")
     if clients.get("uncertain"):
         notes.append(f"有 {clients['uncertain']} 個客戶端位置不確定（同時出現在不只一個介面）")
     if notes:
@@ -347,7 +347,7 @@ def render(data: dict[str, Any]) -> str:
     return (
         '<!DOCTYPE html>\n<html lang="zh-Hant"><head><meta charset="UTF-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
-        f"<title>歲修驗收報告 - {escape(title)}</title><style>{_STYLE}</style></head>"
+        f"<title>驗收報告 - {escape(title)}</title><style>{_STYLE}</style></head>"
         f'<body><div class="page">{"".join(out)}</div></body></html>'
     )
 

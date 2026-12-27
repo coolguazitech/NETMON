@@ -4,8 +4,8 @@
     <div class="flex items-center gap-4 mb-4">
       <h1 class="text-lg font-semibold text-slate-100">驗收總覽</h1>
       <div v-if="maintenanceId" class="relative" data-test="export">
-        <button class="dash-btn bg-slate-700/60 hover:bg-slate-600/70 text-slate-200" @click.stop="showExportMenu = !showExportMenu">
-          匯出報告 <span class="text-[10px]">▼</span>
+        <button class="dash-btn bg-slate-900 border border-slate-600 hover:bg-slate-800 text-slate-200" @click.stop="showExportMenu = !showExportMenu">
+          匯出報告 <span class="text-[12px]">▼</span>
         </button>
         <div
           v-if="showExportMenu"
@@ -20,50 +20,10 @@
     </div>
 
     <p v-if="!maintenanceId" class="text-sm text-slate-500 py-10 text-center" data-test="no-maintenance">
-      請先在上方選擇歲修。
+      請先在上方選擇專案。
     </p>
 
     <template v-else-if="loaded">
-      <!-- 下一步：照順序把一場歲修走完，每一步還差什麼 -->
-      <!-- 做完的步驟只留一小格；還沒做完的才展開，寫出還差什麼 -->
-      <div class="mb-4 flex flex-wrap items-stretch gap-2" data-test="steps">
-        <div
-          v-for="(step, index) in steps"
-          :key="step.key"
-          class="rounded-md border"
-          :class="step.done
-            ? 'flex items-center gap-1.5 border-transparent px-1 py-1 text-xs text-slate-500'
-            : step.key === currentStep
-              ? 'min-w-[16rem] flex-1 border-cyan-500/50 bg-cyan-500/10 px-3 py-2'
-              : 'min-w-[16rem] flex-1 border-amber-500/30 bg-amber-500/5 px-3 py-2'"
-          :data-test="'step-' + step.key"
-        >
-          <template v-if="step.done">
-            <span class="text-emerald-400">✓</span>
-            <span class="text-slate-400">{{ step.title }}</span>
-            <span>{{ step.summary }}</span>
-          </template>
-          <template v-else>
-            <div class="flex items-center gap-2">
-              <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-700 text-[11px] font-semibold text-slate-100">{{ index + 1 }}</span>
-              <span class="text-sm font-semibold text-slate-100">{{ step.title }}</span>
-              <span v-if="step.key === currentStep" class="ml-auto text-[11px] text-cyan-300" data-test="next-step">下一步</span>
-            </div>
-            <div class="mt-1 space-y-0.5">
-              <template v-for="todo in step.todos" :key="todo.key">
-                <button
-                  v-if="todo.action"
-                  class="block w-full text-left text-xs text-amber-100 hover:text-white underline decoration-amber-400/40 underline-offset-2"
-                  :data-test="'todo-' + todo.key"
-                  @click="todo.action"
-                >{{ todo.text }} →</button>
-                <span v-else class="block text-xs text-slate-500" :data-test="'todo-' + todo.key">{{ todo.text }}</span>
-              </template>
-            </div>
-          </template>
-        </div>
-      </div>
-
       <!-- 看起來被換掉的舊設備：系統只提示，由使用者確認要不要移出驗收 -->
       <div
         v-if="replaced.length"
@@ -99,35 +59,45 @@
         >全部移出驗收</button>
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+      <!-- 上：趨勢一整條（矮矮的時間軸）；下：兩個驗收的圓環並排（手機改單欄） -->
+      <div class="grid grid-cols-1 gap-[14px] mb-[14px]">
+        <TrendChart v-model:hours="rangeHours" :points="history" :interval-seconds="historyInterval" />
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-[14px] items-stretch">
         <!-- 比對（客戶端） -->
         <section class="panel" data-test="clients">
-          <div class="flex items-baseline justify-between mb-1">
-            <h2 class="panel-title">客戶端比對</h2>
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="panel-title">客戶端<HelpTip class="ml-2.5" data-test="client-help">以 MAC 為準。Ping 得到：連線狀態、速率、雙工、VLAN、ACL 和第一次 Ping 通時一樣是通過，不一樣是待確認。Ping 不到：以前通過是不通過，從來沒通是待確認。位置只標示，不算。</HelpTip></h2>
             <router-link to="/clients" class="btn-mini">看全部 →</router-link>
           </div>
-          <p class="text-xs text-slate-500 mb-3">以 MAC 為準，比較歲修前後。Ping、連線狀態、速率、雙工、VLAN、ACL 變了不通過；換交換器、換介面不算。</p>
           <template v-if="clients.total">
-            <div class="flex items-end gap-4">
-              <div class="text-3xl font-semibold tabular-nums" :class="rateColor(clients.fail ? 'error' : clients.pending ? 'waiting' : 'success')" data-test="client-rate">
-                {{ clients.pass_rate }}%
+            <div class="flex items-center gap-6">
+              <StatusRing
+                :segments="[
+                  { key: 'ok', value: clients.ok + clients.moved, color: RING.ok },
+                  { key: 'fail', value: clients.fail, color: RING.bad },
+                  { key: 'pending', value: clients.pending || 0, color: RING.warn },
+                ]"
+                :text="clients.pass_rate + '%'"
+                :text-color="RING_TEXT[clients.fail ? 'error' : clients.pending ? 'pending' : 'success']"
+                :size="136"
+                label="客戶端通過率"
+                data-test="client-rate"
+              />
+              <div class="legend">
+                <span :class="clients.fail ? 'text-red-300' : 'text-slate-500'"><i class="ico bad"></i><b>{{ clients.fail }}</b> 不通過</span>
+                <span v-if="clients.pending" class="text-amber-300" title="Ping 得到但指標和基準不一樣，或從來沒有 Ping 通過：到「客戶端」看過後按通過" data-test="client-pending"><i class="ico warn"></i><b>{{ clients.pending }}</b> 待確認</span>
+                <span class="text-emerald-300"><i class="ico ok"></i><b>{{ clients.ok + clients.moved }}</b> 通過<span v-if="clients.moved" class="text-slate-500" title="換了交換器或介面，不影響驗收">（其中 {{ clients.moved }} 個換了位置）</span></span>
               </div>
-              <div class="flex flex-wrap gap-x-4 gap-y-1 text-sm pb-1">
-                <span :class="clients.fail ? 'text-red-300' : 'text-slate-500'"><b class="tabular-nums">{{ clients.fail }}</b> 不通過</span>
-                <span class="text-slate-400"><b class="tabular-nums">{{ clients.ok + clients.moved }}</b> 通過<span v-if="clients.moved" class="text-slate-500" title="換了交換器或介面，不影響驗收">（其中 {{ clients.moved }} 個換了位置）</span></span>
-                <span v-if="clients.pending" class="text-sky-300" title="這次沒看到它，或它接的設備這次有項目沒撈到：先不判，通常下一次撈取就有結果；同時出現在好幾個介面的要到「客戶端」確認後略過" data-test="client-pending"><b class="tabular-nums">{{ clients.pending }}</b> 待確認</span>
-                <span v-if="clients.missing" class="text-red-300/80" title="以前看得到，連續兩次撈取都沒有任何設備看到它（已算在不通過裡）" data-test="client-missing">其中 <b class="tabular-nums">{{ clients.missing }}</b> 個消失</span>
+              <div class="side">
+                <p class="side-head">通過率走勢</p>
+                <Sparkline :values="history.map((p) => p.client_rate)" :width="320" :height="60" fill stretch title="這段時間的客戶端通過率" data-test="client-spark" />
+                <TrendChanges class="mt-3" :points="liveHistory" side="client" data-test="client-changes" />
               </div>
-            </div>
-            <div class="mt-3 h-2 rounded-full bg-slate-700/60 overflow-hidden flex">
-              <div class="bg-emerald-500" :style="{ width: share(clients.ok + clients.moved, clients.total) }"></div>
-              <div class="bg-red-500" :style="{ width: share(clients.fail, clients.total) }"></div>
-              <div class="bg-sky-500" :style="{ width: share(clients.pending || 0, clients.total) }"></div>
             </div>
             <p v-if="clients.outside || clients.uncertain || clients.no_ip" class="mt-3 text-xs text-slate-400" data-test="client-notes">
-              <span v-if="clients.outside" class="mr-3 text-red-300/90" title="只在往上層的介面看得到：它接的設備不在這批設備裡。算不通過"><b class="tabular-nums">{{ clients.outside }}</b> 個不在這批設備底下</span>
-              <span v-if="clients.uncertain" class="mr-3 text-sky-300/90" title="同一個 MAC 同時出現在兩個以上不是 Port-Channel 的介面，通常是有交換器互連沒有綁 Port-Channel"><b class="tabular-nums">{{ clients.uncertain }}</b> 個位置不確定</span>
-              <span v-if="clients.no_ip" title="閘道的 ARP 表裡查不到；照常比對位置、速率、VLAN、ACL，只是不 Ping"><b class="tabular-nums">{{ clients.no_ip }}</b> 個沒有 IP</span>
+              <span v-if="clients.outside" class="mr-3" title="只在往上層的介面看得到：它接的設備不在這批設備裡。位置不影響驗收"><b class="tabular-nums">{{ clients.outside }}</b> 個不在這批設備底下</span>
+              <span v-if="clients.uncertain" class="mr-3 text-amber-300/90" title="同一個 MAC 同時出現在兩個以上不是 Port-Channel 的介面，通常是有交換器互連沒有綁 Port-Channel"><b class="tabular-nums">{{ clients.uncertain }}</b> 個位置不確定</span>
+              <span v-if="clients.no_ip" title="閘道的 ARP 表裡查不到，沒辦法 Ping，所以算待確認"><b class="tabular-nums">{{ clients.no_ip }}</b> 個沒有 IP</span>
             </p>
           </template>
           <p v-else class="text-sm text-slate-500" data-test="clients-empty">還沒有客戶端資料。撈取設備後，系統會從 MAC 表和閘道的 ARP 表自動找出客戶端。</p>
@@ -135,166 +105,205 @@
 
         <!-- 設備驗收 -->
         <section class="panel" data-test="devices">
-          <div class="flex items-baseline justify-between mb-1">
-            <h2 class="panel-title">設備驗收</h2>
-            <router-link to="/inventory" class="text-xs text-cyan-300 hover:text-cyan-200">看設備 →</router-link>
-          </div>
-          <p class="text-xs text-slate-500 mb-3">
-            只看列入驗收的 {{ scope.in_scope }} 台設備<template v-if="scope.not_in_scope">（另有 {{ scope.not_in_scope }} 台不列入驗收）</template>。
-            <span
-              v-if="fullCollect"
-              :class="fullCollect.old ? 'text-amber-300' : ''"
-              title="版本、電源、風扇、光模組、介面錯誤、Uplink 會定時自動撈；要馬上更新請到「設備」按「撈取全部」"
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="panel-title">設備驗收<HelpTip class="ml-2.5" data-test="device-help">只看列入驗收的 {{ scope.in_scope }} 台設備<template v-if="scope.not_in_scope">（另有 {{ scope.not_in_scope }} 台不列入驗收）</template>。版本、電源、風扇、光模組、介面錯誤、UPLINK 會定時自動撈；要馬上更新請到「設備」按「撈取全部」。</HelpTip><span
+              v-if="fullCollect" class="age" :class="fullCollect.old ? 'text-amber-300' : ''"
               data-test="full-collect-age"
-            >這些項目的資料是 {{ fullCollect.text }}撈的。</span>
-          </p>
+            >{{ fullCollect.text }}撈的</span></h2>
+            <router-link to="/inventory" class="btn-mini">看設備 →</router-link>
+          </div>
           <template v-if="overall.total_count">
-            <div class="flex items-end gap-4">
-              <div class="text-3xl font-semibold tabular-nums" :class="rateColor(overall.status)" data-test="device-rate">
-                {{ overall.pass_rate }}%
+            <div class="flex items-center gap-6">
+              <StatusRing
+                :segments="[
+                  { key: 'ok', value: overall.pass_count, color: RING.ok },
+                  { key: 'fail', value: overall.fail_count, color: RING.bad },
+                  { key: 'pending', value: overall.pending_count, color: RING.warn },
+                ]"
+                :text="overall.pass_rate + '%'"
+                :text-color="RING_TEXT[overall.status] || RING_TEXT.none"
+                :size="136"
+                label="設備驗收通過率"
+                data-test="device-rate"
+              />
+              <div class="legend">
+                <span :class="overall.fail_count ? 'text-red-300' : 'text-slate-500'"><i class="ico bad"></i><b>{{ overall.fail_count }}</b> 不通過</span>
+                <span :class="overall.pending_count ? 'text-amber-300' : 'text-slate-500'" title="還不能判定：等你核對、等 AI、設備連不到，或設備輸出裡沒有可判定的資訊"><i class="ico warn"></i><b>{{ overall.pending_count }}</b> 待確認</span>
+                <span class="text-emerald-300"><i class="ico ok"></i><b>{{ overall.pass_count }}</b> 通過</span>
               </div>
-              <div class="flex flex-wrap gap-x-4 gap-y-1 text-sm pb-1">
-                <span :class="overall.fail_count ? 'text-red-300' : 'text-slate-500'"><b class="tabular-nums">{{ overall.fail_count }}</b> 不通過</span>
-                <span class="text-slate-400"><b class="tabular-nums">{{ overall.pass_count }}</b> 通過</span>
-                <span :class="overall.pending_count ? 'text-amber-300' : 'text-slate-500'" title="還不能判定：等你核對、等 AI、設備連不到，或設備輸出裡沒有可判定的資訊"><b class="tabular-nums">{{ overall.pending_count }}</b> 待處理</span>
+              <div class="side">
+                <p class="side-head">通過率走勢</p>
+                <Sparkline :values="history.map((p) => p.device_rate)" :width="320" :height="60" fill stretch title="這段時間的設備通過率" data-test="device-spark" />
+                <TrendChanges class="mt-3" :points="liveHistory" side="device" data-test="device-changes" />
               </div>
-            </div>
-            <div class="mt-3 h-2 rounded-full bg-slate-700/60 overflow-hidden flex">
-              <div class="bg-emerald-500" :style="{ width: share(overall.pass_count, overall.total_count) }"></div>
-              <div class="bg-amber-500" :style="{ width: share(overall.pending_count, overall.total_count) }"></div>
-              <div class="bg-red-500" :style="{ width: share(overall.fail_count, overall.total_count) }"></div>
             </div>
           </template>
           <p v-else class="text-sm text-slate-500" data-test="devices-empty">還沒有驗收項目。先到「設備」頁加入設備並撈取。</p>
         </section>
+        </div>
       </div>
 
-      <!-- 各項目：有問題的做成大卡片，全部通過的縮成一排小標籤 -->
-      <div v-if="troubled.length" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+      <!-- 各項目：同一排、同樣大小、固定順序；顏色只用在數字上，選中的那一格用操作色框起來 -->
+      <div class="checks mb-4" data-test="checks">
         <button
-          v-for="[key, check] in troubled"
+          v-for="[key, check] in checks"
           :key="key"
-          class="text-left rounded-lg border px-4 py-3 transition-colors"
-          :class="[cardClass(check.status), selected === key ? 'ring-2 ring-cyan-500/70' : '']"
+          class="check"
+          :class="[{ on: selected === key }, !check.total_count ? 'tone-none' : check.fail_count ? 'tone-bad' : check.pending_count ? 'tone-warn' : 'tone-ok']"
           :data-test="'card-' + key"
           @click="select(key)"
         >
-          <div class="text-sm font-medium" :class="problemsOf(check) ? 'text-slate-100' : 'text-slate-400'">{{ check.title }}</div>
-          <div class="mt-1 text-lg font-semibold tabular-nums leading-tight" :data-test="'main-' + key">
-            <template v-if="!check.total_count"><span class="text-sm font-normal text-slate-500">{{ emptyHint(key) }}</span></template>
+          <div class="name">{{ check.title }}</div>
+          <div class="main" :data-test="'main-' + key">
+            <span v-if="!check.total_count" class="none">{{ emptyHint(key) }}</span>
             <template v-else>
-              <span v-if="check.fail_count" class="text-red-300">{{ check.fail_count }} 台不通過</span>
-              <span v-if="check.fail_count && check.pending_count" class="text-slate-500 font-normal"> · </span>
-              <span v-if="check.pending_count" class="text-amber-300" :class="check.fail_count ? 'text-sm font-medium' : ''">{{ check.pending_count }} 台待處理</span>
+              <!-- 和上面兩張卡同一種畫法：圓環寫通過率，旁邊寫幾台過、幾台不過 -->
+              <StatusRing
+                :segments="[
+                  { key: 'ok', value: check.pass_count, color: RING.ok },
+                  { key: 'fail', value: check.fail_count, color: RING.bad },
+                  { key: 'pending', value: check.pending_count, color: RING.warn },
+                ]"
+                :text="rateOf(check) + '%'"
+                :text-color="RING_TEXT[check.fail_count ? 'error' : check.pending_count ? 'pending' : 'success']"
+                :size="68" big-text
+                :label="check.title + '通過率'"
+              />
+              <span class="counts">
+                <span class="ok"><b>{{ check.pass_count }}</b> 通過</span>
+                <span :class="check.fail_count ? 'bad' : 'zero'"><b>{{ check.fail_count }}</b> 不通過</span>
+                <span v-if="check.pending_count" class="warn"><b>{{ check.pending_count }}</b> 待確認</span>
+              </span>
             </template>
           </div>
-          <div v-if="check.total_count" class="mt-0.5 text-xs text-slate-500 tabular-nums">
-            {{ check.pass_count }}/{{ check.total_count }} 台通過
-          </div>
-        </button>
-      </div>
-      <div v-if="fine.length" class="flex flex-wrap items-center gap-2 mb-4 text-xs" data-test="fine-checks">
-        <span class="text-slate-500">全部通過</span>
-        <button
-          v-for="[key, check] in fine"
-          :key="key"
-          class="rounded-md border px-2.5 py-1 transition-colors"
-          :class="selected === key ? 'border-cyan-500/70 text-slate-100' : 'border-slate-800 text-slate-400 hover:border-slate-600'"
-          :data-test="'card-' + key"
-          @click="select(key)"
-        >
-          <span class="text-emerald-400">✓</span> {{ check.title }}
-          <span class="text-slate-500 tabular-nums" :data-test="'main-' + key">{{ check.pass_count }}/{{ check.total_count }}</span>
         </button>
       </div>
 
       <!-- 選中項目的明細 -->
-      <section v-if="selectedCheck" ref="detailsPanel" class="panel" data-test="details">
-        <div class="flex items-center gap-3 mb-3">
-          <h2 class="panel-title">{{ selectedCheck.title }}</h2>
-          <span class="text-xs text-slate-500">{{ ruleOf(selected) }}</span>
+      <section v-if="selectedCheck" ref="detailsPanel" :key="selected" class="panel overflow-x-auto" :style="holdHeight ? { minHeight: holdHeight + 'px' } : null" data-test="details">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-3">
+          <h2 class="panel-title">{{ selectedCheck.title }}<HelpTip v-if="ruleOf(selected)" class="ml-2.5" data-test="rule-help">{{ ruleOf(selected) }}</HelpTip></h2>
           <button
             v-if="selected === 'version'"
-            class="dash-btn bg-slate-700/60 hover:bg-slate-600/70 text-slate-200 ml-auto"
+            class="dash-btn bg-slate-900 border border-slate-600 hover:bg-slate-800 text-slate-200 ml-auto"
             data-test="open-standards"
             @click="showStandards = true"
           >版本標準</button>
           <button
             v-if="selected === 'error_count' && canWrite"
-            class="dash-btn bg-slate-700/60 hover:bg-slate-600/70 text-slate-200 ml-auto"
+            class="dash-btn bg-slate-900 border border-slate-600 hover:bg-slate-800 text-slate-200 ml-auto"
             title="施工造成的錯誤不再計較：以現在的計數為新基準，之後再增加才算不通過"
             data-test="rebase-all"
             @click="rebaseErrors(null)"
           >全部重新起算</button>
           <button
             v-if="selected === 'version' && canWrite && versionUnsure.length > 1"
-            class="dash-btn bg-slate-700/60 hover:bg-slate-600/70 text-slate-200"
-            title="「需人工確認」的這幾台都算符合標準（同型號、同版本的一起適用）"
+            class="dash-btn bg-slate-900 border border-slate-600 hover:bg-slate-800 text-slate-200"
+            title="「待確認」的這幾台都算符合標準（同型號、同版本的一起適用）"
             :disabled="batching"
             data-test="version-match-all"
             @click="judgeVersions(versionUnsure, 'match')"
-          >需人工確認的 {{ versionUnsure.length }} 台都算符合</button>
-          <button
-            v-if="selected !== 'uplink' && canWrite && skippable.length > 1"
-            class="dash-btn bg-slate-700/60 hover:bg-slate-600/70 text-slate-200"
-            :class="selected === 'version' || selected === 'error_count' ? '' : 'ml-auto'"
-            title="列出的這幾台，這個項目都不驗收：算通過，不再提醒"
-            :disabled="batching"
-            data-test="ignore-all"
-            @click="ignoreAll"
-          >列出的 {{ skippable.length }} 台都略過</button>
+          >待確認的 {{ versionUnsure.length }} 台都算符合</button>
         </div>
 
-        <!-- Uplink：直接在這裡核對，不用另外開視窗 -->
+        <!-- UPLINK：直接在這裡核對，不用另外開視窗 -->
         <UplinkReview
           v-if="selected === 'uplink'"
           :key="maintenanceId"
           :maintenance-id="maintenanceId"
           :can-write="canWrite"
           :tick="tick"
+          :show="uplinkShow"
           @changed="fetchSummary"
+          @loaded="holdHeight = 0"
         />
         <p v-else-if="!details" class="text-xs text-slate-500">載入中…</p>
-        <p v-else-if="!details.failures.length" class="text-sm text-emerald-300" data-test="all-pass">
+        <p v-else-if="!allItems.length" class="text-sm text-emerald-300" data-test="all-pass">
           {{ selectedCheck.total_count ? '全部通過。' : emptyHint(selected) }}
         </p>
-        <table v-else class="min-w-full text-xs">
+        <template v-else>
+        <!-- 通過的也列得出來：不同意系統的判定時才有地方改 -->
+        <div class="flex flex-wrap items-center gap-2 mb-3">
+          <button
+            v-for="t in detailTabs"
+            :key="t.key"
+            class="px-2.5 py-1 text-xs rounded-md border transition-colors"
+            :class="shownTab === t.key
+              ? 'bg-slate-800 text-slate-50 border-slate-500'
+              : 'text-slate-400 border-slate-700 hover:text-slate-200'"
+            :data-test="'tab-' + t.key"
+            @click="detailTab = t.key"
+          >{{ t.label }} <span class="tabular-nums opacity-70">{{ t.count }}</span></button>
+          <input
+            v-model="detailSearch"
+            type="text"
+            placeholder="搜尋設備"
+            class="ml-auto w-40 px-2.5 py-1 text-xs rounded-lg bg-slate-900/60 border border-slate-600 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/50"
+            data-test="detail-search"
+          />
+        </div>
+        <div v-if="pickedItems.length" class="picked-bar" data-test="picked-bar">
+          <span>已選 {{ pickedItems.length }} 台</span>
+          <button v-if="pickedItems.some((i) => !i.ignored)" class="btn-quiet" title="這個項目不驗收：算通過，不再提醒" :disabled="batching" data-test="skip-picked" @click="setPickedIgnored(true)">略過所選</button>
+          <button v-if="pickedItems.some((i) => i.ignored)" class="btn-quiet" title="重新列入這個項目的驗收" :disabled="batching" data-test="unskip-picked" @click="setPickedIgnored(false)">取消略過</button>
+          <button class="btn-quiet ml-auto" data-test="clear-picked" @click="picked = new Set()">取消選取</button>
+        </div>
+        <table class="tbl min-w-full text-xs">
           <thead>
-            <tr class="text-left text-slate-400 border-b border-slate-700/50">
-              <th class="py-2 pr-3 font-medium w-20">狀態</th>
-              <th class="py-2 pr-3 font-medium">設備</th>
-              <th class="py-2 pr-3 font-medium">原因</th>
-              <th v-if="canWrite" class="py-2 font-medium w-24 text-right" title="這台設備的這個項目不驗收：算通過，不再提醒">略過這項</th>
+            <tr>
+              <th v-if="showPick" class="py-2 pl-3 pr-0 w-8">
+                <input
+                  type="checkbox"
+                  title="選取全部"
+                  :checked="pickable.length > 0 && pickable.every((i) => picked.has(i.device_id))"
+                  data-test="pick-all"
+                  @change="pickAll($event.target.checked)"
+                />
+              </th>
+              <th class="py-2 px-3 w-24">狀態</th>
+              <th class="py-2 px-3">設備</th>
+              <th class="py-2 px-3">原因</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-700/30">
-            <template v-for="item in details.failures" :key="item.device + item.reason">
+          <tbody>
+            <tr v-if="!rows.length" class="flat"><td :colspan="showPick ? 4 : 3" class="py-3 px-3 text-slate-500" data-test="tab-empty">這一頁沒有設備。</td></tr>
+            <template v-for="item in rows" :key="item.device + item.reason">
             <tr
-              :class="[item.ignored ? 'opacity-50' : '', RAW_ITEM[selected] ? 'cursor-pointer hover:bg-slate-800/60' : '']"
+              :class="[item.ignored ? 'opacity-50' : '', RAW_ITEM[selected] ? 'cursor-pointer' : 'flat']"
               :title="RAW_ITEM[selected] ? '點一下看這台撈到的資料' : ''"
               :data-test="'item-' + item.device"
               @click="toggleRaw(item)"
             >
-              <td class="py-2 pr-3 whitespace-nowrap">
-                <span v-if="item.ignored" class="text-slate-400">已略過</span>
-                <span v-else-if="item.state === 'fail'" class="text-red-300">不通過</span>
-                <span v-else class="text-amber-300">待處理</span>
+              <td v-if="showPick" class="py-2 pl-3 pr-0" @click.stop>
+                <input
+                  v-if="item.state !== 'pass'"
+                  type="checkbox"
+                  :checked="picked.has(item.device_id)"
+                  :data-test="'pick-' + item.device"
+                  @change="pick(item, $event.target.checked)"
+                />
               </td>
-              <td class="py-2 pr-3 text-slate-100 whitespace-nowrap">
-                <DeviceName :name="item.device" :max="40" />
+              <td class="py-2 px-3 whitespace-nowrap">
+                <span v-if="item.ignored" class="tag">已略過</span>
+                <span v-else-if="item.state === 'pass'" class="tag fine" data-test="state-pass">通過</span>
+                <span v-else-if="item.state === 'fail'" class="tag plain bad" data-test="state-fail"><i class="ico bad mr-1"></i>不通過</span>
+                <span v-else class="tag plain warn"><i class="ico warn mr-1"></i>待確認</span>
+              </td>
+              <td class="py-2 px-3 text-slate-100 whitespace-nowrap">
+                <DeviceName :name="item.device" :max="40" link />
                 <span v-if="item.ip && item.ip !== item.device" class="text-slate-500 ml-1">{{ item.ip }}</span>
                 <span v-if="RAW_ITEM[selected]" class="btn-mini ml-2" :data-test="'raw-toggle-' + item.device">資料 {{ openItem === item.device_id ? '▴' : '▾' }}</span>
               </td>
-              <td class="py-2 pr-3 text-slate-300" :data-test="'reason-' + item.device">
-                <span v-if="why(item).lead" class="mr-1 text-[11px] text-slate-500">{{ why(item).lead }}</span>
+              <td class="py-2 px-3 text-slate-300" :data-test="'reason-' + item.device">
+                <span v-if="why(item).lead" class="mr-1 text-[12px] text-slate-500">{{ why(item).lead }}</span>
                 <span
                   v-for="(part, i) in why(item).pieces"
                   :key="i"
                   class="why"
-                  :class="item.ignored ? 'quiet' : item.state === 'fail' ? 'bad' : 'warn'"
+                  :class="item.ignored || item.state === 'pass' ? 'quiet' : item.state === 'fail' ? 'bad' : 'warn'"
                   :title="part.note"
                 ><b v-if="part.port">{{ part.port }}</b>{{ part.body }}<small v-if="part.note">{{ part.note }}</small></span>
-                <span v-if="why(item).tail" class="text-[11px] text-slate-500">{{ why(item).tail }}</span>
+                <span v-if="why(item).tail" class="text-[12px] text-slate-500">{{ why(item).tail }}</span>
                 <button
                   v-if="selected === 'error_count' && canWrite && item.state === 'fail'"
                   class="btn-mini ml-2"
@@ -304,17 +313,26 @@
                 >重新起算</button>
                 <template v-if="selected === 'version' && canWrite && !item.ignored && isVersionVerdict(item)">
                   <button
+                    v-if="item.state !== 'pass'"
                     class="btn-mini ml-2"
                     title="同型號、同版本的設備一起適用"
                     :data-test="'version-match-' + item.device"
                     @click.stop="judgeVersions([item], 'match')"
                   >算符合</button>
+                  <!-- 字面一模一樣的通過不用人判；AI 判的、人改過的才給改 -->
                   <button
-                    v-if="item.state !== 'fail'"
+                    v-if="item.state !== 'fail' && (item.state !== 'pass' || item.ai || item.manual)"
                     class="btn-mini ml-1"
                     :data-test="'version-mismatch-' + item.device"
                     @click.stop="judgeVersions([item], 'mismatch')"
                   >算不符合</button>
+                  <button
+                    v-if="item.manual"
+                    class="btn-mini ml-1"
+                    title="取消人工判定，回到系統的判定"
+                    :data-test="'version-clear-' + item.device"
+                    @click.stop="judgeVersions([item], null)"
+                  >取消判定</button>
                 </template>
                 <AiBadge
                   v-if="item.ai"
@@ -323,18 +341,10 @@
                   :data-test="'item-ai-' + item.device"
                 />
               </td>
-              <td v-if="canWrite" class="py-2 text-right" @click.stop>
-                <input
-                  type="checkbox"
-                  :checked="item.ignored"
-                  :data-test="'ignore-' + item.device"
-                  @change="toggleIgnore(item, $event)"
-                />
-              </td>
             </tr>
             <!-- 展開：這台設備這個項目撈到的原始資料 -->
-            <tr v-if="openItem === item.device_id && RAW_ITEM[selected]" :data-test="'raw-' + item.device">
-              <td :colspan="canWrite ? 4 : 3" class="px-3 py-2 bg-slate-900/50">
+            <tr v-if="openItem === item.device_id && RAW_ITEM[selected]" class="flat" :data-test="'raw-' + item.device">
+              <td :colspan="showPick ? 4 : 3" class="px-3 py-2 bg-slate-900/50">
                 <p v-if="!raw" class="text-slate-500">載入中…</p>
                 <p v-else-if="raw.error" class="text-red-300">{{ raw.error }}</p>
                 <template v-else>
@@ -349,7 +359,7 @@
                       </tr>
                     </thead>
                     <tbody>
-                      <tr v-for="(r, i) in raw.rows" :key="i" class="border-t border-slate-700/20">
+                      <tr v-for="(r, i) in raw.rows" :key="i" class="border-t border-slate-700">
                         <td v-for="c in raw.columns" :key="c" class="pr-5 py-1 font-mono" :class="isBadCheck(c, r[c]) ? TONE_TEXT.bad : TONE_TEXT[valueTone(r[c])] || 'text-slate-300'">{{ formatCell(r[c]) }}</td>
                       </tr>
                     </tbody>
@@ -360,6 +370,7 @@
             </template>
           </tbody>
         </table>
+        </template>
       </section>
     </template>
 
@@ -370,8 +381,8 @@
       <div v-if="showStandards" class="dash-overlay" @mousedown.self="closeDialogs">
         <div class="dash-dialog max-w-xl">
           <div class="dash-dialog-head">
-            <h3 class="text-white font-semibold">版本標準</h3>
-            <button class="text-slate-400 hover:text-white text-xl leading-none" @click="closeDialogs">&times;</button>
+            <h3 class="text-slate-50 font-semibold">版本標準</h3>
+            <button class="modal-close" title="關閉" aria-label="關閉" @click="closeDialogs">✕</button>
           </div>
           <div class="px-5 py-4">
             <VersionStandards :maintenance-id="maintenanceId" :can-write="canWrite" @close="closeDialogs" @saved="fetchSummary" />
@@ -390,6 +401,11 @@ import api from '@/utils/api'
 import { canWrite } from '@/utils/auth'
 import AiBadge from '@/components/AiBadge.vue'
 import DeviceName from '@/components/DeviceName.vue'
+import StatusRing from '@/components/StatusRing.vue'
+import Sparkline from '@/components/Sparkline.vue'
+import TrendChart from '@/components/TrendChart.vue'
+import TrendChanges from '@/components/TrendChanges.vue'
+import HelpTip from '@/components/HelpTip.vue'
 import UplinkReview from '@/components/acceptance/UplinkReview.vue'
 import VersionStandards from '@/components/inventory/VersionStandards.vue'
 import { TONE_TEXT, formatCell, isBadCheck, valueTone } from '@/utils/inventory'
@@ -420,20 +436,35 @@ const showExportMenu = ref(false)
 const showStandards = ref(false)
 const detailsPanel = ref(null)
 const tick = ref(0)
+// 趨勢圖：這段時間每一次紀錄的驗收統計
+const history = ref([])
+const historyInterval = ref(600)
+const rangeHours = ref(6)
 
 const loaded = computed(() => !!summary.value)
 const checks = computed(() => Object.entries(summary.value?.indicators || {}))
 const selectedCheck = computed(() => summary.value?.indicators?.[selected.value] || null)
 const overall = computed(() => summary.value?.overall || {})
 const clients = computed(() => summary.value?.clients || { total: 0 })
+// 趨勢每 10 分鐘才記一筆；「最近變化」後面接上現在的數字，
+// 左邊的數字一變這裡就跟著有一筆，不用等下一次記錄
+const liveHistory = computed(() => {
+  if (!summary.value || !history.value.length) return history.value
+  const c = clients.value, o = overall.value
+  return [...history.value, {
+    at: new Date().toISOString(),
+    client_total: c.total || 0, client_fail: c.fail || 0, client_pending: c.pending || 0,
+    device_total: o.total_count || 0, device_fail: o.fail_count || 0, device_pending: o.pending_count || 0,
+  }]
+})
 const scope = computed(() => summary.value?.devices || { in_scope: 0, not_in_scope: 0 })
 
 // 每個項目怎麼判，一句話（讓使用者知道不需要自己設期望）
 const RULES = {
   ping: '現在 Ping 得到就通過。',
-  version: '每個型號設一條標準版本（含修補版號），由 AI 判定，完全吻合才通過。',
+  version: '每個型號設一條標準版本（含補丁），由 AI 判定，完全吻合才通過。',
   uplink: '',  // 核對清單自己有說明，不重複
-  transceiver: '用每顆模組自己的告警門檻判定；有模組沒有門檻就列為待處理。介面沒有連上的模組不判收發光。',
+  transceiver: '用每顆模組自己的告警門檻判定；有模組沒有門檻就列為待確認。介面沒有連上的模組不判收發光。',
   power: '設備回報的電源全部正常、而且正常的數量沒有比第一次撈到時少就通過。空槽不算。',
   fan: '設備回報的風扇全部正常、而且正常的數量沒有比第一次撈到時少就通過。',
   error_count: '和基準比，錯誤計數有增加就不通過。基準是這台設備第一次撈到時的計數，按「重新起算」後改成當下的計數。',
@@ -441,7 +472,7 @@ const RULES = {
 const ruleOf = (key) => RULES[key] || ''
 const emptyHint = (key) => ({
   version: '還沒設定版本標準',
-  uplink: '沒有需要核對 Uplink 的設備',
+  uplink: '沒有需要核對 UPLINK 的設備',
 }[key] || '沒有驗收項目')
 
 // 還沒完成的設定：點了直接開對應的畫面
@@ -459,170 +490,68 @@ async function moveOut(deviceIds) {
   await fetchSummary()
 }
 
-const problemsOf = (check) => check.fail_count + check.pending_count
+const rateOf = (check) => Math.floor((check.pass_count / check.total_count) * 100)
 
 // 點了就捲到下面的明細
+
+
+// 從提醒點到 UPLINK 時要停在哪一頁
+const uplinkShow = ref(null)
 function open(key) {
   select(key)
   detailsPanel.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
 }
 
-// 一場歲修照順序要做的事；每一步列出還差什麼，點了直接到該做的地方
-const steps = computed(() => {
-  const setup = summary.value?.setup
-  if (!setup) return []
-  const inScope = scope.value.in_scope
-  const toInventory = () => { router?.push('/inventory') }
+// 一個專案照順序要做的事；每一步列出還差什麼，點了直接到該做的地方
+// 圓環的顏色：通過青綠、待確認琥珀、不通過紅
+const RING = { ok: 'var(--ok)', warn: 'var(--warn)', bad: 'var(--bad)' }
+const RING_TEXT = { success: 'var(--ok-text)', pending: 'var(--warn-text)', waiting: 'var(--warn-text)', error: 'var(--bad-text)', none: 'var(--ink)' }
 
-  const devices = []
-  if (!inScope) {
-    devices.push({ key: 'devices', text: '到「設備」加入 IP 並撈取', action: toInventory })
-  } else if (setup.gateways === 0) {
-    devices.push({
-      key: 'gateways',
-      text: '還沒有閘道：到「設備」把閘道的 IP 填進「閘道 IP 清單」，不然客戶端會沒有 IP',
-      action: toInventory,
-    })
-  } else if (setup.links.unmarked_gateways?.length) {
-    devices.push({
-      key: 'gateway-pair',
-      text: `${setup.links.unmarked_gateways.join('、')} 和現有的閘道是一對，請把它也加進「閘道 IP 清單」`,
-      action: toInventory,
-    })
-  } else if (setup.gateways === 1 && inScope > 1) {
-    devices.push({
-      key: 'gateway-pair',
-      text: '閘道只有 1 台：是一對時兩台都要填（閘道也汰換時，新舊四台都要）',
-      action: toInventory,
-    })
-  }
-
-  const version = []
-  const missing = setup.version.models_without_standard
-  if (missing.length) {
-    version.push({
-      key: 'version',
-      text: `${missing.length} 個型號還沒設定`,
-      action: () => { showStandards.value = true },
-    })
-  }
-
-  const uplink = []
-  if (setup.links.changed) {
-    uplink.push({
-      key: 'uplink-changed',
-      text: `${setup.links.changed} 台跟你核對時不一樣，請重新核對`,
-      action: () => open('uplink'),
-    })
-  }
-  if (setup.links.rejected) {
-    uplink.push({
-      key: 'uplink-rejected',
-      text: `${setup.links.rejected} 台的 Uplink 你判定不通過`,
-      action: () => open('uplink'),
-    })
-  }
-  // 可疑的也在等你核對的那幾台裡：寫成一句，不要像是兩批
-  if (setup.links.to_confirm) {
-    uplink.push({
-      key: 'links',
-      text: `${setup.links.to_confirm} 台等你核對`
-        + (setup.links.suspect ? `（其中 ${setup.links.suspect} 台可疑）` : ''),
-      action: () => open('uplink'),
-    })
-  } else if (setup.links.suspect) {
-    uplink.push({
-      key: 'uplink-suspect',
-      text: `${setup.links.suspect} 台的 Uplink 被標成可疑`,
-      action: () => open('uplink'),
-    })
-  }
-  if (setup.gateways !== 0 && setup.links.no_upstream) {
-    uplink.push({
-      key: 'upstream',
-      text: `${setup.links.no_upstream} 台設備沒有看到 Uplink`,
-      action: () => open('uplink'),
-    })
-  }
-
-  // Uplink 的待處理已經列在上一步，這裡不重複算
-  const results = []
-  const others = checks.value.filter(([key]) => key !== 'uplink')
-  const failed = others.reduce((n, [, c]) => n + c.fail_count, 0)
-  const pending = others.reduce((n, [, c]) => n + c.pending_count, 0)
-  if (failed || pending) {
-    const first = others.find(([, c]) => c.fail_count) || others.find(([, c]) => c.pending_count)
-    const parts = [failed ? `${failed} 項不通過` : '', pending ? `${pending} 項待處理` : ''].filter(Boolean)
-    results.push({ key: 'results', text: `Uplink 以外：${parts.join('、')}`, action: () => open(first[0]) })
-  }
-  if (clients.value.fail || clients.value.pending) {
-    const parts = [
-      clients.value.fail ? `${clients.value.fail} 個不通過` : '',
-      clients.value.pending ? `${clients.value.pending} 個待確認` : '',
-    ].filter(Boolean)
-    results.push({
-      key: 'client-results',
-      text: `客戶端：${parts.join('、')}`,
-      action: () => { router?.push('/clients') },
-    })
-  }
-
-  const step = (key, title, todos, summaryText) => ({
-    key, title, todos, summary: summaryText,
-    // 還沒有設備時，後面的步驟都還不能做
-    done: !todos.length && (key === 'devices' || inScope > 0),
-  })
-  const list = [
-    step('devices', '加入設備並撈取', devices, `${inScope} 台列入驗收`),
-    step('version', '設定版本標準', version, '每個型號都設定了'),
-    step('uplink', '核對 Uplink', uplink, '都核對過了'),
-    step('results', '處理不通過的項目', results, '沒有不通過的項目'),
-  ]
-  for (const item of list) {
-    if (!item.done && !item.todos.length) {
-      item.todos = [{ key: `${item.key}-wait`, text: '先完成前面的步驟', action: null }]
-    }
-  }
-  return list
-})
-const currentStep = computed(() => steps.value.find((s) => !s.done)?.key || '')
-
-const RATE_COLORS = {
-  success: 'text-emerald-400', error: 'text-red-400',
-  pending: 'text-amber-300', waiting: 'text-sky-300', 'no-data': 'text-slate-500',
-}
-const CARD_CLASSES = {
-  success: 'bg-emerald-500/5 border-emerald-500/25 hover:border-emerald-400/50',
-  error: 'bg-red-500/10 border-red-500/35 hover:border-red-400/60',
-  pending: 'bg-amber-500/5 border-amber-500/25 hover:border-amber-400/50',
-  'no-data': 'bg-slate-800/50 border-slate-700/40 hover:border-slate-500/50',
-}
-const rateColor = (status) => RATE_COLORS[status] || RATE_COLORS['no-data']
-// 有問題或還沒有資料的項目 / 全部通過的項目
-const troubled = computed(() => checks.value.filter(([, c]) => problemsOf(c) || !c.total_count))
-const fine = computed(() => checks.value.filter(([, c]) => !problemsOf(c) && c.total_count))
-const cardClass = (status) => CARD_CLASSES[status] || CARD_CLASSES['no-data']
-const share = (part, total) => (total ? `${(part / total) * 100}%` : '0%')
+const holdHeight = ref(0)
+const seenDetails = new Map()
 
 async function fetchDetails() {
   if (!maintenanceId.value || !selected.value) return
   const key = selected.value
+  const id = maintenanceId.value
+  // 中途換了項目或換了專案：這個回應不要了
+  const current = () => key === selected.value && id === maintenanceId.value
   try {
     const { data } = await api.get(
-      `/dashboard/maintenance/${maintenanceId.value}/indicator/${key}/details`,
+      `/dashboard/maintenance/${id}/indicator/${key}/details`,
     )
-    if (key === selected.value) details.value = data.failures ? data : null
+    if (current()) {
+      details.value = data.failures ? data : null
+      if (details.value) seenDetails.set(`${id}/${key}`, details.value)
+      // UPLINK 的內容是它自己載的：等它載完才放開高度
+      if (key !== 'uplink') holdHeight.value = 0
+    }
   } catch (e) {
-    if (key === selected.value) actionError.value = e?.response?.data?.detail || '明細沒有載入成功'
+    if (current()) { actionError.value = e?.response?.data?.detail || '明細沒有載入成功'; holdHeight.value = 0 }
+  }
+}
+
+async function fetchHistory() {
+  if (!maintenanceId.value) return
+  const id = maintenanceId.value
+  const hours = rangeHours.value
+  try {
+    const { data } = await api.get(`/dashboard/maintenance/${id}/history`, { params: { hours } })
+    if (id !== maintenanceId.value || hours !== rangeHours.value) return
+    history.value = data?.points || []
+    historyInterval.value = data?.interval_seconds || 600
+  } catch {
+    // 趨勢圖只是輔助：載不到就維持原樣，不擋其他內容
   }
 }
 
 async function fetchSummary() {
   if (!maintenanceId.value) return
   const id = maintenanceId.value
+  fetchHistory()
   try {
     const { data } = await api.get(`/dashboard/maintenance/${id}/summary`)
-    if (id !== maintenanceId.value) return // 中途切換了歲修
+    if (id !== maintenanceId.value) return // 中途切換了專案
     summary.value = data
     tick.value += 1
     fetchError.value = ''
@@ -633,6 +562,8 @@ async function fetchSummary() {
       selected.value = asked
       details.value = null
       openItem.value = null
+      uplinkShow.value = route.query.show ? { tab: route.query.show } : null
+      detailTab.value = route.query.show || ''
       router?.replace?.({ query: {} })
       // 明細那一塊要等選好項目才畫出來
       nextTick(() => detailsPanel.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
@@ -698,14 +629,21 @@ async function toggleRaw(item) {
 watch(() => route?.query?.check, (key) => {
   if (!key || !summary.value?.indicators?.[key]) return
   open(key)
+  uplinkShow.value = route.query.show ? { tab: route.query.show } : null
+  detailTab.value = route.query.show || ''
   router?.replace?.({ query: {} })
 })
 
 function select(key) {
   if (batching.value) return  // 批次進行中換項目，剩下的會送到別的項目去
+  // 換項目時明細區先維持原本的高度、看過的先顯示上次的內容：
+  // 不然它會先縮成一行「載入中」再撐開，整頁跟著跳一下
+  holdHeight.value = detailsPanel.value?.offsetHeight || 0
   selected.value = key
-  details.value = null
+  details.value = seenDetails.get(`${maintenanceId.value}/${key}`) || null
   openItem.value = null
+  uplinkShow.value = null
+  detailTab.value = ''
   fetchDetails()
 }
 
@@ -725,7 +663,7 @@ async function rebaseErrors(deviceIds) {
 // 原因不整句照寫：拆成一項一個標籤，出問題的介面放最前面，補充的數字縮小
 const PORT = /^(\d*[A-Za-z][A-Za-z-]*\d+(?:[/:.]\d+)*)[：\s]\s*(.+)$/
 function why(item) {
-  let text = item.reason || ''
+  let text = item.reason || item.detail || ''
   let lead = ''
   let tail = ''
   const since = text.match(/^(.*增加)：(.*)$/)
@@ -750,11 +688,10 @@ function why(item) {
 }
 
 // 版本這一項裡，原因是「和標準比對的結果」的列（不是沒撈到資料的）
-const isVersionVerdict = (item) => /標準 /.test(item.reason || '')
+const isVersionVerdict = (item) => /標準 /.test(item.reason || item.detail || '')
 const versionUnsure = computed(() => (details.value?.failures || []).filter(
-  (item) => !item.ignored && (item.reason || '').startsWith('需人工確認'),
+  (item) => !item.ignored && (item.reason || '').startsWith('待確認'),
 ))
-const skippable = computed(() => (details.value?.failures || []).filter((item) => !item.ignored))
 
 /** 人工判定版本：同型號、同版本的設備一起適用，所以一題只送一次也可以，逐台送最單純。 */
 async function judgeVersions(items, verdict) {
@@ -777,49 +714,93 @@ async function judgeVersions(items, verdict) {
 }
 
 
-async function ignoreAll() {
+const picked = ref(new Set())
+const pickedItems = computed(
+  () => (details.value?.failures || []).filter((item) => picked.value.has(item.device_id)),
+)
+// 明細的分頁：不通過 / 待確認 / 已通過 / 已略過 / 全部
+const detailTab = ref('')
+const allItems = computed(() => [...(details.value?.failures || []), ...(details.value?.passed || [])])
+const inTab = {
+  pending: (i) => !i.ignored && i.state !== 'fail' && i.state !== 'pass',
+  fail: (i) => !i.ignored && i.state === 'fail',
+  passed: (i) => i.state === 'pass',
+  skipped: (i) => !!i.ignored,
+  all: () => true,
+}
+const detailTabs = computed(() => {
+  const count = (key) => allItems.value.filter(inTab[key]).length
+  return [
+    { key: 'pending', label: '待確認', count: count('pending') },
+    // 沒有的時候不佔位置；正在看那一頁時留著
+    ...(count('fail') || detailTab.value === 'fail' ? [{ key: 'fail', label: '不通過', count: count('fail') }] : []),
+    { key: 'passed', label: '已通過', count: count('passed') },
+    ...(count('skipped') || detailTab.value === 'skipped' ? [{ key: 'skipped', label: '已略過', count: count('skipped') }] : []),
+    { key: 'all', label: '全部', count: allItems.value.length },
+  ]
+})
+// 沒有特別選：先看不通過，沒有就看待確認，都沒有才是已通過
+const shownTab = computed(() => {
+  const has = (key) => detailTabs.value.some((t) => t.key === key && t.count)
+  if (detailTab.value && detailTabs.value.some((t) => t.key === detailTab.value)) return detailTab.value
+  return has('fail') ? 'fail' : has('pending') ? 'pending' : 'passed'
+})
+// 每個項目的明細都能搜設備（名稱或 IP），和 UPLINK 那一頁一樣
+const detailSearch = ref('')
+const rows = computed(() => {
+  const term = detailSearch.value.trim().toLowerCase()
+  return allItems.value.filter(inTab[shownTab.value]).filter((item) => !term
+    || [item.device, item.ip].some((text) => (text || '').toLowerCase().includes(term)))
+})
+// 略過只對沒通過的有意義
+const pickable = computed(() => rows.value.filter((i) => i.state !== 'pass'))
+// 這一頁沒有可以略過的（例如都是通過的）：整欄勾選框不出現
+const showPick = computed(() => canWrite.value && pickable.value.length > 0)
+function pick(item, on) {
+  const next = new Set(picked.value)
+  if (on) next.add(item.device_id)
+  else next.delete(item.device_id)
+  picked.value = next
+}
+function pickAll(on) {
+  picked.value = new Set(on ? pickable.value.map((item) => item.device_id) : [])
+}
+watch([selected, maintenanceId, detailTab], () => { picked.value = new Set() })
+watch([selected, maintenanceId], () => { detailSearch.value = '' })
+
+/** 勾選的設備一起略過 / 取消略過：只問一次。 */
+async function setPickedIgnored(ignored) {
   if (batching.value) return
-  batching.value = true  // 先擋住：連點兩下會送兩輪，第二輪把剛略過的又切回來
+  batching.value = true  // 先擋住：連點兩下會送兩輪，第二輪把剛改的又切回來
   const key = selected.value
+  // 留在這一頁：這一頁清空了也不自動跳走，選取才留得住
+  const keep = new Set(picked.value)
+  if (!detailTab.value) {
+    detailTab.value = shownTab.value
+    await nextTick()
+  }
   try {
-    // 用最新的清單：別人剛略過的那幾台不要被這次切回來
+    picked.value = keep
+    // 用最新的清單：別人剛改過的那幾台不要被這次切回去
     await fetchDetails()
-    const items = skippable.value
+    const items = pickedItems.value.filter((item) => !!item.ignored !== ignored)
     if (!items.length) return
     const title = selectedCheck.value?.title || ''
-    if (!window.confirm(
-      `列出的 ${items.length} 台設備的「${title}」都略過？略過後算通過，不再提醒。`,
+    if (ignored && !window.confirm(
+      `所選 ${items.length} 台設備的「${title}」都略過？略過後算通過，不再提醒。`,
     )) return
     for (const item of items) {
       await api.put(
         `/dashboard/maintenance/${maintenanceId.value}/device/${item.device_id}/toggle-ignore/${key}`,
       )
     }
+    // 略過後選取先留著：按錯了旁邊的「取消略過」馬上改得回來
+    if (!ignored) picked.value = new Set()
     actionError.value = ''
   } catch (e) {
     actionError.value = e.response?.data?.detail || '無法變更'
   } finally {
     batching.value = false
-  }
-  await fetchSummary()
-}
-
-async function toggleIgnore(item, event) {
-  const title = selectedCheck.value?.title || ''
-  if (!item.ignored && !window.confirm(
-    `略過後，${item.device} 的「${title}」會算通過，不再提醒。確定要略過嗎？`,
-  )) {
-    if (event?.target) event.target.checked = item.ignored // 取消了：勾選框還原
-    return
-  }
-  try {
-    await api.put(
-      `/dashboard/maintenance/${maintenanceId.value}/device/${item.device_id}/toggle-ignore/${selected.value}`,
-    )
-    actionError.value = ''
-  } catch (e) {
-    actionError.value = e.response?.data?.detail || '無法變更'
-    if (event?.target) event.target.checked = item.ignored // 沒改成：勾選框還原
   }
   await fetchSummary()
 }
@@ -882,7 +863,9 @@ function startPolling() {
 
 const closeExportMenu = () => { showExportMenu.value = false }
 
+watch(rangeHours, fetchHistory)
 watch(maintenanceId, () => {
+  history.value = []
   actionError.value = ''
   summary.value = null
   details.value = null
@@ -911,29 +894,78 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.panel {
-  @apply bg-slate-900 rounded-lg border border-slate-800 px-5 py-4;
+/* 每個項目一張小卡：名稱 → 圓環（通過率）和幾台過、幾台不過。選中的用操作色框起來 */
+.checks { @apply grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7; gap: 12px; }
+.check {
+  @apply relative grid items-center text-left px-4 pt-3 pb-3.5 rounded-xl border border-slate-700 bg-slate-900 whitespace-normal;
+  grid-template-columns: auto 1fr; column-gap: 12px; row-gap: 10px;
+  transition: border-color 0.15s, background-color 0.15s, transform 0.15s;
 }
+.check:hover { @apply bg-slate-800 border-slate-600; transform: translateY(-1px); }
+.check.on { @apply border-cyan-500; background: color-mix(in srgb, var(--action) 14%, var(--panel)); }
+/* 選中的那張往下指著它的明細 */
+/* 選中的那一刻：一個圓從中間擴散開來再淡掉（畫在卡片裡面，不超出圓角） */
+.check.on::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: radial-gradient(circle closest-side, color-mix(in srgb, var(--action) 55%, transparent) 97%, transparent) center / 0 0 no-repeat;
+  animation: check-ripple 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes check-ripple {
+  from { background-size: 0% 0%; opacity: 0.9; }
+  to { background-size: 320% 320%; opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .check.on::before { animation: none; opacity: 0; } }
+.check.on::after {
+  content: ''; position: absolute; left: 50%; bottom: -6px; width: 10px; height: 10px;
+  transform: translateX(-50%) rotate(45deg); border-bottom-right-radius: 3px;
+  @apply border-r border-b border-cyan-500;
+  background: color-mix(in srgb, var(--action) 14%, var(--panel));
+}
+/* 字：項目名稱是小標，通過數是主角（大、緊），分母和「通過」退到後面 */
+.check .name { @apply text-[15px] font-semibold text-slate-100 truncate; letter-spacing: 0.02em; grid-column: 1 / -1; }
+.check .main { display: contents; }
+.check .counts { @apply flex flex-col justify-center gap-0.5 text-[13px] leading-[18px] tabular-nums whitespace-nowrap min-w-0; }
+.check .counts b { @apply mr-1 font-semibold text-[15px]; }
+.check .counts .ok { color: var(--ok-text); }
+.check .counts .bad { color: var(--bad-text); }
+.check .counts .warn { color: var(--warn-text); }
+.check .counts .zero { @apply text-slate-500; }
+.check .none { @apply text-xs text-slate-500; grid-column: 1 / -1; }
+.panel-title :deep(svg) { vertical-align: middle; }
+.panel {
+  @apply bg-slate-900 rounded-2xl border border-slate-700;
+  padding: 18px;
+}
+/* 圓環右邊那一欄：走勢線在上、變化紀錄在下 */
+.side { @apply flex-1 min-w-0 self-stretch pl-6 border-l border-slate-700; }
+.side-head { @apply mb-1 text-xs text-slate-500; }
+/* 兩欄並排但還不夠寬時（和手機）：先讓出位置給圓環和數字 */
+@media (max-width: 640px), (min-width: 1024px) and (max-width: 1379px) { .side { display: none; } }
+.panel-title .age { @apply ml-3 text-xs font-normal text-slate-500; }
+.legend { @apply shrink-0 flex flex-col gap-2.5 text-[15px]; }
+.legend > span { @apply flex flex-wrap items-baseline; }
+.legend .ico { @apply mr-1.5 self-center; }
+.legend b { @apply mr-2 tabular-nums font-semibold text-xl leading-6; }
 .panel-title {
-  @apply text-[15px] font-semibold text-slate-100;
+  @apply text-base font-semibold text-slate-100;
 }
 .dash-btn {
-  @apply px-3 py-1.5 text-xs rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed;
+  @apply px-3.5 py-[5px] text-[13px] leading-5 rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed;
 }
 .dash-overlay {
   @apply fixed inset-0 bg-black/60 flex items-start justify-center z-50 p-4 pt-16;
 }
 .dash-dialog {
-  @apply bg-slate-800/95 rounded-2xl border border-slate-600/40 w-full shadow-2xl;
+  @apply bg-slate-900 rounded-2xl border border-slate-700 w-full shadow-lg;
 }
 .dash-dialog-head {
   @apply flex justify-between items-center px-5 py-4 border-b border-slate-700;
 }
-/* 原因標籤：紅＝不通過、黃＝待處理；介面名稱最醒目，補充數字最小 */
+/* 原因標籤：紅＝不通過、黃＝待確認；介面名稱最醒目，補充數字最小 */
 .why { @apply inline-block mr-1.5 my-0.5 px-1.5 py-px rounded border text-xs; }
 .why.bad { @apply text-red-200 border-red-500/40 bg-red-500/10; }
 .why.warn { @apply text-amber-200 border-amber-500/30 bg-amber-500/5; }
 .why.quiet { @apply text-slate-400 border-slate-700; }
 .why b { @apply mr-1.5 font-mono font-semibold text-slate-50; }
-.why small { @apply ml-1.5 text-[11px] text-slate-400; }
+.why small { @apply ml-1.5 text-[12px] text-slate-400; }
 </style>

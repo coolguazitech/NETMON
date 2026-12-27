@@ -1,10 +1,11 @@
 <!-- 客戶端快照：每次撈取是一欄，最需要注意的客戶端排最前。
-     比的是「第一次」和「現在」。嚴重程度：Ping 不通 > 最新無資料 / 消失 >
-     這次沒看到（等下一次）> 有變化 > 正常；略過的排最後。 -->
+     比的是「第一次 Ping 通那時」和「現在」。Ping 得到：指標一樣是通過、不一樣是待確認；
+     Ping 不到：以前通過是不通過、從來沒通是待確認。位置只標示，不參與判定。
+     排序：有人關注 > 有備註 > 其他；略過的排最後，照常監控。 -->
 <template>
-  <div class="px-3 py-3">
+  <div class="px-3 py-3 page" :class="{ 'with-drawer': openRow }">
     <div class="flex flex-wrap items-center gap-3 mb-3">
-      <h1 class="text-lg font-semibold text-slate-100">客戶端比對</h1>
+      <h1 class="text-lg font-semibold text-slate-100">客戶端</h1>
       <span class="text-xs text-slate-500" data-test="snapshot-info">{{ snapshotInfo }}</span>
       <MockPhase />
       <div class="ml-auto flex items-center gap-2">
@@ -38,8 +39,8 @@
       <button
         v-for="f in filters"
         :key="f.key"
-        class="chip"
-        :class="[{ on: filter === f.key }, f.tone]"
+        class="filter-chip"
+        :class="[{ on: filter === f.key, zero: !f.count }, f.tone]"
         :data-test="`filter-${f.key || 'all'}`"
         @click="setFilter(f.key)"
       >{{ f.label }} <b>{{ f.count }}</b></button>
@@ -49,35 +50,35 @@
     </div>
 
     <!-- 圖例 -->
-    <div v-if="showLegend" class="flex flex-wrap items-center gap-x-4 gap-y-1 mb-2 text-[11px] text-slate-400" data-test="legend">
-      <span><i class="dot ok" /> Ping 通</span>
-      <span><i class="dot fail" /> Ping 不通</span>
-      <span><i class="dot none" /> 沒有 Ping 結果</span>
-      <span><span class="ind ok">指標</span> 和第一次一樣</span>
+    <div v-if="showLegend" class="flex flex-wrap items-center gap-x-4 gap-y-1 mb-2 text-[12px] text-slate-400" data-test="legend">
+      <span><i class="dot ping-light ok" /> Ping 通</span>
+      <span><i class="dot ping-light fail" /> Ping 不通</span>
+      <span><i class="dot ping-light none" /> 沒有 Ping 結果</span>
+      <span>沒列出來的指標＝和第一次一樣</span>
       <span><span class="ind changed">指標</span> 和第一次不一樣</span>
       <span><span class="ind lost">指標</span> 以前有、最新一次沒有</span>
       <span><span class="ind pending">指標</span> 這次沒撈到，等下一次</span>
-      <span><span class="ind na">指標</span> 看不到它接在哪裡，無法核對</span>
       <span><span class="ind flapped">指標</span> 中途變過、已恢復（通過）</span>
       <span><span class="flag warn">IP</span> 這個 IP 被別的 MAC 拿去用</span>
-      <span><span class="flag info">?</span> 位置不確定</span>
+      <span><span class="flag unsure">?</span> 位置不確定</span>
       <span><span class="flag quiet">⇄</span> 換了交換器或介面（不影響驗收）</span>
     </div>
 
     <div v-if="error" class="banner error" data-test="error">{{ error }}</div>
     <div v-if="picked.size" class="picked-bar" data-test="picked-bar">
       <span>已選 {{ picked.size }} 個</span>
-      <button class="btn-quiet" :disabled="skipping" data-test="skip-picked" @click="setPickedIgnored(true)">略過所選</button>
-      <button class="btn-quiet" :disabled="skipping" data-test="unskip-picked" @click="setPickedIgnored(false)">取消略過</button>
+      <button class="btn-quiet" :disabled="skipping" title="接受現在這個樣子：算通過。之後再變要再確認一次" data-test="accept-picked" @click="setPickedAccepted(true)">通過</button>
+      <button class="btn-quiet" :disabled="skipping" title="只是排到最後面：照常監控、照常驗收" data-test="skip-picked" @click="setPickedIgnored(true)">略過</button>
+      <button class="btn-quiet" :disabled="skipping" title="取消人工通過和略過，回到系統自己的判定" data-test="restore-picked" @click="setPickedAccepted(false)">復原</button>
       <button class="btn-quiet ml-auto" data-test="clear-picked" @click="picked = new Set()">取消選取</button>
     </div>
-    <div v-if="!maintenanceId" class="banner">請先選擇歲修。</div>
+    <div v-if="!maintenanceId" class="banner">請先選擇專案。</div>
     <div v-else-if="loaded && !total && !search && !filter" class="banner" data-test="empty">
       還沒有客戶端。加入設備並撈取後，MAC 表裡看到的客戶端會自動出現在這裡。
     </div>
 
     <div v-else-if="loaded" class="table-wrap">
-      <table class="list">
+      <table class="tbl list">
         <thead>
           <tr>
             <th v-if="canWrite" class="w-8">
@@ -91,15 +92,20 @@
             </th>
             <th class="w-28">狀態</th>
             <th>MAC / IP</th>
-            <th>指標</th>
-            <th>位置</th>
-            <th>
+            <th title="只列出和第一次不一樣的指標；空白就是都一樣">不一樣的指標</th>
+            <th class="hide-open">位置</th>
+            <th class="hide-open">
               Ping
               <span v-if="times.length > 1" class="font-normal text-slate-500">
                 第一次有結果 → 現在
               </span>
             </th>
-            <th class="w-14 text-right">備註</th>
+            <th class="w-12 text-center hide-open" title="幾個人在關注（越多人關注、備註越多的排越前面）" aria-label="關注">
+              <svg class="inline" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.500 8S4 3.500 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8Z"/><circle cx="8" cy="8" r="2"/></svg>
+            </th>
+            <th class="w-12 text-center hide-open" title="幾則備註" aria-label="備註">
+              <svg class="inline" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.500 3.500h11v7.500H7l-3 2.500v-2.500H2.500Z"/></svg>
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -108,6 +114,7 @@
               class="row"
               :class="[row.status, { open: openId === row.client_id, ignored: row.ignored }]"
               :data-test="`row-${row.mac_address}`"
+              :data-row="row.client_id"
               @click="toggle(row)"
             >
               <td v-if="canWrite" @click.stop>
@@ -119,14 +126,12 @@
                 />
               </td>
               <td>
-                <span v-if="row.ignored" class="status ignored" :data-test="`status-${row.mac_address}`">已略過</span>
-                <span v-else-if="wasDown(row)" class="status was-down" title="一開始 Ping 就不通，不算歲修造成的，驗收上算通過" :data-test="`status-${row.mac_address}`">{{ downLabel(row) }}</span>
-                <span v-else class="status" :class="row.status" :title="statusTitle(row)" :data-test="`status-${row.mac_address}`">{{ statusText(row) }}</span>
+                <span class="tag status" :class="row.status" :title="statusTitle(row)" :data-test="`status-${row.mac_address}`">{{ STATUS[row.status] }}<small v-if="statusNote(row)">{{ statusNote(row) }}</small></span>
+                <span v-if="row.ignored" class="tag ml-1.5" title="已略過：只是排到後面，照常監控、照常驗收" :data-test="`skipped-${row.mac_address}`">略過</span>
               </td>
               <td>
                 <span class="font-mono text-slate-100">{{ row.mac_address }}</span>
-                <span v-if="row.new" class="tag-new" title="歲修開始後才第一次出現；不影響通過率">新出現</span>
-                <span class="ml-2 text-xs" :class="row.ip_address ? 'text-slate-400' : 'text-slate-600'">
+                <span class="ml-2 text-xs" :class="row.ip_address ? 'text-slate-400' : 'text-slate-500'">
                   <span
                     :class="row.ip_taken_by ? 'flag warn' : ''"
                     :title="ipTitle(row)"
@@ -145,106 +150,180 @@
                   :data-test="`ind-${row.mac_address}-${k.label}`"
                 >{{ k.short }}</span>
               </td>
-              <td class="text-xs text-slate-500 whitespace-nowrap" :data-test="`place-${row.mac_address}`">
+              <td class="text-xs text-slate-500 whitespace-nowrap hide-open" :data-test="`place-${row.mac_address}`">
                 <template v-if="row.switch_hostname">
                   <span :title="`${row.switch_hostname} ${row.interface_name || ''}`">{{ midEllipsis(row.switch_hostname, 24) }} {{ row.interface_name }}</span>
                 </template>
                 <template v-else>—</template>
-                <span v-if="row.uncertain" class="flag info ml-1" title="同時出現在不只一個介面，位置不確定（速率、雙工、ACL 無法核對）" :data-test="`uncertain-${row.mac_address}`">?</span>
+                <span v-if="row.uncertain" class="flag unsure ml-1" title="同時出現在不只一個介面，位置不確定（速率、雙工、ACL 無法核對）" :data-test="`uncertain-${row.mac_address}`">?</span>
                 <span v-if="row.moved" class="flag quiet ml-1" title="換了交換器或介面（不影響驗收）" :data-test="`moved-${row.mac_address}`">⇄</span>
               </td>
-              <td>
+              <td class="hide-open">
                 <div class="flex items-center gap-2">
-                <div class="ping-words text-xs whitespace-nowrap" :data-test="`ping-${row.mac_address}`">
-                  <template v-if="row.pings.length > 1">
-                    <span :class="PING_TONE[firstPing(row)]">{{ PING_WORD[firstPing(row)] }}</span>
-                    <span class="text-slate-600"> → </span>
-                  </template>
-                  <!-- 「現在」用目前的 Ping 結果：最後一次快照之後還會持續 Ping -->
-                  <span :class="PING_TONE[nowPing(row)]">{{ PING_WORD[nowPing(row)] }}</span>
-                </div>
                 <!-- 超過兩次快照時，中間每一次的結果 -->
                 <div v-if="row.pings.length > 2" class="strip">
                   <i
                     v-for="(p, i) in row.pings"
                     :key="i"
-                    class="dot"
+                    class="dot ping-light"
                     :class="p"
                     :title="`${fullTime(times[i])}　${PING[p]}`"
                   />
                 </div>
+                <div class="ping-words text-xs whitespace-nowrap" :data-test="`ping-${row.mac_address}`">
+                  <template v-if="row.pings.length > 1">
+                    <span :class="PING_TONE[firstPing(row)]">{{ PING_WORD[firstPing(row)] }}</span>
+                    <span class="text-slate-500"> → </span>
+                  </template>
+                  <!-- 「現在」用目前的 Ping 結果：最後一次快照之後還會持續 Ping -->
+                  <span :class="PING_TONE[nowPing(row)]">{{ PING_WORD[nowPing(row)] }}</span>
+                </div>
                 </div>
               </td>
-              <td class="text-right text-slate-400">{{ row.note_count || '' }}</td>
+              <td class="heat hide-open" :class="{ mine: row.watching }" :title="row.watching ? '你在關注' : ''" :data-test="`heat-${row.mac_address}`">{{ row.watchers || '' }}</td>
+              <td class="heat hide-open" :data-test="`notes-${row.mac_address}`">{{ row.note_count || '' }}</td>
             </tr>
 
           </template>
-          <tr v-if="!items.length">
-            <td :colspan="canWrite ? 7 : 6" class="text-center text-slate-500 py-6">沒有符合條件的客戶端</td>
+          <tr v-if="!items.length" class="flat">
+            <td :colspan="canWrite ? 8 : 7" class="text-center text-slate-500 py-6">沒有符合條件的客戶端</td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <!-- 詳細資料開在右邊：清單留在原位，不用上下捲 -->
-    <aside v-if="openRow" class="drawer" data-test="drawer" @click.stop>
-      <div class="drawer-head">
-        <span v-if="openRow.ignored" class="status ignored">已略過</span>
-        <span v-else-if="wasDown(openRow)" class="status was-down">{{ downLabel(openRow) }}</span>
-        <span v-else class="status" :class="openRow.status">{{ statusText(openRow) }}</span>
+    <!-- 詳細資料開在右邊：清單縮到左邊繼續看得到，↑ ↓ 可以直接換上一個 / 下一個 -->
+    <Transition name="drawer">
+    <aside v-if="openRow" class="side-drawer client-drawer" data-test="drawer" @click.stop>
+      <header>
+        <span class="tag status" :class="openRow.status">{{ STATUS[openRow.status] }}<small v-if="statusNote(openRow)">{{ statusNote(openRow) }}</small></span>
+        <span v-if="openRow.ignored" class="tag">略過</span>
         <span class="font-mono text-slate-100">{{ openRow.mac_address }}</span>
-        <span class="text-xs text-slate-400">{{ openRow.ip_address || '沒有 IP' }}</span>
-        <button class="btn-quiet ml-auto" data-test="detail-close" @click="close">關閉</button>
-      </div>
-      <div class="drawer-body">
+        <span class="actions">
+          <button class="btn-mini" title="上一個（↑）" :disabled="!neighbour(-1)" data-test="detail-prev" @click="step(-1)">↑</button>
+          <button class="btn-mini" title="下一個（↓）" :disabled="!neighbour(1)" data-test="detail-next" @click="step(1)">↓</button>
+          <button class="btn-mini" title="關閉（Esc）" data-test="detail-close" @click="close">關閉 <kbd>Esc</kbd></button>
+        </span>
+      </header>
+      <div class="body">
         <!-- 清單被蓋住的兩欄（位置、需要注意）在這裡再寫一次 -->
-        <div class="mb-2 text-xs text-slate-300" data-test="drawer-summary">
-          <span v-if="openRow.switch_hostname" class="mr-3">{{ openRow.switch_hostname }} <span class="text-slate-500">{{ openRow.interface_name }}</span></span>
-          <span
-            v-for="k in indicators(openRow)"
-            :key="k.label"
-            class="ind"
-            :class="k.state"
-            :title="k.title"
-          >{{ k.short }}</span>
+        <!-- 先看基本資訊：是誰、接在哪、現在通不通 -->
+        <dl class="info-grid" data-test="client-basics">
+          <div><dt>MAC</dt><dd class="mono">{{ openRow.mac_address }}</dd></div>
+          <div><dt>IP</dt><dd class="mono">{{ openRow.ip_address || '沒有 IP' }}</dd></div>
+          <div :class="{ bad: nowPing(openRow) === 'fail' }"><dt>Ping</dt><dd>{{ PING_WORD[nowPing(openRow)] || '—' }}</dd></div>
+          <div>
+            <dt>交換器</dt>
+            <dd><DeviceName v-if="openRow.switch_hostname" :name="openRow.switch_hostname" :max="30" link /><template v-else>—</template></dd>
+          </div>
+          <div><dt>介面</dt><dd class="mono">{{ openRow.interface_name || '—' }}</dd></div>
+          <div><dt>快照</dt><dd>{{ detail?.columns?.length ?? '—' }} 次</dd></div>
+        </dl>
+        <!-- 這個客戶端能做的事放同一排：通過／略過／復原（負責人）和關注（每個人） -->
+        <div v-if="detail?.case_id" class="drawer-actions">
+          <template v-if="canWrite">
+          <button
+            v-if="detail.status !== 'ok'" class="act-btn" :disabled="skipping"
+            title="接受現在這個樣子：算通過。之後再變要再確認一次"
+            :data-test="`accept-${openRow.mac_address}`" @click.stop="setAccepted([openRow], true)"
+          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.500l3.200 3.200L13 4.800" /></svg>通過</button>
+          <button
+            v-if="!detail.ignored" class="act-btn" :disabled="skipping"
+            title="只是排到最後面：照常監控、照常驗收"
+            :data-test="`skip-${openRow.mac_address}`" @click.stop="setIgnored(openRow, true)"
+          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.500l5.500 4.500L3 12.500ZM12.500 3.500v9" /></svg>略過</button>
+          <button
+            v-if="detail.ignored || detail.accepted" class="act-btn" :disabled="skipping"
+            title="取消人工通過和略過，回到系統自己的判定"
+            :data-test="`restore-${openRow.mac_address}`" @click.stop="setAccepted([openRow], false)"
+          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.500h6.500a3.500 3.500 0 0 1 0 7H6M3 6.500l3-3M3 6.500l3 3" /></svg>復原</button>
+          </template>
+          <button
+            class="watch-btn" :class="{ on: detail.watching }" :disabled="following" data-test="watch"
+            :title="detail.watching ? '你正在關注這個客戶端，點一下取消' : '關注：表示這個由你來看，其他人看得到'"
+            :aria-pressed="detail.watching"
+            @click.stop="setWatching(!detail.watching)"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8Z" /><circle cx="8" cy="8" r="2" :fill="detail.watching ? 'currentColor' : 'none'" /></svg>
+            {{ detail.watching ? '關注中' : '關注' }}
+          </button>
+
         </div>
       <div v-if="!detail" class="text-sm text-slate-500 py-3">載入中…</div>
-      <div v-else data-test="detail">
+      <div v-else data-test="detail" :class="{ 'opacity-50': loadingDetail }">
         <div v-if="detail.ignored" class="note-line quiet" data-test="ignored-note">
-          這個客戶端已略過，不列入驗收。
+          已略過：只是排到最後面，照常監控、照常驗收。
         </div>
-        <div v-if="detail.missing" class="note-line bad">
-          連續兩次撈取都沒有任何設備看到這個 MAC（以前看得到）。
+        <div v-if="detail.accepted" class="note-line quiet" data-test="accepted-note">
+          {{ detail.accepted.by || '負責人' }} 按了通過{{ detail.accepted.at ? `（${fullTime(detail.accepted.at)}）` : '' }}：以當時的樣子為準，之後再變要再確認一次。
         </div>
-        <div v-else-if="detail.unseen" class="note-line info" data-test="unseen-note">
-          最新一次撈取沒有設備看到這個 MAC。可能只是它暫時沒有流量；下一次撈取還是沒有才算消失。
+        <div v-if="openRow.status !== 'ok'" class="note-line" :class="openRow.status === 'fail' ? 'bad' : 'warn'" data-test="status-note">
+          {{ statusTitle(openRow) }}。
         </div>
-        <div v-else-if="detail.outside" class="note-line bad" data-test="outside-note">
+        <div v-if="detail.missing" class="note-line quiet">
+          連續兩次撈取都沒有任何設備看到這個 MAC（以前看得到）。位置不影響驗收。
+        </div>
+        <div v-else-if="detail.unseen" class="note-line quiet" data-test="unseen-note">
+          最新一次撈取沒有設備看到這個 MAC。位置不影響驗收。
+        </div>
+        <div v-else-if="detail.outside" class="note-line quiet" data-test="outside-note">
           最新一次只在往上層的介面看得到它（{{ lastCandidates.join('、') }}）：它接的設備不在這批設備裡。
         </div>
-        <div v-else-if="detail.uncertain" class="note-line warn">
+        <div v-else-if="detail.uncertain" class="note-line quiet">
           最新一次同時出現在不只一個介面，系統不猜：{{ lastCandidates.join('、') }}
         </div>
         <div v-if="detail.ip_taken_by" class="note-line warn" data-test="ip-taken-note">
-          這個 IP 現在是 {{ detail.ip_taken_by }} 在用，可能是換了網卡。這個 MAC 仍然照「消失」判定；確認是同一台機器的話，可以把這一筆略過。
+          這個 IP 現在是 {{ detail.ip_taken_by }} 在用，可能是換了網卡。確認是同一台機器的話，可以對這一筆按「通過」。
         </div>
         <div v-if="detail.ip_changed" class="note-line quiet" data-test="ip-changed-note">
           IP 和第一次不一樣（依閘道的 ARP 表更新，不影響驗收）。
         </div>
-        <div v-if="detail.ping_was_down" class="note-line quiet">
-          {{ detail.new ? '歲修開始後才出現，而且一出現就 Ping 不通，所以不算歲修造成的。' : '第一次 Ping 就不通，所以現在不通不算歲修造成的。' }}
-        </div>
         <div v-if="detail.flapped?.length" class="note-line quiet" data-test="flapped-note">
           {{ detail.flapped.join('、') }}中途變過，現在已經和第一次一樣（通過）。
-        </div>
-        <div v-if="detail.new && !detail.ping_was_down" class="note-line quiet">
-          歲修開始後才第一次出現的客戶端。
         </div>
         <div v-if="!detail.columns.length" class="text-sm text-slate-500 py-2">
           這個客戶端還沒有快照（下一次撈取後就會有）。
         </div>
 
-        <div v-else ref="snapsWrap" class="snaps-wrap">
+        <template v-else>
+        <!-- 先回答「跟維修前比，現在哪裡不一樣」：一列一個指標，不一樣的那一列標起來 -->
+        <table class="compare" data-test="compare">
+          <thead>
+            <tr>
+              <th></th>
+              <th>{{ detail.new ? '第一次看到' : '維修前' }}<span class="sub">{{ fullTime(detail.columns[0].time) }}</span></th>
+              <th class="now">現在<span class="sub">{{ fullTime(detail.columns[detail.columns.length - 1].time) }}</span></th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in compareRows" :key="r.key" :class="r.tone" :data-test="`compare-${r.key}`">
+              <th>{{ r.label }}</th>
+              <td :class="r.beforeTone && `val-${r.beforeTone}`">{{ r.before }}</td>
+              <td class="now" :class="r.nowTone && `val-${r.nowTone}`">{{ r.now }}</td>
+              <!-- 這一項的結論（圖示）：一樣、不一樣、只是換了位置 -->
+              <td class="mark" :title="MARK_TITLE[r.tone || 'same']"><i class="ico" :class="MARK[r.tone || 'same']"></i></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <!-- 什麼時候變的 -->
+        <div class="drawer-title">變化紀錄</div>
+        <p v-if="!events.length" class="text-xs text-slate-500" data-test="no-events">從第一次快照到現在沒有變化。</p>
+        <ol v-else class="events" data-test="events">
+          <li v-for="(e, i) in events" :key="i" :class="e.tone">
+            <span class="when">{{ fullTime(e.time) }}</span>
+            <span class="tag what" :class="{ bad: e.tone === 'bad', ok: e.tone === 'good' }">{{ e.label }}</span>
+            <span class="from">{{ e.from }}</span>
+            <span class="arrow">→</span>
+            <span class="to">{{ e.to }}</span>
+          </li>
+        </ol>
+
+        <button class="btn-mini mt-3" data-test="all-snaps-toggle" @click="toggleSnaps">
+          每一次快照（{{ detail.columns.length }}）{{ showSnaps ? '▴' : '▾' }}
+        </button>
+        <div v-if="showSnaps" ref="snapsWrap" class="snaps-wrap mt-2">
           <table class="snaps">
             <thead>
               <tr>
@@ -295,41 +374,64 @@
             </tbody>
           </table>
         </div>
-
-        <div v-if="canWrite && detail.case_id" class="mt-3 flex items-center gap-2">
-          <button
-            class="btn-quiet"
-            :disabled="skipping"
-            :data-test="`skip-${openRow.mac_address}`"
-            @click.stop="setIgnored(openRow, !detail.ignored)"
-          >{{ detail.ignored ? '取消略過' : '略過這個客戶端' }}</button>
-          <span class="text-[11px] text-slate-500">
-            {{ detail.ignored ? '取消後會重新列入驗收。' : '例如本來就要下線的機台。略過後不列入驗收，之後可以取消。' }}
-          </span>
-        </div>
+        </template>
 
         <!-- 備註 -->
-        <div v-if="detail.case_id" class="notes">
-          <div class="text-xs text-slate-400 mb-1">備註</div>
+        <div v-if="detail.case_id" class="notes" data-test="follow">
+          <!-- 認領和備註放一起：誰在看、看到什麼 -->
+          <div class="drawer-title">
+            <span class="who" :title="`${notes.length} 則備註`" aria-label="備註" data-test="notes-count"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.500 3.500h11v7.500H7l-3 2.500v-2.500H2.500Z"/></svg>{{ notes.length }}</span>
+            <span v-if="detail.watchers?.length" class="who" :title="`${detail.watchers.length} 人關注`" data-test="watchers-count"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8Z" /><circle cx="8" cy="8" r="2" /></svg>{{ detail.watchers.length }}</span>
+          </div>
+          <ul v-if="detail.watchers?.length" class="watchers" data-test="watchers">
+            <li v-for="name in detail.watchers" :key="name">{{ name }}</li>
+          </ul>
           <div v-for="n in notes" :key="n.id" class="note" data-test="note">
-            <span class="text-slate-500">{{ formatTime(n.created_at) }} {{ n.author }}</span>
-            <span class="text-slate-200 whitespace-pre-wrap"> {{ n.content }}</span>
+            <div class="meta">
+              <span>{{ formatTime(n.created_at) }}</span>
+              <b>{{ n.author }}</b>
+              <template v-if="n.editable && editingNote !== n.id">
+                <button class="btn-mini icon ml-auto" title="修改" aria-label="修改" :data-test="'note-edit-' + n.id" @click.stop="startEditNote(n)"><i class="ico edit"></i></button>
+                <button
+                  class="btn-mini danger" :class="deletingNote === n.id ? '' : 'icon'" title="刪除" aria-label="刪除" :data-test="'note-delete-' + n.id"
+                  @click.stop="deleteNote(n)" @blur="deletingNote = null"
+                ><template v-if="deletingNote === n.id">確定刪除</template><i v-else class="ico trash"></i></button>
+              </template>
+            </div>
+            <div v-if="editingNote === n.id" class="editing" :data-test="'note-editing-' + n.id">
+              <div class="flex gap-2 mt-1">
+                <input
+                  v-model="editText" class="search flex-1" maxlength="2000" :data-test="'note-edit-input-' + n.id"
+                  @click.stop @keydown.enter="onEditEnter($event, n)" @keydown.esc.stop="editingNote = null"
+                >
+                <button class="btn-mini icon" :disabled="!editText.trim()" :data-test="'note-save-' + n.id" title="儲存" aria-label="儲存" @click.stop="saveNote(n)"><i class="ico ok"></i></button>
+                <button class="btn-mini icon" title="取消" aria-label="取消" @click.stop="editingNote = null"><i class="ico x"></i></button>
+              </div>
+              <!-- 正在改的這一則有自己的表情列：按了是加到這一則，不是加到下面新的那一則 -->
+              <OraPicker class="mt-1.5" @pick="editText = (editText + ' ' + $event).trimStart()" />
+              <p v-if="hasOra(editText)" class="preview" data-test="note-edit-preview"><OraText :text="editText" /></p>
+            </div>
+            <p v-else class="text-slate-200 whitespace-pre-wrap"><OraText :text="n.content" /></p>
           </div>
           <div class="flex gap-2 mt-1">
             <input
               v-model="newNote"
               class="search flex-1"
               placeholder="寫下處理狀況…"
+              maxlength="2000"
               data-test="note-input"
               @click.stop
               @keydown.enter="onNoteEnter"
             >
             <button class="btn-quiet" :disabled="!newNote.trim()" data-test="note-add" @click.stop="addNote">加入</button>
           </div>
+          <OraPicker v-if="editingNote === null" class="mt-1.5" data-test="new-note-picker" @pick="newNote = (newNote + ' ' + $event).trimStart()" />
+          <p v-if="hasOra(newNote)" class="preview" data-test="note-preview"><OraText :text="newNote" /></p>
         </div>
       </div>
       </div>
     </aside>
+    </Transition>
 
     <div v-if="pages > 1" class="flex items-center justify-end gap-2 mt-2 text-xs text-slate-400">
       <button class="btn-quiet" :disabled="page <= 1" @click="go(page - 1)">上一頁</button>
@@ -341,39 +443,45 @@
 
 <script setup>
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { midEllipsis } from '@/utils/names'
 import api from '@/utils/api'
 import AiBadge from '@/components/AiBadge.vue'
+import OraText from '@/components/OraText.vue'
+import OraPicker from '@/components/OraPicker.vue'
+import { splitOra } from '@/utils/oraEmoji'
+import DeviceName from '@/components/DeviceName.vue'
 import MockPhase from '@/components/MockPhase.vue'
 import { formatTime, parseUtc, valueTone } from '@/utils/inventory'
 import { canWrite } from '@/utils/auth'
 
 const maintenanceId = inject('maintenanceId', ref(''))
 
-const STATUS = { ping_fail: 'Ping 不通', lost: '最新無資料', unseen: '待確認', changed: '有變化', ok: '正常' }
-// 「最新無資料」那一類裡，整個不見的直接寫是哪一種
-const statusText = (row) => {
-  if (row.status === 'lost' && row.missing) return '消失'
-  if (row.status === 'lost' && row.outside) return '不在這批設備底下'
-  return STATUS[row.status]
-}
+// 人工通過的後面寫「人工」
+const STATUS = { fail: '不通過', pending: '待確認', ok: '通過' }
+const statusNote = (row) => (row.accepted && row.status === 'ok' ? '人工' : '')
 const statusTitle = (row) => {
-  if (row.outside) return '它接的設備不在這批設備裡：把那台設備的 IP 加進來'
-  if (row.unseen) return '這次沒看到，等下一次撈取確認'
-  if (row.uncertain) return '同時出現在不只一個介面，認不出接在哪：指標無法核對，先不判'
-  if (row.missing) return '連續兩次撈取都沒有設備看到這個 MAC'
-  return ''
+  if (row.status === 'ok') {
+    return row.accepted ? `${row.accepted.by || '負責人'} 按了通過；之後再變要再確認一次` : ''
+  }
+  if (row.status === 'fail') return '以前 Ping 得到，現在 Ping 不到'
+  if (row.ping !== 'ok') return row.ip_address ? '從來沒有 Ping 通過' : '沒有 IP，沒辦法 Ping'
+  const why = []
+  if (row.changed?.length) why.push(`和基準不一樣：${row.changed.join('、')}`)
+  if (row.lost?.length) why.push(`以前有、現在沒有值：${row.lost.join('、')}`)
+  if (row.not_collected?.length) why.push(`這次沒撈到：${row.not_collected.join('、')}`)
+  return `Ping 得到，但${why.join('；') || '指標和基準不一樣'}`
 }
 const ipTitle = (row) => {
   if (row.ip_taken_by) return `這個 IP 現在是 ${row.ip_taken_by} 在用（可能換了網卡）`
   if (row.ip_changed) return 'IP 和第一次不一樣（不影響驗收）'
-  return row.ip_address ? '' : '沒有 IP，不 Ping'
+  return row.ip_address ? '' : '沒有 IP，沒辦法 Ping'
 }
 // 清單上每個指標一格，顏色就是狀態；不寫句子
 const INDICATORS = [['連線狀態', '連線'], ['速率', '速率'], ['雙工', '雙工'], ['VLAN', 'VLAN'], ['ACL', 'ACL']]
 const IND_TITLE = {
   lost: '以前有、最新一次沒有', changed: '和第一次不一樣',
-  pending: '這次沒撈到，等下一次撈取', flapped: '中途變過，現在已經和第一次一樣（通過）', ok: '和第一次一樣',
+  pending: '這次沒撈到', flapped: '中途變過，現在已經和第一次一樣（通過）', ok: '和第一次一樣',
   na: '這次看不到它接在哪裡，無法核對',
 }
 function indicators(row) {
@@ -385,16 +493,19 @@ function indicators(row) {
         : row.not_collected?.includes(label) ? 'pending'
           : blind ? 'na'
             : row.flapped?.includes(label) ? 'flapped' : 'ok'
-    return { label, short, state, title: `${label}：${IND_TITLE[state]}` }
+    // 不一樣的寫出「原本 → 現在」
+    const c = row.changes?.[label]
+    const text = c && (state === 'changed' || state === 'lost') ? `${short} ${c.from ?? '無'} → ${c.to ?? '無'}` : short
+    return { label, short: text, state, title: `${label}：${IND_TITLE[state]}` }
   })
 }
-// 判定上是正常（不是歲修造成的），但畫面上不能寫「正常」：它明明 Ping 不通
-const wasDown = (row) => row.status === 'ok' && row.ping === 'fail' && !!row.ping_was_down
 const PING = { ok: 'Ping 通', fail: 'Ping 不通', none: '沒有 Ping 結果', absent: '當時還沒有這個客戶端' }
 const PING_WORD = { ok: '通', fail: '不通', none: '沒有結果', absent: '還沒出現' }
-const PING_TONE = { ok: 'text-emerald-300', fail: 'text-red-300', none: 'text-slate-500', absent: 'text-slate-600' }
+const PING_TONE = { ok: 'text-emerald-300', fail: 'text-red-300', none: 'text-slate-500', absent: 'text-slate-500' }
 // 基準是第一次「有結果」的 Ping：第一次快照通常還沒 Ping 過
-const firstPing = (row) => row.pings.find((p) => p === 'ok' || p === 'fail') || row.pings[0]
+// 畫面上只有最近幾次快照；不通過就是「以前通、現在不通」，不靠畫面上這幾次猜
+const firstPing = (row) => (row.status === 'fail' ? 'ok'
+  : row.pings.find((p) => p === 'ok' || p === 'fail') || row.pings[0])
 const nowPing = (row) => row.ping || row.pings[row.pings.length - 1] || 'none'
 const PING_TEXT = { ok: '通', fail: '不通', none: '┄', absent: '' }
 const NOT_COLLECTED = { interface: '介面狀態', acl: 'ACL', mac: '部分設備的 MAC 表' }
@@ -415,9 +526,27 @@ const skipping = ref(false)
 const showLegend = ref(false)
 const openRow = computed(() => items.value.find((r) => r.client_id === openId.value) || null)
 const close = () => { openId.value = null }
-const onKey = (e) => { if (e.key === 'Escape') close() }
+// 開著明細時，↑ ↓ 直接換上一個 / 下一個；在輸入框裡打字時不搶
+const neighbour = (offset) => {
+  const at = items.value.findIndex((r) => r.client_id === openId.value)
+  return at < 0 ? null : items.value[at + offset] || null
+}
+function step(offset) {
+  const row = neighbour(offset)
+  if (!row) return
+  show(row)
+  nextTick(() => document.querySelector(`[data-row="${row.client_id}"]`)?.scrollIntoView?.({ block: 'nearest' }))
+}
+const onKey = (e) => {
+  if (e.key === 'Escape') return close()
+  if (!openRow.value || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '')) return
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault()
+    step(e.key === 'ArrowDown' ? 1 : -1)
+  }
+}
 
-// 接在哪台交換器、哪個介面是次要的（歲修時設備常整台換掉）：排在最後、不搶眼
+// 接在哪台交換器、哪個介面是次要的（施工時設備常整台換掉）：排在最後、不搶眼
 const LOCATION = ['switch_hostname', 'interface_name']
 const orderedRows = computed(() => {
   const rows = detail.value?.rows || []
@@ -426,6 +555,80 @@ const orderedRows = computed(() => {
     ...rows.filter((r) => LOCATION.includes(r.attribute)),
   ]
 })
+
+// 「維修前」取第一次有值的那一格，「現在」取最新一次
+const MARK = { same: 'ok', bad: 'bad', moved: 'move', blank: 'none' }
+const MARK_TITLE = { same: '和維修前一樣', bad: '和維修前不一樣', moved: '換了位置（不影響驗收）', blank: '現在沒有資料，沒辦法比' }
+const PING_VAL_TONE = { ok: "good", fail: "bad" }
+const hasValue = (c) => c && c.value !== null && c.value !== undefined
+const PING_KNOWN = ['ok', 'fail']
+const compareRows = computed(() => {
+  const d = detail.value
+  if (!d?.columns.length) return []
+  const last = d.columns.length - 1
+  const firstPingCol = d.columns.find((c) => PING_KNOWN.includes(c.ping))
+  const pingNow = d.columns[last].ping
+  const out = [{
+    key: 'ping', label: 'Ping',
+    before: firstPingCol ? PING_TEXT[firstPingCol.ping] : '┄',
+    now: PING_TEXT[pingNow] || '┄',
+    tone: pingNow === 'fail' && firstPingCol?.ping === 'ok' ? 'bad' : '',
+    beforeTone: PING_VAL_TONE[firstPingCol?.ping] || '', nowTone: PING_VAL_TONE[pingNow] || '',
+  }]
+  for (const r of orderedRows.value) {
+    const first = r.cells.find(hasValue)
+    const now = r.cells[last]
+    const moved = LOCATION.includes(r.attribute)
+    let tone = ''
+    if (now.state === 'lost') tone = moved ? 'moved' : 'bad'
+    else if (first && hasValue(now) && String(first.value) !== String(now.value)) tone = moved ? 'moved' : 'bad'
+    // 整個 MAC 都不見了：標在「交換器」那一列（沒看到）
+    else if (d.missing && r.attribute === 'switch_hostname') tone = 'bad'
+    // 以前有值、現在沒資料：不能打勾說「一樣」
+    else if (first && !hasValue(now)) tone = 'blank'
+    out.push({
+      key: r.attribute, label: r.label,
+      before: first ? String(first.value) : '┄',
+      now: cellText(now, d.columns[last], r.attribute),
+      tone,
+      beforeTone: first ? valueTone(first.value) : '', nowTone: valueTone(now.value),
+    })
+  }
+  return out
+})
+// 每一次「跟上一次不一樣」各記一筆，最新的在最上面
+const events = computed(() => {
+  const d = detail.value
+  if (!d?.columns.length) return []
+  const out = []
+  let ping = null
+  d.columns.forEach((col, i) => {
+    if (PING_KNOWN.includes(col.ping)) {
+      if (ping && ping !== col.ping) {
+        out.push({ time: col.time, label: 'Ping', from: PING_TEXT[ping], to: PING_TEXT[col.ping], tone: col.ping === 'fail' ? 'bad' : 'good' })
+      }
+      ping = col.ping
+    }
+    if (!i) return
+    for (const r of orderedRows.value) {
+      const c = r.cells[i]
+      if (c.state !== 'changed' && c.state !== 'lost') continue
+      const prev = r.cells.slice(0, i).reverse().find(hasValue)
+      out.push({
+        time: col.time, label: r.label,
+        from: prev ? String(prev.value) : '┄',
+        to: cellText(c, col, r.attribute),
+        tone: LOCATION.includes(r.attribute) ? 'moved' : 'bad',
+      })
+    }
+  })
+  return out.reverse()
+})
+const showSnaps = ref(false)
+function toggleSnaps() {
+  showSnaps.value = !showSnaps.value
+  if (showSnaps.value) nextTick(() => { if (snapsWrap.value) snapsWrap.value.scrollLeft = snapsWrap.value.scrollWidth })
+}
 
 const loaded = computed(() => !!data.value)
 const items = computed(() => data.value?.items || [])
@@ -436,20 +639,14 @@ const counts = computed(() => data.value?.counts || {})
 
 const filters = computed(() => {
   const c = counts.value
-  const all = (c.ping_fail || 0) + (c.lost || 0) + (c.unseen || 0) + (c.changed || 0)
-    + (c.ok || 0) + (c.was_down || 0) + (c.ignored || 0)
   const list = [
-    { key: '', label: '全部', count: all, tone: '' },
-    { key: 'ping_fail', label: 'Ping 不通', count: c.ping_fail || 0, tone: c.ping_fail ? 'bad' : '' },
-    { key: 'lost', label: '消失 / 無資料', count: c.lost || 0, tone: c.lost ? 'lost' : '' },
-    { key: 'unseen', label: '待確認', count: c.unseen || 0, tone: c.unseen ? 'info' : '' },
-    { key: 'changed', label: '有變化', count: c.changed || 0, tone: c.changed ? 'bad' : '' },
-    { key: 'ok', label: '正常', count: c.ok || 0, tone: '' },
+    { key: '', label: '全部', count: (c.fail || 0) + (c.pending || 0) + (c.ok || 0), tone: '' },
+    { key: 'fail', label: '不通過', count: c.fail || 0, tone: c.fail ? 'bad' : '' },
+    { key: 'pending', label: '待確認', count: c.pending || 0, tone: c.pending ? 'warn' : '' },
+    { key: 'ok', label: '通過', count: c.ok || 0, tone: '' },
   ]
   // 沒有的時候不佔位置；正在看那一類時留著，才按得回來
-  if (c.was_down || filter.value === 'was_down') list.push({ key: 'was_down', label: '一開始就不通', count: c.was_down || 0, tone: '' })
-  if (c.new || filter.value === 'new') list.push({ key: 'new', label: '新出現', count: c.new || 0, tone: '' })
-  if (c.ignored || filter.value === 'ignored') list.push({ key: 'ignored', label: '已略過', count: c.ignored || 0, tone: '' })
+  if (c.ignored || filter.value === 'ignored') list.push({ key: 'ignored', label: '略過', count: c.ignored || 0, tone: '' })
   return list
 })
 
@@ -479,8 +676,7 @@ function fullTime(value) {
 }
 
 /** 這一列要使用者注意什麼，最嚴重的寫在最前面。 */
-// 一開始就不通的：歲修前就在的寫「歲修前就不通」，後來才出現的寫「出現時就不通」
-const downLabel = (row) => (row?.new ? '出現時就不通' : '歲修前就不通')
+
 
 
 function cellText(cell, column, attribute) {
@@ -513,7 +709,7 @@ function errorText(e, fallback) {
   return e?.response?.data?.detail || fallback
 }
 
-// 只認最後送出的那一次：慢回來的舊回應不能蓋掉新的（換頁、換篩選、換歲修）
+// 只認最後送出的那一次：慢回來的舊回應不能蓋掉新的（換頁、換篩選、換專案）
 let request = 0
 
 async function load() {
@@ -542,13 +738,72 @@ function onNoteEnter(event) {
   if (event.isComposing || event.keyCode === 229) return
   addNote()
 }
+function onEditEnter(event, note) {
+  if (event.isComposing || event.keyCode === 229) return
+  saveNote(note)
+}
 
-async function loadDetail(row) {
+// 改、刪備註。別人同時也在改同一則：不蓋掉對方的，換成最新的給你看
+const editingNote = ref(null)
+const editText = ref('')
+// 輸入框裡表情是一串代號：有表情時在下面先畫出來，存之前就看得到是哪一個
+const hasOra = (text) => splitOra(text).some((part) => part.emoji)
+const deletingNote = ref(null)
+function startEditNote(note) {
+  editingNote.value = note.id
+  editText.value = note.content
+  deletingNote.value = null
+}
+async function reloadNotes() {
+  const caseId = detail.value?.case_id
+  if (!caseId) return
+  try {
+    const { data } = await api.get(`/cases/${encodeURIComponent(maintenanceId.value)}/${caseId}/notes`)
+    if (detail.value?.case_id === caseId) notes.value = data.notes || []
+  } catch { /* 留著舊的 */ }
+}
+async function saveNote(note) {
+  const content = editText.value.trim()
+  if (!content || !detail.value?.case_id) return
+  if (content === note.content) { editingNote.value = null; return }
   const mid = encodeURIComponent(maintenanceId.value)
   try {
+    const { data } = await api.put(`/cases/${mid}/${detail.value.case_id}/notes/${note.id}`, { content, previous: note.content })
+    notes.value = notes.value.map((n) => (n.id === note.id ? { ...n, ...data.note } : n))
+    editingNote.value = null
+  } catch (e) {
+    error.value = errorText(e, '備註沒有改成功')
+    if ([404, 409].includes(e.response?.status)) { editingNote.value = null; await reloadNotes() }
+  }
+}
+async function deleteNote(note) {
+  if (deletingNote.value !== note.id) { deletingNote.value = note.id; return }
+  deletingNote.value = null
+  if (!detail.value?.case_id) return
+  const mid = encodeURIComponent(maintenanceId.value)
+  try {
+    await api.delete(`/cases/${mid}/${detail.value.case_id}/notes/${note.id}`)
+  } catch (e) {
+    // 已經被別人刪掉也算刪成功
+    if (e.response?.status !== 404) { error.value = errorText(e, '備註沒有刪成功'); return }
+  }
+  notes.value = notes.value.filter((n) => n.id !== note.id)
+  const row = items.value.find((r) => r.client_id === openId.value)
+  if (row) row.note_count = Math.max(0, (row.note_count || 0) - 1)
+}
+
+// 看過的明細先留著：再點同一個馬上有畫面，背景再更新
+const seenDetail = new Map()
+const loadingDetail = ref(false)
+async function loadDetail(row) {
+  const mid = encodeURIComponent(maintenanceId.value)
+  loadingDetail.value = true
+  try {
     const { data: body } = await api.get(`/clients/${mid}/${row.client_id}`)
+    seenDetail.set(`${mid}/${row.client_id}`, body)
     if (openId.value !== row.client_id) return
     detail.value = body
+    loadingDetail.value = false
     // 最新的一欄在最右邊：打開就捲到那裡，不用自己拉
     nextTick(() => { if (snapsWrap.value) snapsWrap.value.scrollLeft = snapsWrap.value.scrollWidth })
     if (body.case_id) {
@@ -557,6 +812,8 @@ async function loadDetail(row) {
     }
   } catch (e) {
     error.value = errorText(e, '載入失敗')
+  } finally {
+    if (openId.value === row.client_id) loadingDetail.value = false
   }
 }
 
@@ -565,8 +822,13 @@ function toggle(row) {
     openId.value = null
     return
   }
+  show(row)
+}
+function show(row) {
   openId.value = row.client_id
-  detail.value = null
+  // 看過的先用上次的內容；沒看過的保留前一個的版面（變淡），不要閃一下「載入中」
+  const kept = seenDetail.get(`${encodeURIComponent(maintenanceId.value)}/${row.client_id}`)
+  if (kept) detail.value = kept
   notes.value = []
   newNote.value = ''
   loadDetail(row)
@@ -587,7 +849,7 @@ async function addNote() {
   }
 }
 
-// 勾選的客戶端（跨頁、跨篩選都留著，換歲修才清掉）
+// 勾選的客戶端（跨頁、跨篩選都留著，換專案才清掉）
 const picked = ref(new Set())
 function pick(row, on) {
   const next = new Set(picked.value)
@@ -608,13 +870,12 @@ watch(maintenanceId, () => { picked.value = new Set() })
 async function setPickedIgnored(ignored) {
   const ids = [...picked.value]
   if (ignored && !window.confirm(
-    `略過所選的 ${ids.length} 個客戶端？略過後不列入驗收（不算通過也不算不通過），之後可以取消。`,
+    `略過所選的 ${ids.length} 個客戶端？只是排到最後面，照常監控、照常驗收；按「復原」可以取消。`,
   )) return
   skipping.value = true
   try {
     await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/ignore`, { client_ids: ids, ignored })
-    // 略過後它們會離開這個清單：選取先留著，按錯了旁邊的「取消略過」馬上改得回來
-    if (!ignored) picked.value = new Set()
+    // 選取先留著，按錯了旁邊的「復原」馬上改得回來
     error.value = ''
     await load()
   } catch (e) {
@@ -624,10 +885,37 @@ async function setPickedIgnored(ignored) {
   }
 }
 
-/** 略過 / 取消略過：不列入驗收，隨時可以改回來。 */
+/** 通過（接受現在的樣子）／復原（取消人工通過和略過）。整批只問一次。 */
+async function setAccepted(rows, accepted) {
+  const ids = rows.map((r) => r.client_id)
+  if (!ids.length) return
+  if (accepted && !window.confirm(
+    `${ids.length} 個客戶端現在的樣子都算通過？之後再變要再確認一次；按「復原」可以取消。`,
+  )) return
+  skipping.value = true
+  try {
+    await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/accept`, { client_ids: ids, accepted })
+    error.value = ''
+    await load()
+    const open = rows.find((r) => r.client_id === openId.value)
+    if (open) await loadDetail(open)
+  } catch (e) {
+    error.value = errorText(e, '沒有改成功')
+  } finally {
+    skipping.value = false
+  }
+}
+const setPickedAccepted = (accepted) => setAccepted(
+  items.value.filter((r) => picked.value.has(r.client_id)).length
+    ? items.value.filter((r) => picked.value.has(r.client_id))
+    : [...picked.value].map((client_id) => ({ client_id })),
+  accepted,
+)
+
+/** 略過：只影響排序，隨時可以復原。 */
 async function setIgnored(row, ignored) {
   if (ignored && !window.confirm(
-    `略過 ${row.mac_address}？略過後它不列入驗收（不算通過也不算不通過），之後可以取消。`,
+    `略過 ${row.mac_address}？只是排到最後面，照常監控、照常驗收；按「復原」可以取消。`,
   )) return
   skipping.value = true
   try {
@@ -643,6 +931,33 @@ async function setIgnored(row, ignored) {
     skipping.value = false
   }
 }
+
+// ── 認領關注 ─────────────────────────────────
+const following = ref(false)
+function applyFollow(clientId, state) {
+  if (detail.value && openId.value === clientId) Object.assign(detail.value, state)
+  const row = items.value.find((r) => r.client_id === clientId)
+  if (row) {
+    row.watchers = state.watchers.length
+    row.watching = state.watching
+  }
+}
+async function follow(path, body, fallback) {
+  const clientId = openId.value
+  if (!clientId || following.value) return null
+  following.value = true
+  try {
+    const { data } = await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/${clientId}/${path}`, body)
+    applyFollow(clientId, data)
+    return data
+  } catch (e) {
+    error.value = errorText(e, fallback)
+    return null
+  } finally {
+    following.value = false
+  }
+}
+const setWatching = (watching) => follow('watch', { watching }, '沒有存成功')
 
 // ── 匯出 ─────────────────────────────────────────────
 const showExport = ref(false)
@@ -692,9 +1007,20 @@ function onSearch() {
   }, 300)
 }
 
+// 從提醒點過來：停在那一類
+const route = useRoute()
+const router = useRouter()
+async function applyShow(show) {
+  if (!show) return false
+  router?.replace?.({ query: {} })
+  setFilter(show === 'pending' ? 'pending' : 'fail')
+  return true
+}
+watch(() => route?.query?.show, (show) => { applyShow(show) })
+
 let timer = null
 onMounted(() => {
-  load()
+  applyShow(route?.query?.show).then((applied) => { if (!applied) load() })
   // Ping 一直在更新；展開的那一列不動，免得看到一半被換掉
   timer = setInterval(load, REFRESH_MS)
   document.addEventListener('click', closeExport)
@@ -711,6 +1037,8 @@ watch(maintenanceId, () => {
   data.value = null
   error.value = ''
   openId.value = null
+  detail.value = null
+  seenDetail.clear()
   page.value = 1
   load()
 })
@@ -718,115 +1046,158 @@ watch(maintenanceId, () => {
 
 <style scoped>
 .search {
-  @apply px-2.5 py-1.5 text-sm rounded border border-slate-600 bg-slate-800 text-slate-100 placeholder-slate-500 outline-none;
+  @apply px-3 py-1.5 text-sm rounded-lg border border-slate-600 bg-slate-900 text-slate-100 placeholder-slate-500 outline-none;
 }
 .search:focus { @apply border-cyan-500; }
-.btn-quiet {
-  @apply px-3 py-1.5 text-sm rounded border border-slate-600 text-slate-200 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed;
-}
 .menu {
   @apply absolute right-0 mt-1 w-56 rounded-lg border border-slate-600 bg-slate-800 shadow-xl z-20 overflow-hidden;
 }
 .menu button { @apply block w-full px-3 py-2 text-left text-sm text-slate-200 hover:bg-slate-700; }
-.menu button span { @apply block text-[11px] text-slate-500; }
-.menu .hint { @apply px-3 py-1.5 text-[11px] text-slate-500 border-t border-slate-700; }
-.chip {
-  @apply px-2.5 py-1 text-xs rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800;
-}
-.chip b { @apply ml-1 font-semibold; }
-.chip.on { @apply border-slate-500 bg-slate-800 text-slate-50; }
-.chip.bad b { @apply text-red-300; }
-.chip.lost b { @apply text-red-300; }
-.chip.warn b { @apply text-amber-300; }
-.chip.info b { @apply text-sky-300; }
+.menu button span { @apply block text-[12px] text-slate-500; }
+.menu .hint { @apply px-3 py-1.5 text-[12px] text-slate-500 border-t border-slate-700; }
 
 .banner { @apply rounded-lg border border-slate-700 bg-slate-800/60 px-4 py-6 text-sm text-slate-400 text-center; }
 .banner.error { @apply border-red-500/30 bg-red-500/10 text-red-200; }
 
 /* 清單自己捲，標題列固定：頁面不會越來越長 */
-.table-wrap { @apply rounded-lg border border-slate-700 overflow-auto; max-height: calc(100vh - 13.5rem); min-height: 12rem; }
+.table-wrap { @apply rounded-xl border border-slate-700 overflow-auto; max-height: calc(100vh - 13.5rem); min-height: 12rem; }
 table.list { @apply w-full text-sm; }
-table.list > thead th { @apply sticky top-0 z-10 px-3 py-2 text-left text-xs font-semibold text-slate-400 bg-slate-800 whitespace-nowrap; }
-table.list > tbody > tr.row { @apply border-t border-slate-700/70 cursor-pointer; }
-table.list > tbody > tr.row:hover { @apply bg-slate-700/30; }
+table.list > thead th { @apply sticky top-0 z-10 px-3 py-2; }
+table.list > tbody > tr.row { @apply cursor-pointer; }
 table.list > tbody > tr.row > td { @apply px-3 py-[3px] align-middle whitespace-nowrap; }
-table.list > tbody > tr.row.open { @apply bg-cyan-500/10; box-shadow: inset 3px 0 0 #4072f0; }
-/* Ping 不通：整列最醒目 */
-tr.row.ping_fail { @apply bg-red-500/10; box-shadow: inset 3px 0 0 rgb(239 68 68); }
-tr.row.ping_fail:hover { @apply bg-red-500/15; }
-tr.row.lost { box-shadow: inset 3px 0 0 rgb(239 68 68); }
-tr.row.unseen { box-shadow: inset 3px 0 0 rgb(56 189 248); }
-tr.row.changed { box-shadow: inset 3px 0 0 rgb(248 113 113); }
+table.list > tbody > tr.row.open { @apply bg-cyan-500/10; box-shadow: inset 3px 0 0 var(--action); }
+/* 不通過：整列左邊一條紅線；待確認是黃線 */
+tr.row.fail { box-shadow: inset 3px 0 0 var(--bad); }
+tr.row.pending { box-shadow: inset 3px 0 0 var(--warn); }
 tr.row.ignored { @apply opacity-60; box-shadow: none; background: none; }
 
-.status { @apply inline-block px-2 py-0.5 text-xs rounded font-semibold whitespace-nowrap; }
-.status.ping_fail { @apply bg-red-500 text-white; }
-.status.lost { @apply bg-red-500/25 text-red-100 border border-red-500/50; }
-.status.changed { @apply bg-red-500/10 text-red-200 border border-red-500/35; }
-.status.unseen { @apply bg-sky-500/15 text-sky-200 border border-sky-500/30; }
-.status.ok { @apply text-slate-500 font-normal; }
-/* 沒問題的列整體放淡：一眼看過去只剩有問題的 */
-tr.row.ok .strip, tr.row.ok .ping-words { opacity: 0.55; }
-.status.was-down { @apply text-slate-400 border border-slate-600 font-normal; }
-.status.ignored { @apply text-slate-400 border border-slate-600; }
-.tag-new { @apply ml-1 px-1.5 py-px text-[10px] rounded border border-slate-600 text-slate-400 font-sans; }
+.status { @apply font-semibold; }
+/* 狀態前面的圖示（不只靠顏色） */
+.status::before {
+  content: ''; display: inline-block; flex: none; width: 1em; height: 1em; margin-right: 4px;
+  background-color: currentColor;
+  -webkit-mask: var(--ico) center / contain no-repeat; mask: var(--ico) center / contain no-repeat;
+}
+.status.ok::before { --ico: var(--ico-ok); }
+/* 不通過是叉、待確認是驚嘆號；燈號只留給 Ping */
+.status.fail { @apply bg-transparent text-red-300 border-transparent px-0; }
+.status.fail::before { --ico: var(--ico-x); }
+.status.pending { @apply bg-transparent text-amber-300 border-transparent px-0; }
+.status.pending::before { --ico: var(--sym-warn); }
+.status.ok { @apply font-normal; }
+.status small { @apply ml-1.5 text-[11px] font-normal text-slate-400; }
+/* 沒問題的列只把文字放淡；燈號不放淡，不然綠燈看起來像灰的 */
+tr.row.ok .ping-words { opacity: 0.55; }
 
 /* 指標格：沒事的幾乎看不到，有事的才有顏色 */
-.ind { @apply inline-block mr-1 px-1.5 py-px text-[11px] leading-4 rounded border border-transparent; }
-.ind.ok { @apply text-slate-600; }
+.ind { @apply inline-block mr-1 px-1.5 py-px text-[12px] leading-4 rounded border border-transparent; }
+/* 清單裡只列不一樣的：和第一次一樣的、沒得比的都不顯示，有事的那幾個才看得到 */
+.ind.ok, .ind.na { display: none; }
 .ind.changed { @apply bg-red-500/25 text-red-100 border-red-400/50 font-semibold; }
 .ind.lost { @apply bg-red-500/25 text-red-100 border-red-400/50 font-semibold; }
-.ind.pending { @apply text-sky-300 border-dashed border-sky-500/50; }
-.ind.na { @apply text-slate-600 border-dashed border-slate-700 line-through; }
-.picked-bar { @apply flex items-center gap-3 mb-2 px-3 py-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-xs text-slate-200; }
+.ind.pending { @apply text-amber-300 border-dashed border-amber-500/50; }
+.ind.na { @apply text-slate-500 border-dashed border-slate-700 line-through; }
 .ind.flapped { @apply text-slate-400 border-dotted border-slate-600; }
 table.snaps td.cell.val-good { @apply text-emerald-300; }
 table.snaps td.cell.val-bad { @apply text-red-300 font-semibold; }
-.flag { @apply inline-block px-1 rounded text-[11px] leading-4; }
+.flag { @apply inline-block px-1 rounded text-[12px] leading-4; }
 .flag.warn { @apply bg-amber-500/20 text-amber-100 ring-1 ring-inset ring-amber-400/50; }
-.flag.info { @apply text-sky-300 ring-1 ring-inset ring-sky-500/50; }
+.flag.unsure { @apply text-amber-300 ring-1 ring-inset ring-amber-500/50; }
 .flag.quiet { @apply text-slate-400; }
 
-.strip { @apply flex items-center gap-[3px]; }
-.dot { @apply inline-block w-2.5 h-2.5 rounded-sm align-middle; }
-.dot.ok { @apply bg-emerald-500; }
-.dot.fail { @apply bg-red-500; }
-.dot.none { @apply bg-slate-600; }
-.dot.absent { @apply bg-transparent border border-dashed border-slate-700; }
+.strip { @apply flex items-center gap-1; }
 
-.drawer {
-  @apply fixed right-0 bottom-0 z-[41] flex flex-col border-l border-slate-600 bg-slate-900 shadow-2xl;
-  top: 3.5rem; width: min(62vw, 960px);
-}
-.drawer-head { @apply flex items-center gap-3 px-4 py-2 border-b border-slate-700 bg-slate-800; }
-.drawer-body { @apply flex-1 overflow-auto px-4 py-3; }
-.note-line { @apply text-xs mb-2 px-2 py-1 rounded; }
+/* 面板本身的樣子（圓角、標題列、動畫）和設備頁共用，在 style.css 的 .side-drawer。
+   和設備頁同一個邏輯：寬螢幕從右邊蓋上來、同樣的寬度，清單不被擠 */
+@media (min-width: 1024px) { .client-drawer { width: min(62vw, 980px); } }
+.note-line { @apply text-xs mb-2 px-3 py-1.5 rounded-lg; }
 .note-line.bad { @apply bg-red-500/10 text-red-200; }
 .note-line.warn { @apply bg-amber-500/10 text-amber-200; }
 .note-line.info { @apply bg-sky-500/10 text-sky-200; }
 .note-line.quiet { @apply bg-slate-700/40 text-slate-300; }
 
 .snaps-wrap { @apply overflow-x-auto rounded border border-slate-700; }
+
+/* 維修前 / 現在 對照 */
+.compare { @apply w-full text-xs border-collapse rounded-lg overflow-hidden border border-slate-700; }
+.compare thead th { @apply px-3 py-1.5 text-left font-medium text-slate-300 bg-slate-800; }
+.compare thead th.now { @apply text-cyan-200 bg-cyan-500/10; }
+.compare thead .sub { @apply ml-2 text-[12px] font-normal text-slate-500; }
+.compare tbody th { @apply w-20 px-3 py-1.5 text-left font-medium text-slate-300 whitespace-nowrap bg-slate-800/50; }
+.compare tbody td { @apply px-3 py-1.5 text-slate-400 break-all; }
+.compare tbody td.now { @apply text-slate-100 bg-cyan-500/5; }
+.compare tbody tr { @apply border-t border-slate-700; }
+/* 值本身的好壞：通 / up 綠，不通 / down 紅 */
+.compare td.val-good { @apply text-emerald-300; }
+.compare td.now.val-good { @apply text-emerald-300; }
+.compare td.val-bad, .compare td.now.val-bad { @apply text-red-300 font-semibold; }
+/* 每一列的結論 */
+.compare td.mark { @apply w-8 px-0 text-center text-sm text-emerald-400/80; }
+.compare tr.bad { box-shadow: inset 3px 0 0 var(--bad); }
+.compare tr.bad th, .compare tr.bad td { @apply bg-red-500/10; }
+.compare tr.bad th { @apply text-red-200; }
+.compare tr.bad td.now { @apply text-red-100 font-semibold; }
+.compare tr.bad td.mark { @apply text-red-300 font-bold; }
+/* 換位置不影響驗收：不是狀態，不上色，只把新的值加亮 */
+.compare tr.moved { box-shadow: inset 3px 0 0 #7a8aa3; }
+.compare tr.moved td.now { @apply text-slate-50 font-medium bg-slate-500/15; }
+.compare tr.moved td.mark { @apply text-slate-300; }
+.compare tr.blank td.mark { @apply text-slate-500; }
+
+.section-title { @apply mt-4 mb-1.5 text-xs font-medium text-slate-300; }
+.events { @apply text-xs rounded-lg border border-slate-700 overflow-hidden; }
+.events li { @apply flex items-baseline gap-2 px-3 py-1.5 border-t border-slate-700; }
+.events li:first-child { border-top: 0; }
+.events li.bad { box-shadow: inset 3px 0 0 var(--bad); }
+.events li.good { box-shadow: inset 3px 0 0 var(--ok); }
+.events li.moved { box-shadow: inset 3px 0 0 #7a8aa3; }
+.events .when { @apply w-24 shrink-0 text-slate-400 tabular-nums; }
+.events .what { @apply shrink-0; }
+.events .from { @apply text-slate-400 break-all; }
+.events .arrow { @apply text-slate-500; }
+.events .to { @apply text-slate-100 break-all; }
+.events li.bad .to { @apply text-red-200 font-semibold; }
+.events li.good .to { @apply text-emerald-300 font-medium; }
+.events li.moved .to { @apply text-slate-50 font-medium; }
 table.snaps thead th.latest { @apply bg-cyan-500/5; }
 table.snaps { @apply text-xs border-collapse; }
-table.snaps th, table.snaps td { @apply px-2.5 py-1.5 border-b border-r border-slate-700/70 whitespace-nowrap; }
+table.snaps th, table.snaps td { @apply px-2.5 py-1.5 border-b border-r border-slate-700 whitespace-nowrap; }
 table.snaps thead th { @apply bg-slate-800 text-slate-300 font-semibold text-center; }
 table.snaps thead th.latest { @apply text-cyan-200; }
-table.snaps thead .sub { @apply text-[10px] font-normal text-slate-500; }
-table.snaps thead .miss { @apply text-[10px] font-normal text-slate-400 underline decoration-dotted cursor-help; }
+table.snaps thead .sub { @apply text-[12px] font-normal text-slate-500; }
+table.snaps thead .miss { @apply text-[12px] font-normal text-slate-400 underline decoration-dotted cursor-help; }
 table.snaps .sticky-col { @apply sticky left-0 bg-slate-800 text-left text-slate-300 font-semibold z-10; }
 .cell { @apply text-center text-slate-200; }
 .cell.changed { @apply bg-red-500/25 text-red-100 font-semibold; }
 .cell.lost { @apply bg-red-500/25 text-red-100 font-semibold; }
-.cell.none { @apply text-slate-600; }
+.cell.none { @apply text-slate-500; }
 /* 位置：次要資訊。換了位置不算問題，只用底線標出來 */
 tr.secondary .sticky-col, tr.secondary .cell { @apply text-xs text-slate-500 font-normal; }
 tr.secondary .cell.changed { @apply bg-transparent text-slate-300 font-normal underline decoration-dotted underline-offset-2; }
 .cell.ping-ok { @apply text-emerald-300; }
 .cell.ping-fail { @apply bg-red-500/30 text-red-100 font-semibold; }
-.cell.ping-none { @apply text-slate-600; }
+.cell.ping-none { @apply text-slate-500; }
 
 
-.notes { @apply mt-3 max-w-3xl; }
-.note { @apply text-xs py-0.5; }
+td.heat { @apply text-center text-sm font-semibold tabular-nums text-slate-200; }
+td.heat.mine { color: var(--action); }
+.notes .who { @apply inline-flex items-center gap-1 font-normal text-[12px] text-cyan-200/90; }
+/* 關注的人：一人一格的列表，人多了往下折，不擠成一長句 */
+.notes .watchers { @apply flex flex-wrap gap-1.5 mb-2; }
+.notes .watchers li { @apply px-2 py-0.5 rounded-md border border-cyan-500/30 bg-cyan-500/10 text-[12px] text-cyan-100; }
+/* 關注是這一區最主要的動作：實心按鈕；已經在關注時換成亮框，看得出現在的狀態 */
+/* 抽屜裡的動作同一排、同一種大小：關注是實心的主要動作，其餘是框線 */
+.act-btn { @apply inline-flex items-center gap-1.5 px-3.5 py-[5px] text-[13px] leading-5 font-medium rounded-lg text-slate-100 transition-colors; box-shadow: inset 0 0 0 1.5px rgb(148 163 184 / 0.55); }
+.act-btn:hover { @apply bg-slate-700/70; }
+.act-btn:disabled { @apply opacity-50 cursor-not-allowed; }
+.watch-btn { @apply inline-flex items-center gap-1.5 px-3.5 py-[5px] text-[13px] leading-5 font-medium rounded-lg text-white bg-cyan-600 shadow-sm transition-colors; }
+.watch-btn:hover { @apply bg-cyan-500; }
+.watch-btn:disabled { @apply opacity-50 cursor-not-allowed; }
+.watch-btn.on { color: var(--action); background: color-mix(in srgb, var(--action) 16%, transparent); box-shadow: inset 0 0 0 1.5px var(--action); }
+.watch-btn.on:hover { background: color-mix(in srgb, var(--action) 26%, transparent); }
+.note { @apply text-xs py-1.5 border-t border-slate-700; }
+.notes .preview { @apply mt-1.5 text-xs text-slate-200 whitespace-pre-wrap; }
+.note:first-of-type { @apply border-t-0; }
+.note .meta { @apply flex items-center gap-2 text-slate-500 min-h-[24px]; }
+.note .meta b { @apply font-medium text-slate-300; }
 </style>

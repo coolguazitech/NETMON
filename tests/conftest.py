@@ -64,12 +64,12 @@ def pm_user() -> dict:
 
 @pytest.fixture
 def guest_user() -> dict:
-    """JWT payload for a GUEST user scoped to MAINT-001."""
+    """What a request without a token is treated as: a read-only guest."""
     return {
-        "user_id": 3,
-        "username": "guest1",
+        "user_id": None,
+        "username": None,
         "role": "GUEST",
-        "maintenance_id": "MAINT-001",
-        "display_name": "Guest User",
+        "maintenance_id": None,
+        "display_name": "訪客",
         "is_root": False,
     }

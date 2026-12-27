@@ -1,14 +1,14 @@
 <template>
   <div
-    class="fixed inset-0 bg-black/70 flex items-center justify-center z-[70] p-4"
+    class="fixed inset-0 bg-black/60 flex items-center justify-center z-[70] p-4"
     data-test="change-password"
     @mousedown.self="!forced && $emit('close')"
   >
     <form
-      class="bg-slate-800 border border-slate-600/40 rounded-2xl shadow-2xl w-full max-w-sm p-5"
+      class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-sm p-5"
       @submit.prevent="submit"
     >
-      <h3 class="text-lg font-bold text-white mb-1">變更密碼</h3>
+      <h3 class="text-lg font-bold text-slate-50 mb-1">變更密碼</h3>
       <p v-if="forced" class="mb-3 text-sm text-amber-300" data-test="forced-note">
         你還在用出廠的預設密碼。請先換成自己的密碼才能繼續使用。
       </p>
@@ -29,14 +29,14 @@
         <button
           v-if="!forced"
           type="button"
-          class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition"
+          class="btn-secondary"
           data-test="password-cancel"
           @click="$emit('close')"
         >{{ done ? '關閉' : '取消' }}</button>
         <button
           v-if="!done"
           type="submit"
-          class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-sm rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed"
+          class="btn-primary"
           :disabled="!ready || saving"
           data-test="password-submit"
         >{{ saving ? '變更中…' : '變更密碼' }}</button>
@@ -94,6 +94,6 @@ async function submit() {
   @apply block text-sm text-slate-400 mb-1 mt-3;
 }
 .field {
-  @apply w-full px-3 py-2 bg-slate-900 border border-slate-600/40 rounded-lg text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400;
+  @apply w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded-lg text-slate-50 text-sm focus:outline-none focus:border-cyan-500;
 }
 </style>

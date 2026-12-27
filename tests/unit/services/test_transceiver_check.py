@@ -125,5 +125,5 @@ def test_detail_row_folds_the_limits_into_one_check_column():
         "interface_name": "Te1/1/1", "temperature": 35.0, "voltage": 3.3,
         "tx_power": -2.0, "rx_power": -18.2, "check": "Rx 過低（-18.2，下限 -14.4）",
     }
-    assert _transceiver_row({"interface_name": "x", **row()})["check"] == "正常"
+    assert _transceiver_row({"interface_name": "x", **row()})["check"] == "通過"
     assert _transceiver_row({"interface_name": "x", "rx_power": -3.0})["check"] is None

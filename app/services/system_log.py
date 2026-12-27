@@ -47,7 +47,7 @@ def format_error_detail(
     Args:
         exc: 例外物件（優先使用）
         tb_text: 完整 traceback 文字（若無 exc 時使用）
-        context: 業務上下文（如設備名、歲修 ID 等）
+        context: 業務上下文（如設備名、專案 ID 等）
 
     Returns:
         格式化後的 detail 字串
@@ -147,7 +147,7 @@ async def write_log(
         module: 模組名稱
         user_id: 觸發的用戶 ID
         username: 觸發的用戶名
-        maintenance_id: 歲修 ID
+        maintenance_id: 專案 ID
         request_path: API 路徑
         request_method: HTTP method
         status_code: HTTP status code

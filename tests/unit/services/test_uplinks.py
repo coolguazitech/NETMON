@@ -7,7 +7,7 @@ import pytest
 
 from app.core import roles
 from app.db.models import CollectionError, MacTableRecord, PortChannelRecord
-from app.services import acceptance, links
+from app.services import acceptance, inventory, links
 
 from .test_acceptance import MID, add_device, db, neighbor, put, state_of  # noqa: F401
 
@@ -101,9 +101,9 @@ async def test_roles_decide_who_is_upstream_without_any_gateway_marked(db):
         ("Po1", "Te1/0/50", AGG2, "Te1/0/1", True),
     ]
     assert (edge["role"], edge["uplink_count"], edge["state"], edge["reason"]) == (
-        "EDGE", 2, "pending", "等你核對後按通過",
+        "EDGE", 2, "pass", "",   # 系統看不出問題的自動通過
     )
-    assert edge["confirmable"] is True and edge["confirmed"] is None
+    assert edge["confirmable"] is True and edge["confirmed"] is None and edge["auto"] is True
 
 
 async def test_an_upstream_outside_the_inventory_is_still_recognised_by_its_name(db):
@@ -224,7 +224,7 @@ async def test_devices_with_no_uplink_say_so_and_cannot_be_confirmed(db):
 
     found = entry(view, "lonely")
     assert (found["state"], found["confirmable"], updated) == ("pending", False, 0)
-    assert "沒有看到任何 Uplink" in found["reason"]
+    assert "沒有看到任何 UPLINK" in found["reason"]
     assert links.counts(view["devices"])["no_upstream"] == 1
     assert entry(none, "edge")["reason"] == "還沒指定閘道，無法判斷它的上游"
 
@@ -421,12 +421,14 @@ async def test_pairs_are_proposed_from_the_wiring_and_confirmed_by_the_user(db):
     assert not any(p["confirmed"] for p in pairs.values())
     assert (pairs[first]["shared"], pairs[first]["downstream"]) == (4, 4)
     assert (d[AGG3].id, d[AGG4].id) in pairs and (d[RT1].id, d[RT2].id) in pairs
-    # 沒確認之前只能提醒「上游還沒確認」；確認後那一對下面的就是正常
+    # 還沒有人確認：系統先照自己推測的那一對來判，接對的就是正常
     edge = entry(before, edge_name(1, 1))
-    assert (edge["level"], codes(edge)) == ("watch", {"unconfirmed"})
+    assert (edge["level"], codes(edge)) == ("ok", set())
+    assert entry(before, edge_name(2, 1))["level"] == "ok"
     edge = entry(after, edge_name(1, 1))
     assert (edge["level"], edge["score"], edge["findings"]) == ("ok", 0, [])
-    assert entry(after, edge_name(2, 1))["level"] == "watch"
+    # 另一對沒人確認，一樣照推測的判
+    assert entry(after, edge_name(2, 1))["level"] == "ok"
     assert [p["confirmed"] for p in after["pairs"]][0] is True
     assert moved == {(d[AGG1].id, d[AGG3].id)}
 
@@ -459,6 +461,80 @@ async def test_a_device_wired_to_two_different_pairs_is_suspect(db):
     }
     assert links.counts(view["devices"])["suspect"] == 1
     assert entry(view, edge_name(1, 1))["level"] == "ok"
+
+
+async def test_a_miswired_device_is_suspect_before_anyone_confirms_a_pair(db):
+    async with db() as s:
+        d = await two_blocks(s)
+        await put(s, d[edge_name(1, 2)], "get_uplink_lldp", [
+            neighbor("Te1/0/49", AGG1, "Gi1/0/2"), neighbor("Te1/0/50", AGG3, "Gi1/0/9"),
+        ])
+        await s.commit()
+        view = await links.uplink_overview(s, MID)
+
+    assert not any(p["confirmed"] for p in view["pairs"])
+    found = entry(view, edge_name(1, 2))
+    assert found["level"] == "suspect" and "split" in codes(found)
+    assert entry(view, edge_name(1, 1))["level"] == "ok"
+    # 接錯的那一台不會把兩對拆散重配
+    assert {(d[AGG1].id, d[AGG2].id), (d[AGG3].id, d[AGG4].id)} <= {
+        tuple(p["device_ids"]) for p in view["pairs"]
+    }
+
+
+async def test_two_upstreams_without_a_shared_port_channel_are_still_proposed_as_a_pair(db):
+    async with db() as s:
+        d = {
+            name: await add_device(s, name, f"10.0.5.{index}")
+            for index, name in enumerate((RT1, AGG1, AGG2, EDGE, TOR), start=1)
+        }
+        for agg in (AGG1, AGG2):
+            await put(s, d[agg], "get_uplink_lldp", [
+                neighbor("Te1/0/49", RT1, "Te1/0/1"),
+                neighbor("Te1/0/1", EDGE, "Te1/0/49"), neighbor("Te1/0/2", TOR, "Te1/0/49"),
+            ])
+        for leaf in (EDGE, TOR):
+            # 兩條各自獨立，沒有綁成一組
+            await put(s, d[leaf], "get_uplink_lldp", [
+                neighbor("Te1/0/49", AGG1, "Te1/0/1"), neighbor("Te1/0/50", AGG2, "Te1/0/1"),
+            ])
+        await s.commit()
+        view = await links.uplink_overview(s, MID)
+
+    assert (d[AGG1].id, d[AGG2].id) in {tuple(p["device_ids"]) for p in view["pairs"]}
+    assert "split" not in codes(entry(view, EDGE))
+
+
+async def test_a_rejected_uplink_remembers_which_neighbour_it_should_have(db):
+    async with db() as s:
+        d = await two_blocks(s, edges=1)
+        edge = d[edge_name(1, 1)]
+        channel_name = entry(await links.uplink_overview(s, MID), edge.hostname)["groups"][0]["port_channel"]
+        wanted = [{"port_channel": channel_name, "peer": AGG3}]
+        assert await links.confirm_uplinks(s, MID, [edge.id], True, "pm", "fail", wanted) == 1
+        rejected = await links.uplink_overview(s, MID)
+
+        # 之後那一台出現在這一組裡
+        await put(s, edge, "get_uplink_lldp", [
+            neighbor("Te1/0/49", AGG1, "Gi1/0/1"), neighbor("Te1/0/50", AGG3, "Gi1/0/1"),
+        ])
+        await s.commit()
+        arrived = await links.uplink_overview(s, MID)
+
+        # 「目前都沒看到正確的鄰居」也記得住；通過時不留
+        nothing = [{"port_channel": channel_name, "peer": None}]
+        await links.confirm_uplinks(s, MID, [edge.id], True, "pm", "fail", nothing)
+        unseen = await links.uplink_overview(s, MID)
+        await links.confirm_uplinks(s, MID, [edge.id], True, "pm")
+        passed = await links.uplink_overview(s, MID)
+
+    found = entry(rejected, edge.hostname)
+    assert found["state"] == "fail" and found["expected"] == wanted
+    assert AGG1 in found["neighbors"] and AGG3 in rejected["inventory"]
+    found = entry(arrived, edge.hostname)
+    assert found["state"] == "pending" and found["reason"] == f"你指定的鄰居 {AGG3} 出現了，請重新核對"
+    assert entry(unseen, edge.hostname)["expected"] == nothing
+    assert entry(passed, edge.hostname)["expected"] == []
 
 
 async def test_things_worth_a_look_are_named(db):
@@ -503,10 +579,42 @@ async def test_rejecting_fails_the_check_until_the_wiring_changes(db):
     assert links.counts(rejected["devices"])["rejected"] == 1
     assert state_of(report, "uplink", edge.hostname)[0] == "fail"
     assert report["checks"]["uplink"]["fail_count"] == 1
-    # 接線變了就回到待判定，不會一直停在不通過
-    assert entry(rewired, edge.hostname)["state"] == "pending"
+    # 沒指定正確的鄰居、直接判不通過的：接線變了但系統還看得出問題，就還是不通過
+    assert (entry(rewired, edge.hostname)["state"], entry(rewired, edge.hostname)["reason"]) == (
+        "fail", "你判定不通過")
     assert entry(rewired, edge.hostname)["changes"]
     assert entry(cleared, edge.hostname)["confirmed"] is None
+
+
+async def test_a_plain_rejection_passes_by_itself_once_nothing_looks_wrong(db):
+    """例如埠 down：不用選正確的設備，直接不通過；之後修好、系統看不出問題就自己通過。"""
+    async with db() as s:
+        d = await two_blocks(s)
+        edge = d[edge_name(1, 1)]
+        both = [neighbor("Te1/0/49", AGG1, "Gi1/0/1"), neighbor("Te1/0/50", AGG2, "Gi1/0/1")]
+        await put(s, edge, "get_uplink_lldp", both[:1])   # 一條沒起來
+        await s.commit()
+        broken = await links.uplink_overview(s, MID)
+        assert await links.confirm_uplinks(s, MID, [edge.id], True, "pm", "fail", []) == 1
+        rejected = await links.uplink_overview(s, MID)
+
+        await put(s, edge, "get_uplink_lldp", both[1:])   # 換成另一條沒起來：還是有問題
+        await s.commit()
+        still = await links.uplink_overview(s, MID)
+
+        await put(s, edge, "get_uplink_lldp", both)       # 修好了
+        await s.commit()
+        fixed = await links.uplink_overview(s, MID)
+        report = await acceptance.evaluate(s, MID)
+
+    assert entry(broken, edge.hostname)["state"] == "pending"
+    assert (entry(rejected, edge.hostname)["state"], entry(rejected, edge.hostname)["expected"]) == ("fail", [])
+    assert (entry(still, edge.hostname)["state"], entry(still, edge.hostname)["reason"]) == (
+        "fail", "你判定不通過")
+    found = entry(fixed, edge.hostname)
+    assert (found["state"], found["auto"], found["reason"]) == ("pass", True, "")
+    assert "_recheck" not in found
+    assert report["checks"]["uplink"]["fail_count"] == 0
 
 
 async def test_tracked_devices_stay_on_top(db):
@@ -611,7 +719,7 @@ async def test_a_failed_collection_is_not_reported_as_a_wiring_change(db):
         d = await two_blocks(s, edges=1)
         edge = d[edge_name(1, 1)]
         await links.confirm_uplinks(s, MID, [edge.id], True, "pm")
-        # Port-Channel 這次撈取失敗：所有 Uplink 會看起來像「沒綁 Port-Channel」
+        # Port-Channel 這次撈取失敗：所有 UPLINK 會看起來像「沒綁 Port-Channel」
         s.add(CollectionError(
             maintenance_id=MID, collection_type="get_channel_group",
             switch_hostname=edge.hostname, error_message="timeout",
@@ -627,7 +735,7 @@ async def test_a_failed_collection_is_not_reported_as_a_wiring_change(db):
 
 async def test_notes_belong_to_their_maintenance_and_to_whoever_wrote_them(db):
     from app.db.models import Case, CaseNote
-    from app.services.case_service import CaseService, _wrote
+    from app.services.case_service import CaseService, wrote as _wrote
 
     async with db() as s:
         case = Case(maintenance_id=MID, client_id=1, mac_address="AA:00:00:00:00:01")
@@ -639,7 +747,7 @@ async def test_notes_belong_to_their_maintenance_and_to_whoever_wrote_them(db):
         await s.commit()
         svc = CaseService()
         assert await svc._note_in(s, MID, case.id, mine.id) is not None
-        # 別場歲修的網址碰不到這則備註
+        # 別個專案的網址碰不到這則備註
         assert await svc._note_in(s, "OTHER", case.id, mine.id) is None
         blocked = await svc.delete_note(
             note_id=mine.id, case_id=case.id, user_display_name="王小明", user_role="GUEST",
@@ -675,3 +783,70 @@ async def test_a_failed_item_belongs_to_the_device_it_was_recorded_for(db):
     assert failed == {second.id: {"get_fan"}, first.id: {"get_power"}}
     assert summary[second.id]["failed_items"] == ["get_fan"]
     assert summary[first.id]["failed_items"] == ["get_power"]
+
+
+async def test_a_rejection_can_say_which_port_is_wrong(db):
+    """指定到埠：只記接錯的那個埠；正確的那台接上「那個埠」才請使用者重新核對。"""
+    async with db() as s:
+        d = await two_blocks(s, edges=1)
+        edge = d[edge_name(1, 1)]
+        group = entry(await links.uplink_overview(s, MID), edge.hostname)["groups"][0]
+        first, second = group["members"][0], group["members"][1]
+        wanted = [
+            {"port_channel": group["port_channel"], "local": first["local"], "peer": first["peer"]},
+            {"port_channel": group["port_channel"], "local": second["local"], "peer": AGG3},
+        ]
+        assert await links.confirm_uplinks(s, MID, [edge.id], True, "pm", "fail", wanted) == 1
+        rejected = entry(await links.uplink_overview(s, MID), edge.hostname)
+
+        # 正確的那台出現在「另一個」埠：不算
+        await put(s, edge, "get_uplink_lldp", [
+            neighbor(first["local"], AGG3, "Gi1/0/1"), neighbor(second["local"], second["peer"], "Gi1/0/1"),
+        ])
+        await s.commit()
+        elsewhere = entry(await links.uplink_overview(s, MID), edge.hostname)
+        # 接上指定的那個埠：請重新核對
+        await put(s, edge, "get_uplink_lldp", [
+            neighbor(first["local"], first["peer"], "Gi1/0/1"), neighbor(second["local"], AGG3, "Gi1/0/1"),
+        ])
+        await s.commit()
+        arrived = entry(await links.uplink_overview(s, MID), edge.hostname)
+
+    assert rejected["state"] == "fail" and rejected["expected"] == [wanted[1]]
+    assert "出現了" not in elsewhere["reason"]
+    assert arrived["state"] == "pending" and arrived["reason"] == f"你指定的鄰居 {AGG3} 出現了，請重新核對"
+
+
+async def test_removing_an_upstream_leaves_the_wiring_below_it_as_it_was(db):
+    async with db() as s:
+        d = await named_tree(s)
+        await s.commit()
+        await links.confirm_uplinks(s, MID, [d[EDGE].id], True, "pm")
+        impact = await inventory.removal_impact(s, d[AGG1])
+        await inventory.remove_device(s, d[AGG1])
+        await s.commit()
+        view = await links.uplink_overview(s, MID)
+
+    assert impact["downstream"] == 1
+    # 線沒有動：核對過的還是通過，只是標出上游不在清單裡
+    edge = entry(view, EDGE)
+    assert (edge["state"], edge["level"]) == ("pass", "watch")
+    assert members(edge) == [
+        ("Po1", "Te1/0/49", AGG1, "Te1/0/1", True), ("Po1", "Te1/0/50", AGG2, "Te1/0/1", True),
+    ]
+    assert any(AGG1 in str(f) and "不在設備清單" in str(f) for f in edge["findings"])
+    assert AGG1 not in listed(view)
+
+
+async def test_removing_an_upstream_that_only_the_inventory_could_place_asks_again(db):
+    async with db() as s:
+        d = await chain(s)
+        await s.commit()
+        await links.confirm_uplinks(s, MID, [d["edge"].id], True, "pm")
+        await inventory.remove_device(s, d["dist"])
+        await s.commit()
+        view = await links.uplink_overview(s, MID)
+
+    edge = entry(view, "edge")
+    assert edge["state"] == "pending" and edge["reason"].startswith("跟確認時不一樣：少了")
+    assert members(edge) == []

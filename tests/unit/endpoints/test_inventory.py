@@ -38,7 +38,8 @@ pytest.importorskip("aiosqlite")
 
 MID = "MAINT-001"
 ROOT = {"user_id": 1, "username": "root", "role": "ROOT", "maintenance_id": None}
-GUEST = {"user_id": 3, "username": "guest", "role": "GUEST", "maintenance_id": MID}
+# 沒帶憑證的人會被當成這樣
+GUEST = {"user_id": None, "username": None, "role": "GUEST", "maintenance_id": None}
 OTHER_PM = {"user_id": 4, "username": "pm2", "role": "PM", "maintenance_id": "OTHER"}
 
 
@@ -49,6 +50,7 @@ class Env:
         self.app = app
         self.ping: dict[str, bool] = {}
         self.snmp: dict[str, str] = {}  # ip -> serial
+        self.names: dict[str, str] = {}  # ip -> hostname（沒給就是 SW-<ip>）
         # (ip, item) -> rows collected over SNMP
         self.data: dict[tuple[str, str], list] = {}
 
@@ -94,7 +96,8 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         if serial is None:
             raise TimeoutError(ip)
         return DeviceIdentityData(
-            serial_number=serial, hostname=f"SW-{ip}", vendor=DeviceType.HPE,
+            serial_number=serial, hostname=holder["env"].names.get(ip, f"SW-{ip}"),
+            vendor=DeviceType.HPE,
         )
 
     async def api(*args: object) -> None:
@@ -159,8 +162,8 @@ async def test_fab_plus_ip_list_is_all_it_takes(env: Env) -> None:
     inv = (await env.client.get(f"/inventory/{MID}")).json()
     assert inv["tenant_group"] == "F12"
     assert inv["run"]["status"] == "done"
-    # 加入設備後一次做完：先辨識身分，接著把通的那台全部撈一次
-    assert inv["run"]["summary"] == {"ok": 1, "unreachable": 1, "collected_ok": 1}
+    # 加入設備只辨識身分；資料等使用者調整完清單再撈
+    assert inv["run"]["summary"] == {"ok": 1, "unreachable": 1}
     assert [d["ip_address"] for d in inv["devices"]] == ["10.0.0.1", "10.0.0.2"]
     first, second = inv["devices"]
     assert first["serial_number"] == "SN-1"
@@ -258,6 +261,82 @@ async def test_retire_and_delete(env: Env) -> None:
     ).status_code == 404
 
 
+async def test_removing_a_device_takes_everything_it_left_behind(env: Env) -> None:
+    from datetime import datetime
+
+    from sqlalchemy import func, select
+
+    from app.db.models import (
+        AiParseJob, ClientRecord, CollectionBatch, CollectionError, Device,
+        LatestCollectionBatch, MacTableRecord,
+    )
+
+    env.ping = {"10.0.0.1": True, "10.0.0.2": True}
+    env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2"}
+    await env.client.post(
+        f"/inventory/{MID}/devices", json={"tenant_group": "F12", "ips": "10.0.0.1 10.0.0.2"},
+    )
+    await env.service.wait(MID)
+    listed = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
+    gone, kept = (d["id"] for d in sorted(listed, key=lambda d: d["ip_address"]))
+    now = datetime(2026, 12, 20, 3, 0)
+    session_dep = env.app.dependency_overrides[get_async_session]
+
+    async for session in session_dep():
+        for device_id, name in ((gone, "SW-10.0.0.1"), (kept, "SW-10.0.0.2")):
+            batch = CollectionBatch(
+                collection_type="get_mac_table", maintenance_id=MID,
+                switch_hostname=name, device_id=device_id, collected_at=now,
+            )
+            session.add(batch)
+            await session.flush()
+            session.add_all([
+                MacTableRecord(
+                    batch_id=batch.id, switch_hostname=name, maintenance_id=MID,
+                    collected_at=now, mac_address="02:00:00:00:00:01",
+                    interface_name="Gi1/0/1", vlan_id=10,
+                ),
+                LatestCollectionBatch(
+                    maintenance_id=MID, collection_type="get_mac_table",
+                    switch_hostname=name, device_id=device_id, batch_id=batch.id,
+                    data_hash="x", collected_at=now, last_checked_at=now,
+                ),
+                CollectionError(
+                    maintenance_id=MID, collection_type="get_fan", switch_hostname=name,
+                    device_id=device_id, error_message="timeout",
+                ),
+                AiParseJob(
+                    maintenance_id=MID, device_id=device_id, identity_id=device_id,
+                    storage_name=name, api_name="get_fan", vendor="hpe", raw_hash="h",
+                    raw="raw", reason="empty", status="pending",
+                ),
+            ])
+        session.add(ClientRecord(
+            maintenance_id=MID, client_id=1, mac_address="02:00:00:00:00:01",
+            switch_hostname="SW-10.0.0.1", collected_at=now,
+        ))
+        for device in (await session.execute(select(Device))).scalars():
+            device.upstream_group = min(gone, kept)
+
+    impact = (await env.client.get(f"/inventory/{MID}/devices/{gone}/removal-impact")).json()
+    assert impact["clients"] == 1
+    assert impact["pair_with"] == ["SW-10.0.0.2"]
+    assert impact["is_gateway"] is False
+
+    assert (await env.client.delete(f"/inventory/{MID}/devices/{gone}")).status_code == 200
+    await env.service.wait(MID)
+
+    async for session in session_dep():
+        for model in (CollectionBatch, LatestCollectionBatch, CollectionError, AiParseJob):
+            left = (await session.execute(select(model.device_id))).scalars().all()
+            assert gone not in left, model.__name__
+        # 別台撈到的不動
+        assert (await session.execute(select(CollectionBatch.device_id))).scalars().all() == [kept]
+        assert await session.scalar(select(func.count()).select_from(MacTableRecord)) == 1
+        other = await session.get(Device, kept)
+        assert other.upstream_group is None   # 剩一台不成對
+
+
 async def test_discover_without_fab_or_unknown_maintenance(env: Env) -> None:
     assert (await env.client.post(f"/inventory/{MID}/discover")).status_code == 400
     assert (await env.client.get("/inventory/NOPE")).status_code == 404
@@ -272,11 +351,11 @@ async def test_permissions(env: Env) -> None:
     ).status_code == 403
     assert (await env.client.post(f"/inventory/{MID}/discover")).status_code == 403
 
+    # 別的專案的負責人：看得到，改不了
     env.login(OTHER_PM)
-    assert (await env.client.get(f"/inventory/{MID}")).status_code == 403
-    assert (
-        await env.client.put(f"/inventory/{MID}/fab", json={"tenant_group": "F18"})
-    ).status_code == 403
+    assert (await env.client.get(f"/inventory/{MID}")).status_code == 200
+    refused = await env.client.put(f"/inventory/{MID}/fab", json={"tenant_group": "F18"})
+    assert (refused.status_code, refused.json()["detail"]) == (403, "您只能修改自己的專案")
 
 
 # ── collect + per-device data ────────────────────────────────────
@@ -486,13 +565,25 @@ async def test_summary_gives_one_comparable_line_per_device(env: Env) -> None:
     assert first["last_collected_at"] is not None
     assert first["failed_items"] == []
 
+    # 每個驗收項目的結果也跟著來，而且和「總覽」用的是同一份判定
+    assert first["accept"]["fan"] == "fail"
+    assert set(first["accept"]) >= {"uplink", "fan", "power"}
+    report = None
+    async with env.service._session_factory() as session:
+        from app.services import acceptance
+
+        report = await acceptance.evaluate(session, MID)
+    states = {u["device_id"]: u["state"] for u in report["checks"]["fan"]["items"]}
+    assert {int(k): v["accept"]["fan"] for k, v in summary.items()} == states
+
     second = summary[str(ids["10.0.0.2"])]
     assert second["failed_items"] == ["get_power"]
     assert second["fan"] is None and second["mac_count"] is None
     assert second["last_collected_at"] is None
 
-    env.login(OTHER_PM)
-    assert (await env.client.get(f"/inventory/{MID}/summary")).status_code == 403
+    for anyone in (OTHER_PM, GUEST):  # 看：誰都可以
+        env.login(anyone)
+        assert (await env.client.get(f"/inventory/{MID}/summary")).status_code == 200
 
 
 # ── 版本標準 ───────────────────────────────────────────────────────
@@ -547,7 +638,7 @@ async def test_mark_devices_as_leaving_and_see_uplinks(env: Env) -> None:
     )
     assert (response.status_code, response.json()["updated"]) == (200, 0)
 
-    # 其中一台是歲修後會汰換的舊設備：不再驗收
+    # 其中一台是維修後會汰換的舊設備：不再驗收
     response = await env.client.put(f"/inventory/{MID}/acceptance-scope", json={
         "device_ids": [b], "in_acceptance": False,
     })
@@ -634,51 +725,51 @@ async def test_gateways_come_as_their_own_list_and_can_be_changed_later(env: Env
     })).status_code == 403
 
 
-async def test_any_change_to_the_device_list_collects_everything_again(env: Env) -> None:
-    """清單有異動（移除設備、改閘道）就馬上全部重撈一次，不用使用者再按。"""
+async def test_changing_the_device_list_does_not_collect_until_the_user_asks(env: Env) -> None:
+    """清單有異動（加入、移除、改閘道）不馬上重撈：只記下來提醒使用者，按了才撈。"""
     env.ping = {"10.0.0.1": True, "10.0.0.2": True}
     env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2"}
     await env.client.post(f"/inventory/{MID}/devices", json={
         "tenant_group": "F12", "ips": "10.0.0.1 10.0.0.2",
     })
-    await env.service.wait(MID)
 
-    async def last_run() -> dict:
+    async def inventory() -> dict:
         await env.service.wait(MID)
-        return (await env.client.get(f"/inventory/{MID}")).json()["run"]
+        return (await env.client.get(f"/inventory/{MID}")).json()
 
-    first = await last_run()
-    assert first["scope"] == "full"
-    ids = {
-        d["ip_address"]: d["id"]
-        for d in (await env.client.get(f"/inventory/{MID}")).json()["devices"]
-    }
+    # 加入只認識新設備（Ping + 辨識），不撈資料
+    first = await inventory()
+    assert (first["run"]["scope"], first["run"]["status"]) == (None, "done")
+    # 還沒做過第一次快照：提醒的是那一件，不是「清單改過」
+    assert first["list_changed"] is False
+    ids = {d["ip_address"]: d["id"] for d in first["devices"]}
+
+    await env.client.post(f"/inventory/{MID}/collect", json={"scope": "full"})
+    collected = await inventory()
+    assert (collected["run"]["scope"], collected["list_changed"]) == ("full", False)
+
+    # 跟清單無關的修改不算
+    await env.client.patch(
+        f"/inventory/{MID}/devices/{ids['10.0.0.1']}", json={"in_acceptance": False},
+    )
+    assert (await inventory())["list_changed"] is False
 
     await env.client.put(f"/inventory/{MID}/gateways", json={
         "device_ids": [ids["10.0.0.1"]], "is_gateway": True,
     })
-    after_gateways = await last_run()
-    assert after_gateways["id"] != first["id"]
-    assert (after_gateways["scope"], after_gateways["status"]) == ("full", "done")
-
     await env.client.patch(
         f"/inventory/{MID}/devices/{ids['10.0.0.1']}", json={"is_gateway": False},
     )
-    after_patch = await last_run()
-    assert after_patch["id"] != after_gateways["id"]
-
-    # 跟閘道無關的修改不會觸發
-    await env.client.patch(
-        f"/inventory/{MID}/devices/{ids['10.0.0.1']}", json={"in_acceptance": False},
-    )
-    assert (await last_run())["id"] == after_patch["id"]
-
     resp = await env.client.delete(f"/inventory/{MID}/devices/{ids['10.0.0.2']}")
     assert resp.json() == {"deleted": True}
-    after_delete = await last_run()
-    assert after_delete["id"] != after_patch["id"]
-    assert after_delete["scope"] == "full"
-    assert after_delete["summary"] == {"ok": 1, "collected_ok": 1}
+    changed = await inventory()
+    assert changed["run"]["id"] == collected["run"]["id"]   # 三次異動都沒有觸發撈取
+    assert changed["list_changed"] is True
+
+    await env.client.post(f"/inventory/{MID}/collect", json={"scope": "full"})
+    again = await inventory()
+    assert again["run"]["summary"] == {"ok": 1, "collected_ok": 1}
+    assert again["list_changed"] is False
 
 
 async def test_users_choose_how_often_client_data_is_collected(env: Env) -> None:
@@ -704,14 +795,15 @@ async def test_users_choose_how_often_client_data_is_collected(env: Env) -> None
     # 到時間才撈；手動撈過也會重新起算
     now = datetime(2026, 1, 1, 12, 0, 0)
     async with env.service._session_factory() as s:
-        assert await auto_collect.is_due(s, MID, now)  # 從沒撈過
+        # 從沒撈過：第一次快照要使用者自己按，系統不會先撈
+        assert not await auto_collect.is_due(s, MID, now)
         # 只探索、沒撈資料的那次（加入設備時）不算一次撈取
         s.add(CollectionRun(
             maintenance_id=MID, trigger="manual", status="done", stage="done",
             started_at=now - timedelta(minutes=1),
         ))
     async with env.service._session_factory() as s:
-        assert await auto_collect.is_due(s, MID, now)
+        assert not await auto_collect.is_due(s, MID, now)
         assert await auto_collect.full_is_due(s, MID, now)  # 從沒完整撈過
         s.add(CollectionRun(
             maintenance_id=MID, trigger="manual", status="done", stage="done",
@@ -842,3 +934,33 @@ async def test_uplink_pairs_tracking_verdicts_and_explanations(env: Env) -> None
     assert (await env.client.put(f"{base}/pairs", json={"device_ids": [a]})).status_code == 403
     assert (await env.client.put(f"{base}/track", json={"device_ids": [a]})).status_code == 403
     assert (await env.client.post(f"{base}/explain")).status_code == 403
+
+
+async def test_only_a_device_whose_role_is_rt_can_be_a_gateway(env: Env) -> None:
+    """閘道的角色一定要是 RT：已經知道名稱的直接擋，還不知道的辨識後標出來。"""
+    env.ping = {"10.0.0.1": True, "10.0.0.2": True}
+    env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2"}
+    env.names = {"10.0.0.1": "S1-L1_A-M1-0-1-RT-X", "10.0.0.2": "S1-L1_B-M2-0-11-AGG-X"}
+
+    # 加入時還不知道名稱：先收下，辨識出不是 RT 之後標出來
+    resp = await env.client.post(f"/inventory/{MID}/devices", json={
+        "tenant_group": "F12", "ips": "10.0.0.1", "gateway_ips": "10.0.0.2",
+    })
+    assert resp.status_code == 200, resp.text
+    await env.service.wait(MID)
+    devices = {d["ip_address"]: d for d in (await env.client.get(f"/inventory/{MID}")).json()["devices"]}
+    assert devices["10.0.0.1"]["is_gateway"] is True and devices["10.0.0.1"]["gateway_role_wrong"] is False
+    assert devices["10.0.0.2"]["is_gateway"] is True and devices["10.0.0.2"]["gateway_role_wrong"] is True
+
+    # 取消之後，就不能再把它標回閘道（三個入口都擋）
+    agg = devices["10.0.0.2"]["id"]
+    resp = await env.client.patch(f"/inventory/{MID}/devices/{agg}", json={"is_gateway": False})
+    assert resp.status_code == 200, resp.text
+    resp = await env.client.patch(f"/inventory/{MID}/devices/{agg}", json={"is_gateway": True})
+    assert resp.status_code == 400 and "RT" in resp.json()["detail"]
+    resp = await env.client.put(f"/inventory/{MID}/gateways", json={"device_ids": [agg], "is_gateway": True})
+    assert resp.status_code == 400
+    resp = await env.client.post(f"/inventory/{MID}/devices", json={"ips": "10.0.0.1", "gateway_ips": "10.0.0.2"})
+    assert resp.status_code == 400
+    devices = {d["ip_address"]: d for d in (await env.client.get(f"/inventory/{MID}")).json()["devices"]}
+    assert devices["10.0.0.2"]["is_gateway"] is False

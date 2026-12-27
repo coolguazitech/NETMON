@@ -2,10 +2,10 @@
   <div class="px-3 py-3">
     <!-- 頁面標題 -->
     <div class="flex items-center justify-between mb-6">
-      <h1 class="text-lg font-semibold text-slate-100">使用者管理</h1>
+      <h1 class="mr-auto text-lg font-semibold text-slate-100">使用者管理<HelpTip class="ml-2.5">root 建立專案負責人的帳號密碼；訪客不用帳號，直接進入就能看。</HelpTip></h1>
       <button
         @click="openUserModal()"
-        class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-sm rounded-lg transition flex items-center gap-2"
+        class="btn-primary flex items-center gap-2"
       >
         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
@@ -20,12 +20,12 @@
     </div>
 
     <!-- 待啟用帳號提示 -->
-    <div v-if="pendingUsers.length > 0" class="mb-4 p-3 bg-amber-900/30 border border-amber-700/50 rounded-xl">
+    <div v-if="pendingUsers.length > 0" class="mb-4 p-3 bg-amber-500/10 border border-amber-700/50 rounded-xl">
       <div class="flex items-center gap-2 text-amber-400 text-sm font-medium mb-2">
         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
         </svg>
-        有 {{ pendingUsers.length }} 個帳號待啟用
+        有 {{ pendingUsers.length }} 個帳號已停用
       </div>
       <div class="flex flex-wrap gap-2">
         <div
@@ -33,7 +33,7 @@
           :key="user.id"
           class="flex items-center gap-2 px-2 py-1 bg-slate-800 rounded-lg text-sm"
         >
-          <span class="text-white">{{ user.username }}</span>
+          <span class="text-slate-50">{{ user.username }}</span>
           <span class="text-slate-400 text-xs">({{ user.maintenance_id }})</span>
           <button
             :disabled="saving"
@@ -47,14 +47,14 @@
     </div>
 
     <!-- 使用者列表 -->
-    <div class="bg-slate-800/60 border border-slate-700/40 rounded-xl overflow-hidden">
+    <div class="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
       <!-- 表頭 -->
       <div class="grid grid-cols-12 gap-2 px-4 py-3 bg-slate-900/50 border-b border-slate-700 text-xs text-slate-400 uppercase tracking-wide">
         <div class="col-span-1">帳號</div>
         <div class="col-span-2">顯示名稱</div>
         <div class="col-span-2">Email</div>
         <div class="col-span-2">角色</div>
-        <div class="col-span-2">歲修 ID</div>
+        <div class="col-span-2">專案 ID</div>
         <div class="col-span-2">最後登入</div>
         <div class="col-span-1 text-right">操作</div>
       </div>
@@ -77,7 +77,7 @@
         >
           <!-- 帳號 -->
           <div class="col-span-1 flex items-center gap-2">
-            <span class="text-white text-sm font-medium truncate">{{ user.username }}</span>
+            <span class="text-slate-50 text-sm font-medium truncate">{{ user.username }}</span>
           </div>
 
           <!-- 顯示名稱 -->
@@ -97,7 +97,7 @@
             </span>
           </div>
 
-          <!-- 歲修 ID -->
+          <!-- 專案 ID -->
           <div class="col-span-2 text-slate-400 text-sm truncate">
             {{ user.maintenance_id || '-' }}
           </div>
@@ -108,7 +108,7 @@
           </div>
 
           <!-- 操作 -->
-          <div class="col-span-1 flex justify-end gap-2 opacity-0 group-hover:opacity-100 transition">
+          <div class="col-span-1 flex justify-end gap-2">
             <button
               @click="openUserModal(user)"
               :data-test="`edit-${user.username}`"
@@ -156,9 +156,9 @@
       class="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
       @mousedown.self="showUserModal = false"
     >
-      <div class="modal-content bg-slate-900 border border-slate-700 rounded-lg w-full max-w-md p-5">
+      <div class="modal-content bg-slate-900 border border-slate-700 rounded-xl w-full max-w-md p-5">
         <div class="flex justify-between items-center mb-4">
-          <h3 class="text-lg font-bold text-white">{{ editingUser ? '編輯使用者' : '新增使用者' }}</h3>
+          <h3 class="text-lg font-bold text-slate-50">{{ editingUser ? '編輯使用者' : '新增使用者' }}</h3>
           <button @click="showUserModal = false" class="text-slate-400 hover:text-slate-200">
             <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
@@ -175,8 +175,8 @@
               type="text"
               :disabled="!!editingUser"
               :class="[
-                'w-full px-3 py-2 border border-slate-600/40 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400',
-                editingUser ? 'bg-slate-800 text-slate-500 cursor-not-allowed' : 'bg-slate-700 text-white'
+                'w-full px-3 py-2 border border-slate-600 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400',
+                editingUser ? 'bg-slate-800 text-slate-500 cursor-not-allowed' : 'bg-slate-700 text-slate-50'
               ]"
               placeholder="請輸入帳號"
             />
@@ -188,7 +188,7 @@
             <input
               v-model="userForm.password"
               type="password"
-              class="w-full px-3 py-2 bg-slate-700 border border-slate-600 rounded text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
+              class="w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded text-slate-50 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
               placeholder="至少 8 個字元"
               data-test="user-password"
             />
@@ -202,7 +202,7 @@
                 <svg class="w-[18px] h-[18px] text-slate-500 group-hover/dn:text-amber-400 transition cursor-help" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
-                <div class="absolute left-0 bottom-full mb-2 w-80 px-4 py-3 bg-amber-50 border border-amber-300 rounded-lg shadow-lg text-sm text-amber-900 leading-relaxed opacity-0 invisible group-hover/dn:opacity-100 group-hover/dn:visible transition-all duration-200 z-50 pointer-events-none"
+                <div class="absolute left-0 bottom-full mb-2 w-80 px-4 py-3 bg-slate-800 border border-slate-600 rounded-lg shadow-lg text-sm text-slate-200 leading-relaxed opacity-0 invisible group-hover/dn:opacity-100 group-hover/dn:visible transition-all duration-200 z-50 pointer-events-none"
                   style="filter: drop-shadow(0 2px 8px rgba(217, 160, 0, 0.2));"
                 >
                   此名稱將作為使用者在系統中的識別名稱，用於案件指派與操作記錄。名稱不可與其他使用者重複。
@@ -214,7 +214,7 @@
             <input
               v-model="userForm.display_name"
               type="text"
-              class="w-full px-3 py-2 bg-slate-700 border border-slate-600 rounded text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
+              class="w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded text-slate-50 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
               placeholder="請輸入顯示名稱"
             />
           </div>
@@ -225,21 +225,22 @@
             <input
               v-model="userForm.email"
               type="email"
-              class="w-full px-3 py-2 bg-slate-700 border border-slate-600 rounded text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
+              class="w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded text-slate-50 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
               placeholder="請輸入電子郵件"
             />
           </div>
 
-          <!-- 角色（自己的不能改） -->
+          <!-- 角色（自己的不能改；專案負責人的也不能改） -->
           <div class="mb-4">
             <label class="block text-sm text-slate-400 mb-1">角色 <span class="text-red-400">*</span></label>
             <select
               v-model="userForm.role"
-              :disabled="editingSelf"
+              :disabled="roleLocked"
+              :title="projectLocked ? '專案負責人不能改成管理員' : ''"
               data-test="user-role"
               :class="[
-                'w-full px-3 py-2 border border-slate-600/40 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400',
-                editingSelf ? 'bg-slate-800 text-slate-500 cursor-not-allowed' : 'bg-slate-700 text-white'
+                'w-full px-3 py-2 border border-slate-600 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400',
+                roleLocked ? 'bg-slate-800 text-slate-500 cursor-not-allowed' : 'bg-slate-700 text-slate-50'
               ]"
             >
               <option v-for="role in availableRoles" :key="role.value" :value="role.value">
@@ -248,15 +249,20 @@
             </select>
           </div>
 
-          <!-- 歲修（管理員看得到全部，不用指派） -->
+          <!-- 專案（管理員看得到全部，不用指派） -->
           <div v-if="userForm.role !== ROOT" class="mb-4">
-            <label class="block text-sm text-slate-400 mb-1">歲修 <span class="text-red-400">*</span></label>
+            <label class="block text-sm text-slate-400 mb-1">專案 <span class="text-red-400">*</span></label>
             <select
               v-model="userForm.maintenance_id"
+              :disabled="projectLocked"
+              :title="projectLocked ? '專案負責人建立後不能換專案' : ''"
               data-test="user-maintenance"
-              class="w-full px-3 py-2 border border-slate-600/40 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400 bg-slate-700 text-white"
+              :class="[
+                'w-full px-3 py-2 border border-slate-600 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400',
+                projectLocked ? 'bg-slate-800 text-slate-500 cursor-not-allowed' : 'bg-slate-700 text-slate-50'
+              ]"
             >
-              <option value="" disabled>請選擇歲修</option>
+              <option value="" disabled>請選擇專案</option>
               <option v-for="m in maintenances" :key="m.id" :value="m.id">
                 {{ m.name || m.id }}
               </option>
@@ -280,14 +286,14 @@
             <button
               type="button"
               @click="showUserModal = false"
-              class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition"
+              class="btn-secondary"
             >
               取消
             </button>
             <button
               type="submit"
               data-test="user-save"
-              class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-sm rounded-lg transition disabled:opacity-50"
+              class="btn-primary"
               :disabled="saving || !isUserFormValid"
             >
               {{ saving ? '儲存中...' : '儲存' }}
@@ -305,9 +311,9 @@
       class="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
       @mousedown.self="showResetPasswordModal = false"
     >
-      <div class="modal-content bg-slate-900 border border-slate-700 rounded-lg w-full max-w-sm p-5">
+      <div class="modal-content bg-slate-900 border border-slate-700 rounded-xl w-full max-w-sm p-5">
         <div class="flex justify-between items-center mb-4">
-          <h3 class="text-lg font-bold text-white">重設密碼 - {{ resetPasswordTarget?.username }}</h3>
+          <h3 class="text-lg font-bold text-slate-50">重設密碼 - {{ resetPasswordTarget?.username }}</h3>
           <button @click="showResetPasswordModal = false" class="text-slate-400 hover:text-slate-200">
             <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
@@ -320,7 +326,7 @@
           <input
             v-model="newPassword"
             type="password"
-            class="w-full px-3 py-2 bg-slate-700 border border-slate-600 rounded text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
+            class="w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded text-slate-50 text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400"
             placeholder="至少 8 個字元"
             data-test="reset-password"
           />
@@ -331,13 +337,13 @@
           <button
             type="button"
             @click="showResetPasswordModal = false"
-            class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition"
+            class="btn-secondary"
           >
             取消
           </button>
           <button
             @click="resetPassword"
-            class="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white text-sm rounded-lg transition disabled:opacity-50"
+            class="btn-primary"
             :disabled="saving || newPassword.length < MIN_PASSWORD"
             data-test="reset-submit"
           >
@@ -355,7 +361,7 @@
       class="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
       @mousedown.self="showDeleteModal = false"
     >
-      <div class="modal-content bg-slate-900 border border-red-700/40 rounded-lg w-full max-w-sm p-5">
+      <div class="modal-content bg-slate-900 border border-red-700/40 rounded-xl w-full max-w-sm p-5">
         <h3 class="text-lg font-bold text-red-400 mb-4">確認刪除</h3>
         <p class="text-slate-300 mb-4">
           確定要刪除使用者「<span class="text-red-300 font-medium">{{ deleteTarget?.username }}</span>」嗎？
@@ -364,13 +370,13 @@
         <div class="flex justify-end gap-2">
           <button
             @click="showDeleteModal = false"
-            class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition"
+            class="btn-secondary"
           >
             取消
           </button>
           <button
             @click="deleteUser"
-            class="px-4 py-2 bg-red-600 hover:bg-red-500 text-white text-sm rounded-lg transition disabled:opacity-50"
+            class="btn-danger"
             :disabled="saving"
           >
             {{ saving ? '刪除中...' : '確認刪除' }}
@@ -385,6 +391,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import api from '@/utils/api'
+import HelpTip from '@/components/HelpTip.vue'
 import { usePendingUsersBadge } from '@/composables/usePendingUsersBadge'
 import { currentUser } from '@/utils/auth'
 import dayjs from 'dayjs'
@@ -409,7 +416,7 @@ const pendingUsers = computed(() => users.value.filter(u => !u.is_active))
 
 // 角色的值和後端一樣是大寫
 const ROOT = 'ROOT'
-const GUEST = 'GUEST'
+const OWNER = 'PM'
 const MIN_PASSWORD = 8
 
 const isSelf = (user) => !!user && user.id === currentUser.value?.id
@@ -418,12 +425,15 @@ const isSelf = (user) => !!user && user.id === currentUser.value?.id
 const showUserModal = ref(false)
 const editingUser = ref(null)
 const editingSelf = computed(() => isSelf(editingUser.value))
+// 專案負責人建立後，角色和專案都定了：不能升成管理員、不能換專案
+const projectLocked = computed(() => !!editingUser.value && editingUser.value.role !== ROOT)
+const roleLocked = computed(() => editingSelf.value || projectLocked.value)
 const userForm = ref({
   username: '',
   password: '',
   display_name: '',
   email: '',
-  role: GUEST,
+  role: OWNER,
   maintenance_id: '',
   is_active: true,
 })
@@ -440,7 +450,7 @@ const deleteTarget = ref(null)
 const isUserFormValid = computed(() => {
   const form = userForm.value
   if (!form.display_name?.trim()) return false
-  // 執秘和訪客一定要有歲修
+  // 專案負責人一定要有專案
   if (form.role !== ROOT && !form.maintenance_id) return false
   if (editingUser.value) return true
   return !!form.username.trim() && form.password.length >= MIN_PASSWORD && !!form.role
@@ -461,21 +471,15 @@ const formatDate = (dateStr) => {
 
 const getRoleLabel = (role) => {
   const labels = {
-    root: '👑 管理員',
-    pm: '📋 執秘',
-    guest: '👁️ 訪客',
+    root: 'root',
+    pm: '專案負責人',
+    guest: '舊訪客帳號（已不能登入）',
   }
   return labels[role?.toLowerCase()] || role
 }
 
-const getRoleBadgeClass = (role) => {
-  const classes = {
-    root: 'px-1.5 py-0.5 bg-amber-600/30 text-amber-400 text-xs rounded-md',
-    pm: 'px-1.5 py-0.5 bg-cyan-600/30 text-cyan-400 text-xs rounded-md',
-    guest: 'px-1.5 py-0.5 bg-slate-600/30 text-slate-400 text-xs rounded-md',
-  }
-  return classes[role?.toLowerCase()] || 'px-1.5 py-0.5 bg-slate-600/30 text-slate-400 text-xs rounded-md'
-}
+// 角色不是嚴重度：不用黃、紅，管理員只用資訊色區分
+const getRoleBadgeClass = (role) => (role?.toLowerCase() === 'root' ? 'tag info' : 'tag')
 
 const loadUsers = async () => {
   loading.value = true
@@ -495,7 +499,7 @@ const loadMaintenances = async () => {
     const response = await api.get('/maintenance')
     maintenances.value = response.data || []
   } catch (e) {
-    console.error('載入歲修列表失敗:', e)
+    console.error('載入專案列表失敗:', e)
   }
 }
 
@@ -511,7 +515,7 @@ const loadAvailableRoles = async () => {
 const openUserModal = async (user = null) => {
   modalLoading.value = true
   try {
-    // 重新載入歲修列表，確保有最新資料
+    // 重新載入專案列表，確保有最新資料
     await loadMaintenances()
 
     editingUser.value = user
@@ -531,7 +535,7 @@ const openUserModal = async (user = null) => {
         password: '',
         display_name: '',
         email: '',
-        role: GUEST,
+        role: OWNER,
         maintenance_id: '',
         is_active: true,
       }

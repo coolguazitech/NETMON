@@ -1,7 +1,7 @@
 """
-歲修累計活躍時間 Public Utility。
+專案累計活躍時間 Public Utility。
 
-提供統一的 API 讓任何服務取得某歲修目前的累計活躍秒數。
+提供統一的 API 讓任何服務取得某專案目前的累計活躍秒數。
 暫停期間計時器凍結，只計算 is_active=True 期間的累計時間。
 
 公式:
@@ -25,14 +25,14 @@ async def get_active_seconds(
     maintenance_id: str, session: AsyncSession
 ) -> float:
     """
-    取得歲修目前的累計活躍秒數（async 版本）。
+    取得專案目前的累計活躍秒數（async 版本）。
 
     Args:
-        maintenance_id: 歲修 ID
+        maintenance_id: 專案 ID
         session: AsyncSession
 
     Returns:
-        累計活躍秒數。找不到歲修時回傳 0.0。
+        累計活躍秒數。找不到施工時回傳 0.0。
     """
     stmt = select(MaintenanceConfig).where(
         MaintenanceConfig.maintenance_id == maintenance_id
@@ -53,14 +53,14 @@ def get_active_seconds_sync(
     maintenance_id: str, engine: Engine
 ) -> float:
     """
-    取得歲修目前的累計活躍秒數（sync 版本，供 Mock Server 使用）。
+    取得專案目前的累計活躍秒數（sync 版本，供 Mock Server 使用）。
 
     Args:
-        maintenance_id: 歲修 ID
+        maintenance_id: 專案 ID
         engine: Sync SQLAlchemy Engine
 
     Returns:
-        累計活躍秒數。找不到歲修時回傳 0.0。
+        累計活躍秒數。找不到施工時回傳 0.0。
     """
     with engine.connect() as conn:
         row = conn.execute(

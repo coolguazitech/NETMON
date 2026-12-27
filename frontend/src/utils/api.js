@@ -3,6 +3,7 @@
  * 統一處理 API 請求和錯誤分類
  */
 import axios from 'axios'
+import { DATA_CHANGED } from '@/utils/events'
 import { logoutAndRedirect } from './auth'
 
 // 建立 axios 實例
@@ -13,7 +14,9 @@ const api = axios.create({
 
 // 請求攔截器 - 自動附加 token
 api.interceptors.request.use((config) => {
+  // 沒登入的訪客帶訪客憑證（裡面是取的名字）
   const token = localStorage.getItem('auth_token')
+    || (localStorage.getItem('guest_mode') === '1' ? localStorage.getItem('guest_token') : null)
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
@@ -21,8 +24,17 @@ api.interceptors.request.use((config) => {
 })
 
 // 回應攔截器 - 處理 401 錯誤
+// 使用者改了東西（不是讀取）：通知畫面上靠這些資料的元件馬上重算，例如小助手的步驟
+const QUIET = ['/assistant/', '/auth/', '/system-logs']
+
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const { method = 'get', url = '' } = response.config || {}
+    if (method.toLowerCase() !== 'get' && !QUIET.some((part) => url.includes(part))) {
+      window.dispatchEvent(new CustomEvent(DATA_CHANGED))
+    }
+    return response
+  },
   (error) => {
     if (error.response?.status === 401) {
       logoutAndRedirect()

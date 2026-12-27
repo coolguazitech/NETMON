@@ -120,7 +120,7 @@ async def device_data(
     Returns:
         {項目: {"collected_at", "last_checked_at", "error", "rows": [...]}}
         還沒撈過的項目不會出現。鄰居項目的每一列多一個 remote_device_id：
-        鄰居若在同一個歲修的清冊裡，就是它的 devices.id，否則為 None。
+        鄰居若在同一個專案的清冊裡，就是它的 devices.id，否則為 None。
     """
     batches = await _batches_for_identity(session, identity)
 
@@ -234,7 +234,7 @@ def transceiver_issues(row: Any, link_up: bool = True) -> list[str] | None:
     用模組自己的告警門檻和設備自己標示的告警判斷，不靠人工設定的範圍。
 
     link_up=False：介面本身不是 up（備用埠、關閉的介面）。沒接光纖收光本來
-    就很低，所以不判收發光，只看溫度與電壓；該通卻斷掉的線由 Uplink 負責。
+    就很低，所以不判收發光，只看溫度與電壓；該通卻斷掉的線由 UPLINK 負責。
 
     Returns:
         None  — 沒有門檻也沒有設備告警資訊，無法判斷（例如資料來自 SNMP）
@@ -276,7 +276,7 @@ def _transceiver_row(row: dict[str, Any], down: set[str] = frozenset()) -> dict[
     issues = transceiver_issues(row, link_up)
     for key in _TRANSCEIVER_EXTRA:
         row.pop(key, None)
-    row["check"] = None if issues is None else ("；".join(issues) or "正常")
+    row["check"] = None if issues is None else ("；".join(issues) or "通過")
     if not link_up and row["check"] is not None:
         row["check"] += "（介面沒有 up，不判收發光）"
     return row

@@ -3,11 +3,11 @@
 
 部署的環境不能把檔案帶出來，只能複製文字，所以：
 - 內容要短：錯誤依內容分組計數，只留每組最後一筆的細節。
-- 內容要乾淨：設備名稱、IP、MAC、帳號、歲修名稱、網址、密碼一律換成代號，
+- 內容要乾淨：設備名稱、IP、MAC、帳號、專案名稱、網址、密碼一律換成代號，
   同一個東西在整份報告裡代號相同，仍然看得出「是不是同一台」。
 
 去識別化分三層（scrub()）：
-1. 已知的值：設定裡的密碼 / token、資料庫裡的設備名稱、歲修、帳號。
+1. 已知的值：設定裡的密碼 / token、資料庫裡的設備名稱、專案、帳號。
 2. 格式：網址、電子郵件、MAC、IPv4、長得像設備名稱的字串。
 3. 現場自訂的黑名單（選用）：data/diag_denylist.txt，每行一個正規表示式。
 
@@ -370,7 +370,7 @@ async def _maintenance(session: AsyncSession, mid: str) -> list[str]:
     for key, check in result["checks"].items():
         lines.append(
             f"[{key}] 通過 {check['pass_count']}/{check['total_count']}"
-            f"　不通過 {check['fail_count']}　待處理 {check['pending_count']}"
+            f"　不通過 {check['fail_count']}　待確認 {check['pending_count']}"
             f"　略過 {check['ignored_count']}"
         )
         # 同一種原因只列一次：數字換成 N 再分組
@@ -393,7 +393,7 @@ async def _maintenance(session: AsyncSession, mid: str) -> list[str]:
         "[客戶端] " + "　".join(
             f"{label} {clients.get(key, 0)}" for key, label in (
                 ("total", "共"), ("ok", "沒變"), ("moved", "換位置"), ("fail", "不通過"),
-                ("pending", "待處理"), ("missing", "消失"), ("uncertain", "位置不確定"), ("outside", "不在這批設備底下"),
+                ("pending", "待確認"), ("missing", "消失"), ("uncertain", "位置不確定"), ("outside", "不在這批設備底下"),
                 ("no_ip", "沒有 IP"),
             )
         )
@@ -500,10 +500,10 @@ async def build_report(
     ]
     for mid in maintenance_ids:
         try:
-            sections.append((f"歲修 {mid}", await _maintenance(session, mid)))
+            sections.append((f"專案 {mid}", await _maintenance(session, mid)))
         except Exception as exc:
             logger.exception("diagnostics: maintenance section failed")
-            sections.append((f"歲修 {mid}", [f"整理失敗：{type(exc).__name__}: {exc}"]))
+            sections.append((f"專案 {mid}", [f"整理失敗：{type(exc).__name__}: {exc}"]))
     for title, build in (
         (f"最近的撈取（{hours} 小時內）", _runs),
         (f"錯誤與警告（{hours} 小時內，同樣的合併）", _errors),

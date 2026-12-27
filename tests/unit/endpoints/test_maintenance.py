@@ -93,47 +93,45 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     await engine.dispose()
 
 
-async def test_a_new_maintenance_starts_paused_and_ids_are_kept_url_safe(env: Env) -> None:
-    created = await env.http.post("/maintenance", json={"id": "  M-1 ", "name": " 年度歲修 "})
+async def test_a_new_maintenance_is_active_right_away_and_ids_are_kept_url_safe(env: Env) -> None:
+    created = await env.http.post("/maintenance", json={"id": "  M-1 ", "name": " 年度專案 "})
     assert created.status_code == 200
     body = created.json()
-    assert (body["id"], body["name"], body["is_active"]) == ("M-1", "年度歲修", False)
+    assert (body["id"], body["name"], body["is_active"]) == ("M-1", "年度專案", True)
     assert "remaining_seconds" not in body and "max_seconds" not in body
 
     for bad in ("", "  ", "a/b", "有中文", "a b", "-x", "x" * 51):
         assert (await env.http.post("/maintenance", json={"id": bad})).status_code == 422, bad
     # 大小寫不同也算同一個
     again = await env.http.post("/maintenance", json={"id": "m-1"})
-    assert (again.status_code, again.json()["detail"]) == (400, "這個歲修 ID 已經有了")
+    assert (again.status_code, again.json()["detail"]) == (400, "這個專案 ID 已經有了")
 
 
-async def test_activating_collects_a_baseline_and_nothing_stops_it_later(env: Env) -> None:
-    await env.http.post("/maintenance", json={"id": "M-1", "tenant_group": "F18"})
-    on = (await env.http.patch("/maintenance/M-1/toggle-active")).json()
-    assert on["is_active"] is True and env.runs.started == [("M-1", "full")]
+async def test_at_most_three_maintenances_exist_at_once(env: Env) -> None:
+    for mid in ("M-1", "M-2", "M-3"):
+        assert (await env.http.post("/maintenance", json={"id": mid})).status_code == 200
+    full = await env.http.post("/maintenance", json={"id": "M-4"})
+    assert (full.status_code, full.json()["detail"]) == (400, "最多同時 3 個專案，請先刪除一個")
+    # 沒有暫停這件事了
+    assert (await env.http.patch("/maintenance/M-1/toggle-active")).status_code in (404, 405)
 
-    # 累計啟用再久，列表裡也只是告訴你啟用了多久
-    async with env.factory() as s:
-        config = (await s.execute(select(MaintenanceConfig))).scalars().one()
-        config.active_seconds_accumulated = 400 * 86400
-        await s.commit()
-    listed = (await env.http.get("/maintenance")).json()
-    assert listed[0]["is_active"] is True and listed[0]["active_seconds"] >= 400 * 86400
-
-    off = (await env.http.patch("/maintenance/M-1/toggle-active")).json()
-    assert off["is_active"] is False and len(env.runs.started) == 1
-    assert (await env.http.patch("/maintenance/NOPE/toggle-active")).status_code == 404
+    assert (await env.http.delete("/maintenance/M-1")).status_code == 200
+    assert (await env.http.post("/maintenance", json={"id": "M-4"})).status_code == 200
 
 
-async def test_only_root_manages_and_others_see_only_their_own(env: Env) -> None:
+async def test_only_root_manages_and_everyone_sees_every_project(env: Env) -> None:
     for mid in ("M-1", "M-2"):
         await env.http.post("/maintenance", json={"id": mid})
-    env.login(PM)
-    assert [m["id"] for m in (await env.http.get("/maintenance")).json()] == ["M-1"]
-    assert (await env.http.post("/maintenance", json={"id": "M-3"})).status_code == 403
-    assert (await env.http.patch("/maintenance/M-1/toggle-active")).status_code == 403
-    assert (await env.http.get("/maintenance/M-1/delete-preview")).status_code == 403
-    assert (await env.http.delete("/maintenance/M-1")).status_code == 403
+    for who in (PM, None):  # None：沒帶憑證的訪客
+        if who is None:
+            env.app.dependency_overrides.pop(get_current_user)
+        else:
+            env.login(who)
+        listed = await env.http.get("/maintenance")
+        assert sorted(m["id"] for m in listed.json()) == ["M-1", "M-2"], who
+        assert (await env.http.post("/maintenance", json={"id": "M-3"})).status_code == 403
+        assert (await env.http.get("/maintenance/M-1/delete-preview")).status_code == 403
+        assert (await env.http.delete("/maintenance/M-1")).status_code == 403
 
 
 async def test_old_unused_endpoints_are_gone(env: Env) -> None:

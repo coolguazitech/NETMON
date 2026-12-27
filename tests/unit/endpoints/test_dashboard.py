@@ -154,11 +154,10 @@ class TestGetMaintenanceSummary:
         assert data["overall"]["pass_rate"] == 96.0
 
     @pytest.mark.anyio
-    async def test_maintenance_access_checked(self, guest_user):
-        """Guest accessing a maintenance they are NOT assigned to gets 403."""
+    async def test_owner_of_another_maintenance_can_read(self, pm_user):
+        """Reading is open to everyone: a PM of MAINT-001 can look at MAINT-999."""
         session = _mock_session()
-        # guest_user is assigned to MAINT-001, so accessing MAINT-999 is forbidden
-        app = _create_app(user_override=guest_user, session_override=session)
+        app = _create_app(user_override=pm_user, session_override=session)
 
         with patch(
             "app.api.endpoints.dashboard.acceptance.dashboard_summary",
@@ -170,11 +169,11 @@ class TestGetMaintenanceSummary:
             ) as client:
                 resp = await client.get("/maintenance/MAINT-999/summary")
 
-        assert resp.status_code == 403
+        assert resp.status_code == 200
 
     @pytest.mark.anyio
-    async def test_guest_can_access_own_maintenance(self, guest_user):
-        """Guest accessing their own assigned maintenance should succeed."""
+    async def test_guest_without_token_can_read(self):
+        """No Authorization header = guest: the summary is still readable."""
         session = _mock_session()
 
         fake_summary = {
@@ -189,7 +188,7 @@ class TestGetMaintenanceSummary:
             },
         }
 
-        app = _create_app(user_override=guest_user, session_override=session)
+        app = _create_app(session_override=session)  # no user override: no token
 
         with patch(
             "app.api.endpoints.dashboard.acceptance.dashboard_summary",
@@ -230,6 +229,12 @@ class TestGetIndicatorDetails:
                         {"device_id": 3, "device": "SW03", "ip": "10.0.0.3",
                          "state": "pending", "reason": "等待 AI 解析", "ignored": False},
                     ],
+                    "passed": [
+                        {"device_id": 5, "device": "sw05", "ip": "10.0.0.5",
+                         "state": "pass", "reason": "", "ignored": False},
+                        {"device_id": 4, "device": "SW04", "ip": "10.0.0.4",
+                         "state": "pass", "reason": "", "ignored": False},
+                    ],
                 },
             },
         }
@@ -259,6 +264,8 @@ class TestGetIndicatorDetails:
         assert data["pending_count"] == 1
         assert [f["state"] for f in data["failures"]] == ["fail", "fail", "pending"]
         assert "items" not in data
+        # 通過的也列出來：不同意判定時才有地方改
+        assert [p["device"] for p in data["passed"]] == ["SW04", "sw05"]
 
     @pytest.mark.anyio
     async def test_unknown_indicator_returns_error(self, root_user):
@@ -279,13 +286,14 @@ class TestGetIndicatorDetails:
         assert "error" in resp.json()
 
     @pytest.mark.anyio
-    async def test_guest_wrong_maintenance_returns_403(self, guest_user):
-        """Guest trying to access details for wrong maintenance."""
+    async def test_guest_can_read_details_of_any_maintenance(self):
+        """No token (guest) can read the details of any maintenance."""
         session = _mock_session()
-        app = _create_app(user_override=guest_user, session_override=session)
+        app = _create_app(session_override=session)
 
         with patch(
-            "app.api.endpoints.dashboard.acceptance.evaluate", AsyncMock(),
+            "app.api.endpoints.dashboard.acceptance.evaluate",
+            AsyncMock(return_value=self._report()),
         ):
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
@@ -294,4 +302,5 @@ class TestGetIndicatorDetails:
                     "/maintenance/MAINT-999/indicator/transceiver/details"
                 )
 
-        assert resp.status_code == 403
+        assert resp.status_code == 200
+        assert "error" not in resp.json()

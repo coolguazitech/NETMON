@@ -142,6 +142,20 @@ async def test_auto_collect_uses_client_scope_and_waits(
 
     monkeypatch.setattr(discovery, "get_discovery_service", FakeDiscovery)
 
+    # 還沒做過第一次快照：系統不會自己先撈
+    await SchedulerService()._run_auto_collect()
+    assert events == []
+
+    from datetime import datetime, timedelta, timezone
+
+    from app.db.models import CollectionRun as Run
+
+    async with factory() as session:
+        session.add(Run(
+            maintenance_id="A", trigger="manual", status="done", stage="done", scope="client",
+            started_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1),
+        ))
+        await session.commit()
     await SchedulerService()._run_auto_collect()
 
     # 從沒完整撈過：這一次連其他項目一起撈

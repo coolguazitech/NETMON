@@ -72,7 +72,7 @@ class ClientCollectionService:
         主入口：從 DB 讀取已採集的資料，組裝 ClientRecord。
 
         Args:
-            maintenance_id: 歲修 ID
+            maintenance_id: 專案 ID
             snapshot: True = 一次撈取剛結束，每個 Client 都留下一筆快照
                 （畫面上的一欄）。False = 兩次撈取之間的例行拼裝，只在
                 資料有變時才寫，而且不算快照。
@@ -329,15 +329,16 @@ class ClientCollectionService:
                     maintenance_id,
                 )
 
-        # 清理超過 7 天的舊資料
-        async with get_session_context() as session:
-            deleted = await self._cleanup_old_records(
-                session=session,
-                maintenance_id=maintenance_id,
-                retention_days=7,
-            )
-            if deleted > 0:
-                results["deleted_old_records"] = deleted
+        # 清理超過 7 天的舊資料：只在一次撈取結束後做，不用每分鐘掃一遍
+        if snapshot:
+            async with get_session_context() as session:
+                deleted = await self._cleanup_old_records(
+                    session=session,
+                    maintenance_id=maintenance_id,
+                    retention_days=7,
+                )
+                if deleted > 0:
+                    results["deleted_old_records"] = deleted
 
         logger.info(
             "Client collection done for %s: %d records",
@@ -384,7 +385,7 @@ class ClientCollectionService:
         Returns:
             寫入的記錄數量。
         """
-        # 一次載入此歲修所有 LatestClientRecord（以 client_id 為 key）
+        # 一次載入此專案所有 LatestClientRecord（以 client_id 為 key）
         latest_stmt = select(LatestClientRecord).where(
             LatestClientRecord.maintenance_id == maintenance_id,
         )
@@ -590,7 +591,7 @@ class ClientCollectionService:
     ) -> int:
         """清理超過保留期限的舊 ClientRecord。
 
-        每個 Client 的第一份快照永遠留著：它是比對的基準。清單常常在歲修前
+        每個 Client 的第一份快照永遠留著：它是比對的基準。清單常常在維修前
         好幾天就建好，基準被清掉的話，比對會悄悄變成「跟比較晚的那一份比」。
         """
         from sqlalchemy import delete, func

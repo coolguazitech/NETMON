@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.endpoints.auth import (
@@ -19,8 +19,8 @@ from app.api.endpoints.auth import (
 from app.core import roles
 from app.core.enums import TenantGroup
 from app.db.base import get_async_session
-from app.db.models import CollectionError, CollectionRun, Device, DeviceIdentity
-from app.services import auto_collect, device_data, inventory, links, version_check
+from app.db.models import CollectionRun, Device
+from app.services import acceptance, auto_collect, device_data, inventory, links, version_check
 from app.services.ai_client import get_ai_client
 from app.services.system_log import audit
 from app.services.device_collection import SCOPE_CLIENT, SCOPE_FULL
@@ -61,6 +61,8 @@ class DeviceOut(BaseModel):
     description: str | None
     # 設備在拓樸裡的角色；名稱看不出來時為 None
     role: str | None = None
+    # 標成閘道、角色卻不是 RT
+    gateway_role_wrong: bool = False
 
 
 class RunOut(BaseModel):
@@ -88,6 +90,10 @@ class InventoryOut(BaseModel):
     full_queued: bool = False
     # 上一次「全部項目」撈取的時間
     last_full_collect: datetime | None = None
+    # 第一次「全部項目」撈取的時間：維修前的基準
+    first_full_collect: datetime | None = None
+    # 設備清單動過之後還沒重撈：畫面上的資料是異動前的
+    list_changed: bool = False
 
 
 class AutoCollectIn(BaseModel):
@@ -183,6 +189,7 @@ def _device_out(d: Device) -> DeviceOut:
         is_gateway=bool(d.is_gateway),
         description=d.description,
         role=roles.role_of(d.hostname),
+        gateway_role_wrong=bool(d.is_gateway) and not roles.can_be_gateway(d.hostname),
     )
 
 
@@ -220,22 +227,6 @@ async def _get_device(
     return device
 
 
-async def _collect_after_change(maintenance_id: str, user: dict[str, Any]) -> None:
-    """設備清單有異動（移除設備、改了閘道）：馬上把全部資料重撈一次。
-
-    已經有一次在跑、或歲修還沒設定廠區時什麼都不做 — 異動本身已經存好了。
-    """
-    try:
-        await get_discovery_service().start(
-            maintenance_id,
-            trigger="manual",
-            triggered_by=user.get("username"),
-            scope=SCOPE_FULL,
-        )
-    except DiscoveryError:
-        pass
-
-
 # ===== Endpoints =====
 
 
@@ -249,7 +240,7 @@ async def get_inventory(
     check_maintenance_access(user, maintenance_id)
     maintenance = await inventory.get_maintenance(session, maintenance_id)
     if maintenance is None:
-        raise HTTPException(status_code=404, detail="歲修不存在")
+        raise HTTPException(status_code=404, detail="專案不存在")
 
     devices = (
         await session.execute(
@@ -257,6 +248,7 @@ async def get_inventory(
         )
     ).scalars().all()
 
+    last_full = await auto_collect.last_full_collect(session, maintenance_id)
     return InventoryOut(
         maintenance_id=maintenance_id,
         tenant_group=maintenance.tenant_group,
@@ -267,7 +259,9 @@ async def get_inventory(
         run=_run_out(await latest_run(session, maintenance_id)),
         auto_collect_minutes=auto_collect.minutes_of(maintenance),
         full_queued=get_discovery_service().full_queued(maintenance_id),
-        last_full_collect=await auto_collect.last_full_collect(session, maintenance_id),
+        last_full_collect=last_full,
+        first_full_collect=await auto_collect.first_full_collect(session, maintenance_id),
+        list_changed=auto_collect.list_changed_since(maintenance, last_full),
     )
 
 
@@ -287,7 +281,7 @@ async def set_auto_collect(
             f"{auto_collect.MAX_MINUTES} 分鐘之間，或 0（不自動撈）",
         )
     if not await auto_collect.set_minutes(session, maintenance_id, body.minutes):
-        raise HTTPException(status_code=404, detail="歲修不存在")
+        raise HTTPException(status_code=404, detail="專案不存在")
     await session.commit()
     await _audit(
         user, maintenance_id,
@@ -303,10 +297,10 @@ async def set_fab(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, str]:
-    """設定歲修的廠區（決定 Ping 服務要打哪一個廠區）。"""
+    """設定專案的廠區（決定 Ping 服務要打哪一個廠區）。"""
     check_maintenance_access(user, maintenance_id)
     if await inventory.get_maintenance(session, maintenance_id) is None:
-        raise HTTPException(status_code=404, detail="歲修不存在")
+        raise HTTPException(status_code=404, detail="專案不存在")
     await inventory.set_fab(session, maintenance_id, body.tenant_group)
     await session.commit()
     await _audit(user, maintenance_id, f"廠區設成 {body.tenant_group.value}")
@@ -320,10 +314,13 @@ async def add_devices(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> AddDevicesOut:
-    """貼上 IP 清單。合法的 IP 加入清冊，並（預設）立刻開始探索。"""
+    """貼上 IP 清單。合法的 IP 加入清冊，並（預設）立刻認識新設備（Ping + 辨識）。
+
+    不跟著撈資料：清單常常要調好幾次，每次都全部重撈會打爆設備、API 和 AI。
+    """
     check_maintenance_access(user, maintenance_id)
     if await inventory.get_maintenance(session, maintenance_id) is None:
-        raise HTTPException(status_code=404, detail="歲修不存在")
+        raise HTTPException(status_code=404, detail="專案不存在")
 
     gateways = inventory.parse_ip_list(body.gateway_ips)
     parsed = inventory.parse_ip_list(
@@ -348,6 +345,9 @@ async def add_devices(
     except inventory.FabNotSetError:
         raise HTTPException(status_code=400, detail="請先選擇廠區") from None
     if gateways.valid:
+        await _require_gateway_role(
+            session, maintenance_id, Device.ip_address.in_(gateways.valid),
+        )
         await session.execute(
             update(Device)
             .where(
@@ -357,6 +357,8 @@ async def add_devices(
             .values(is_gateway=True)
         )
 
+    if result.added or gateways.valid:
+        await auto_collect.mark_list_changed(session, maintenance_id)
     # 探索在背景用自己的連線讀設備，必須先讓這批設備落地
     await session.commit()
     if result.added:
@@ -369,12 +371,11 @@ async def add_devices(
     run_id: int | None = None
     if body.discover:
         try:
-            # 清單有異動：認識新設備後接著把全部資料撈一次
+            # 只認識新設備；資料等使用者調整完再撈
             run_id, _ = await get_discovery_service().start(
                 maintenance_id,
                 trigger="manual",
                 triggered_by=user.get("username"),
-                scope=SCOPE_FULL,
             )
         except DiscoveryError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
@@ -402,6 +403,8 @@ async def update_device(
     if body.in_acceptance is not None:
         device.in_acceptance = body.in_acceptance
     if body.is_gateway is not None:
+        if body.is_gateway and not roles.can_be_gateway(device.hostname):
+            raise HTTPException(status_code=400, detail=_gateway_role_error([_name(device)]))
         device.is_gateway = body.is_gateway
     if body.description is not None:
         device.description = body.description or None
@@ -414,12 +417,25 @@ async def update_device(
         changes.append("標成閘道" if body.is_gateway else "取消閘道")
     if body.description is not None:
         changes.append("改備註")
+    if body.is_gateway is not None:
+        await auto_collect.mark_list_changed(session, maintenance_id)
     await session.commit()
     if changes:
         await _audit(user, maintenance_id, f"設備 {_name(device)}：{'、'.join(changes)}")
-    if body.is_gateway is not None:
-        await _collect_after_change(maintenance_id, user)
     return out
+
+
+@router.get("/{maintenance_id}/devices/{device_id}/removal-impact")
+async def removal_impact(
+    maintenance_id: str,
+    device_id: int,
+    user: Annotated[dict[str, Any], Depends(get_current_user)],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, Any]:
+    """移除這台設備會連帶影響什麼（按下確定之前給使用者看）。"""
+    check_maintenance_access(user, maintenance_id)
+    device = await _get_device(session, maintenance_id, device_id)
+    return await inventory.removal_impact(session, device)
 
 
 @router.delete("/{maintenance_id}/devices/{device_id}")
@@ -429,22 +445,14 @@ async def delete_device(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, bool]:
-    """從清冊移除（輸入錯誤時用）。設備不再使用請改用「下線」，資料才會保留。"""
+    """從清冊移除（輸入錯誤時用），撈到的資料一起刪掉。設備不再使用請改用「不列入驗收」，資料才會保留。"""
     check_maintenance_access(user, maintenance_id)
     device = await _get_device(session, maintenance_id, device_id)
-    # 不依賴資料庫的 ON DELETE CASCADE（SQLite 預設不啟用）
-    await session.execute(
-        delete(DeviceIdentity).where(DeviceIdentity.device_id == device.id)
-    )
-    # 撈取失敗的紀錄留著會被當成「還有設備沒撈到」
-    await session.execute(
-        delete(CollectionError).where(CollectionError.device_id == device.id)
-    )
     name = _name(device)
-    await session.delete(device)
+    await inventory.remove_device(session, device)
+    await auto_collect.mark_list_changed(session, maintenance_id)
     await session.commit()
     await _audit(user, maintenance_id, f"從清單移除設備 {name}", level="WARNING")
-    await _collect_after_change(maintenance_id, user)
     return {"deleted": True}
 
 
@@ -577,6 +585,26 @@ async def get_summary(
         summary[device_id]["version_check"] = check
     if any(c and c["verdict"] == version_check.PENDING for c in checks.values()):
         version_check.ensure_judging(maintenance_id)
+
+    # 錯誤計數：有計數不等於有問題，比基準增加的介面才要標出來
+    devices = list(
+        (await session.execute(select(Device).where(Device.maintenance_id == maintenance_id))).scalars()
+    )
+    for device_id, (grown, _) in (await acceptance.error_growth_by_device(session, maintenance_id, devices)).items():
+        if device_id in summary:
+            summary[device_id]["error_growing"] = len(grown)
+
+    # 每台設備每個驗收項目的結果：這一頁的顏色照這個標，和「總覽」才會一致
+    report = await acceptance.evaluate(session, maintenance_id)
+    for entry in summary.values():
+        entry["accept"] = {}   # 沒有列在某個項目裡 = 那個項目對這台沒有意見
+    for key, check in (report.get("checks") or {}).items():
+        for unit in check.get("items") or []:
+            entry = summary.get(unit["device_id"])
+            if entry is not None:
+                entry["accept"][key] = (
+                    "ignored" if unit.get("ignored") else unit["state"]
+                )
     return summary
 
 
@@ -715,9 +743,9 @@ async def put_acceptance_scope(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, int]:
-    """一次標記多台設備「歲修後還在 / 歲修後下線」。
+    """一次標記多台設備「維修後還在 / 維修後下線」。
 
-    歲修後下線的舊設備照常撈取（它身上的 Client 是歲修前的基準），
+    維修後下線的舊設備照常撈取（它身上的 Client 是維修前的基準），
     只是不納入設備驗收。
     """
     check_maintenance_access(user, maintenance_id)
@@ -740,7 +768,7 @@ async def put_acceptance_scope(
 
 
 class ErrorBaselineIn(BaseModel):
-    # None = 這場歲修所有列入驗收的設備
+    # None = 這個專案所有列入驗收的設備
     device_ids: list[int] | None = Field(default=None, max_length=5000)
 
 
@@ -764,6 +792,20 @@ async def put_error_baseline(
     return {"updated": updated}
 
 
+def _gateway_role_error(names: list[str]) -> str:
+    return f"只有角色是 RT 的設備可以當閘道：{'、'.join(names)} 不是 RT"
+
+
+async def _require_gateway_role(session: AsyncSession, maintenance_id: str, which: Any) -> None:
+    """要標成閘道的設備，已經知道名稱的必須是 RT；還沒辨識出名稱的先放行，辨識後再標出來。"""
+    found = await session.execute(
+        select(Device).where(Device.maintenance_id == maintenance_id, which)
+    )
+    wrong = [_name(d) for d in found.scalars() if not roles.can_be_gateway(d.hostname)]
+    if wrong:
+        raise HTTPException(status_code=400, detail=_gateway_role_error(wrong))
+
+
 class GatewaysIn(BaseModel):
     device_ids: list[int] = Field(min_length=1, max_length=5000)
     is_gateway: bool
@@ -781,6 +823,8 @@ async def put_gateways(
     只有閘道會被撈 ARP 表，用來把 Client 的 MAC 配上 IP。
     """
     check_maintenance_access(user, maintenance_id)
+    if body.is_gateway:
+        await _require_gateway_role(session, maintenance_id, Device.id.in_(body.device_ids))
     result = await session.execute(
         update(Device)
         .where(
@@ -791,16 +835,25 @@ async def put_gateways(
     )
     updated = result.rowcount or 0
     if updated:
+        await auto_collect.mark_list_changed(session, maintenance_id)
         await session.commit()
         await _audit(
             user, maintenance_id,
             f"把 {updated} 台設備{'標成' if body.is_gateway else '取消'}閘道",
         )
-        await _collect_after_change(maintenance_id, user)
     return {"updated": updated}
 
 
-# ===== Uplink 核對（含 Port-Channel）=====
+# ===== UPLINK 核對（含 Port-Channel）=====
+
+
+class UplinkExpectedIn(BaseModel):
+    # 哪一組（沒綁 Port-Channel 的那幾條是 None）
+    port_channel: str | None = Field(default=None, max_length=100)
+    # 本機的哪一個埠；沒給 = 整組
+    local: str | None = Field(default=None, max_length=100)
+    # 應該接到哪一台；None = 目前都沒看到正確的鄰居
+    peer: str | None = Field(default=None, max_length=200)
 
 
 class UplinkConfirmIn(BaseModel):
@@ -808,6 +861,8 @@ class UplinkConfirmIn(BaseModel):
     # True = 判定（通過或不通過）；False = 取消判定
     confirmed: bool = True
     verdict: Literal["pass", "fail"] = "pass"
+    # 判一台不通過時：每一組應該接到哪一台
+    expected: list[UplinkExpectedIn] | None = Field(default=None, max_length=200)
 
 
 class UplinkTrackIn(BaseModel):
@@ -837,7 +892,7 @@ async def get_uplinks(
     user: Annotated[dict[str, Any], Depends(get_current_user)],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """每台設備目前的 Uplink（以 Port-Channel 為單位）與核對狀態。"""
+    """每台設備目前的 UPLINK（以 Port-Channel 為單位）與核對狀態。"""
     check_maintenance_access(user, maintenance_id)
     return await _uplinks_out(session, maintenance_id)
 
@@ -849,11 +904,12 @@ async def put_uplink_confirm(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """把這幾台設備目前的 Uplink 記成核對過（或取消）。"""
+    """把這幾台設備目前的 UPLINK 記成核對過（或取消）。"""
     check_maintenance_access(user, maintenance_id)
     updated = await links.confirm_uplinks(
         session, maintenance_id, body.device_ids, body.confirmed, user.get("username"),
         body.verdict,
+        [want.model_dump() for want in body.expected] if body.expected else None,
     )
     await session.commit()
     if updated:
@@ -861,7 +917,7 @@ async def put_uplink_confirm(
             "取消判定" if not body.confirmed
             else "判定不通過" if body.verdict == "fail" else "核對通過"
         )
-        await _audit(user, maintenance_id, f"{action} {updated} 台設備的 Uplink")
+        await _audit(user, maintenance_id, f"{action} {updated} 台設備的 UPLINK")
     return {**await _uplinks_out(session, maintenance_id), "updated": updated}
 
 
@@ -872,7 +928,7 @@ async def put_uplink_track(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """追蹤（置頂）或取消追蹤這幾台設備的 Uplink。"""
+    """追蹤（置頂）或取消追蹤這幾台設備的 UPLINK。"""
     check_maintenance_access(user, maintenance_id)
     updated = await links.track_uplinks(
         session, maintenance_id, body.device_ids, body.tracked,

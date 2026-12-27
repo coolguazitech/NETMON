@@ -1,4 +1,4 @@
-"""通訊錄：每場歲修一份，分類最多兩層。"""
+"""通訊錄：每個專案一份，分類最多兩層。"""
 from __future__ import annotations
 
 import csv
@@ -111,7 +111,7 @@ async def _enter(session: AsyncSession, user: dict[str, Any], maintenance_id: st
         )
     )
     if found is None:
-        raise HTTPException(status_code=404, detail="找不到這場歲修")
+        raise HTTPException(status_code=404, detail="找不到這個專案")
 
 
 def _field_problem(values: dict[str, Any]) -> str | None:
@@ -191,7 +191,7 @@ def _digits(value: str | None) -> str:
 
 
 def _identity(name: str | None, mobile: str | None, phone: str | None) -> tuple[str, str]:
-    """同一場歲修裡，姓名相同、手機（沒有手機就看電話）也相同，就是同一個人。"""
+    """同一個專案裡，姓名相同、手機（沒有手機就看電話）也相同，就是同一個人。"""
     return ((name or "").strip().casefold(), _digits(mobile) or _digits(phone))
 
 
@@ -518,12 +518,12 @@ async def import_csv(
     return {**result, "skipped_total": len(skipped), "skipped": skipped[:MAX_REPORTED_SKIPS]}
 
 
-# ── 從其他歲修複製 ───────────────────────────────────────────────
+# ── 從其他專案複製 ───────────────────────────────────────────────
 
 
 @router.get("/{maintenance_id}/copy-sources")
 async def copy_sources(maintenance_id: str, user: Root, session: Session) -> list[dict[str, Any]]:
-    """有通訊錄可以複製的其他歲修。"""
+    """有通訊錄可以複製的其他專案。"""
     await _enter(session, user, maintenance_id)
     result = await session.execute(
         select(MaintenanceConfig.maintenance_id, MaintenanceConfig.name, func.count(Contact.id))

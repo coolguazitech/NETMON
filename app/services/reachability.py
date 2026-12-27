@@ -1,7 +1,7 @@
 """
 設備可達性：定時 Ping 清冊裡的設備，只在狀態改變時寫資料庫。
 
-一個歲修一次請求（一次歲修只有一個廠區）。200 台設備在狀態穩定時，
+一個專案一次請求（一次專案只有一個廠區）。200 台設備在狀態穩定時，
 每一輪是 1 次查詢 + 0 次寫入。
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ async def refresh_reachability(
     session_factory: SessionFactory | None = None,
     ping: PingFn | None = None,
 ) -> dict[str, int]:
-    """Ping 一個歲修的所有未下線設備，回寫有變化的。
+    """Ping 一個專案的所有未下線設備，回寫有變化的。
 
     Ping 服務沒有回答的 IP 維持原狀（不知道 ≠ 不通）。
 

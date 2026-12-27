@@ -2,7 +2,7 @@
 動態閾值設定服務（per-maintenance）。
 
 提供 indicator 閾值的動態覆寫機制：
-- DB 持久化（ThresholdConfig 每歲修一行）
+- DB 持久化（ThresholdConfig 每專案一行）
 - 記憶體快取（避免每次 evaluate 都查 DB）
 - .env 預設值 fallback
 
@@ -88,9 +88,9 @@ async def ensure_cache(
     maintenance_id: str,
 ) -> None:
     """
-    確保指定歲修的閾值快取已載入。
+    確保指定專案的閾值快取已載入。
 
-    如果快取中已有該歲修的資料，跳過。
+    如果快取中已有該專案的資料，跳過。
     在 evaluate 前呼叫，確保 get_threshold() 能讀到覆寫值。
     """
     if maintenance_id in _cache:
@@ -143,7 +143,7 @@ async def update_thresholds(
     更新閾值覆寫。寫 DB + 刷新快取。
 
     Args:
-        maintenance_id: 歲修 ID
+        maintenance_id: 專案 ID
         updates: 要更新的欄位。值為 None 表示清除覆寫（恢復預設）。
 
     Returns:
@@ -191,7 +191,7 @@ async def reset_thresholds(
     maintenance_id: str,
 ) -> dict[str, Any]:
     """
-    清除指定歲修的所有覆寫，恢復 .env 預設值。
+    清除指定專案的所有覆寫，恢復 .env 預設值。
 
     Returns:
         重置後的完整閾值。

@@ -1,15 +1,15 @@
 <template>
   <div
-    class="fixed inset-0 bg-black/70 flex items-center justify-center z-[70] p-4"
+    class="fixed inset-0 bg-black/60 flex items-center justify-center z-[70] p-4"
     data-test="ai-settings"
     @mousedown.self="$emit('close')"
   >
     <form
-      class="bg-slate-800 border border-slate-600/40 rounded-2xl shadow-2xl w-full max-w-lg p-5 max-h-[90vh] overflow-y-auto"
+      class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-lg p-5 max-h-[90vh] overflow-y-auto"
       @submit.prevent="save"
     >
       <div class="flex items-center justify-between mb-1">
-        <h3 class="text-lg font-bold text-white">AI 設定</h3>
+        <h3 class="text-lg font-bold text-slate-50">AI 設定<HelpTip class="ml-2.5">系統會向這個網址發問（OpenAI 格式），用來判定版本、解析讀不懂的設備輸出。網址留空就是不使用 AI，系統照常運作，只是這些地方要人工確認。</HelpTip></h3>
         <span
           v-if="loaded"
           class="px-2 py-0.5 text-xs rounded"
@@ -17,10 +17,7 @@
           data-test="ai-state"
         >{{ form.base_url.trim() ? '使用 AI' : '不使用 AI' }}</span>
       </div>
-      <p class="mb-3 text-xs text-slate-400">
-        系統會向這個網址發問（OpenAI 格式），用來判定版本、解析讀不懂的設備輸出。
-        網址留空就是不使用 AI，系統照常運作，只是這些地方要人工確認。
-      </p>
+      <div class="mb-3"></div>
 
       <p v-if="loadError" class="text-sm text-red-300" data-test="ai-load-error">
         {{ loadError }}
@@ -95,7 +92,7 @@
         <div class="flex items-center gap-2 mt-4">
           <button
             type="button"
-            class="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed"
+            class="btn-secondary"
             :disabled="!!problem || !form.base_url.trim() || testing"
             data-test="ai-test"
             @click="test"
@@ -103,20 +100,20 @@
           <button
             v-if="source === 'ui'"
             type="button"
-            class="px-3 py-2 text-slate-400 hover:text-white text-xs transition"
+            class="px-3 py-2 text-slate-400 hover:text-slate-50 text-xs transition"
             data-test="ai-reset"
             @click="reset"
           >改回設定檔的值</button>
           <span class="flex-1"></span>
           <button
             type="button"
-            class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition"
+            class="btn-secondary"
             data-test="ai-close"
             @click="$emit('close')"
           >關閉</button>
           <button
             type="submit"
-            class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-sm rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed"
+            class="btn-primary"
             :disabled="!!problem || saving"
             data-test="ai-save"
           >{{ saving ? '儲存中…' : '儲存' }}</button>
@@ -129,6 +126,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import api from '@/utils/api'
+import HelpTip from '@/components/HelpTip.vue'
 
 defineEmits(['close'])
 
@@ -252,6 +250,6 @@ onMounted(load)
   @apply mt-1 text-xs text-slate-500;
 }
 .field {
-  @apply w-full px-3 py-2 bg-slate-900 border border-slate-600/40 rounded-lg text-white text-sm focus:outline-none focus:ring-1 focus:ring-cyan-400;
+  @apply w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded-lg text-slate-50 text-sm focus:outline-none focus:border-cyan-500;
 }
 </style>

@@ -2,7 +2,7 @@
 Client 快照時間軸：每次撈取留下的一份快照是一欄，逐欄比對找出要注意的地方。
 
 嚴重程度（由高到低，畫面也照這個順序排）：
-1. Ping 不通：第一次 Ping 得到、現在不通。第一次就不通的不算（不是歲修造成的）
+1. Ping 不通：第一次 Ping 得到、現在不通。第一次就不通的不算（不是這次維修造成的）
 2. 最新一次突然沒資料：以前採集得到，最新一次沒有（含整個 Client 消失）
 3. 這次沒看到：最新一次沒有任何設備看到它，但上一次還在 — 可能只是 MAC 表
    老化了，等下一次撈取再確認；連續兩次都沒看到才算消失
@@ -24,7 +24,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import CaseStatus
-from app.db.models import Case, CaseNote, ClientRecord, MaintenanceMacList
+from app.db.models import Case, CaseNote, CaseWatch, ClientRecord, MaintenanceMacList
 
 # 每次快照寫一筆這個 MAC 的標記，用來列出「有哪幾次快照」
 SNAPSHOT_MARK = "__SNAPSHOT__"
@@ -44,7 +44,7 @@ LABELS: dict[str, str] = {
     "acl_rules_applied": "ACL",
 }
 
-# 接在哪台交換器、哪個介面：歲修時設備常常整台換掉，換了位置不算問題，只是讓人看得到
+# 接在哪台交換器、哪個介面：施工時設備常常整台換掉，換了位置不算問題，只是讓人看得到
 LOCATION = frozenset({"switch_hostname", "interface_name"})
 # 匯出的欄位順序：要看的指標在前，位置放最後
 EXPORT_ORDER: tuple[str, ...] = (
@@ -59,20 +59,13 @@ NOT_COLLECTED: dict[str, tuple[str, ...]] = {
 # 設備有回應、但這個值它自己不知道（Port 沒連線時的速率、不回報雙工的介面）
 _NO_VALUE = frozenset({"unknown"})
 
-STATUS_PING_FAIL = "ping_fail"
-STATUS_LOST = "lost"
-STATUS_UNSEEN = "unseen"
-STATUS_CHANGED = "changed"
+# 三種狀態：不通過、待確認、通過
+STATUS_FAIL = "fail"
 STATUS_OK = "ok"
-STATUS_ORDER = (STATUS_PING_FAIL, STATUS_LOST, STATUS_UNSEEN, STATUS_CHANGED, STATUS_OK)
-# 清單另外幾個篩選：歲修開始後才出現的、使用者略過的、
-# 歲修前就 Ping 不通的（不算歲修造成的，判定上是正常，但清單裡和「正常」分開）
-FILTER_NEW = "new"
-FILTER_IGNORED = "ignored"
-FILTER_WAS_DOWN = "was_down"
-FILTERS = (*STATUS_ORDER, FILTER_NEW, FILTER_IGNORED, FILTER_WAS_DOWN)
-WAS_DOWN_LABEL = "歲修前就不通"
-NEW_DOWN_LABEL = "出現時就不通"  # 歲修開始後才出現，而且一出現就不通
+STATUS_PENDING = "pending"
+STATUS_ORDER = (STATUS_FAIL, STATUS_PENDING, STATUS_OK)
+FILTER_IGNORED = "ignored"   # 使用者略過的：只影響排序，照常監控、照常算
+FILTERS = (*STATUS_ORDER, FILTER_IGNORED)
 
 # 格子的狀態
 CELL_VALUE = "value"      # 有值，跟上一個有採集到的值一樣（或是第一個值）
@@ -166,11 +159,13 @@ class Analysis:
     ping_fail: bool = False    # 第一次 Ping 得到，現在不通
     ping_was_down: bool = False  # 現在不通，但第一次就不通
     ping_unknown: bool = False  # 第一次 Ping 得到，現在沒有 Ping 結果
-    new: bool = False          # 歲修的第一次快照裡還沒有它
+    new: bool = False          # 專案的第一次快照裡還沒有它
     # 最新一次沒撈到、所以這次沒辦法核對的指標
     not_collected: list[str] = field(default_factory=list)
     # 這次才第一次看到值的指標（要記成基準；不進 change_flags）
     learned: dict[str, Any] = field(default_factory=dict)
+    # 最新一次有值的指標和它的值（還沒定基準時、人工通過時拿來當基準；不進 change_flags）
+    current: dict[str, Any] = field(default_factory=dict)
 
     @property
     def changed(self) -> list[str]:
@@ -183,21 +178,6 @@ class Analysis:
             a for a in INDICATORS
             if self.changed_at.get(a) and a not in self.differs and a not in self.lost
         ]
-
-    @property
-    def status(self) -> str:
-        if self.ping_fail:
-            return STATUS_PING_FAIL
-        if self.missing or self.lost or self.outside:
-            return STATUS_LOST
-        # 指標已經變了的，這次沒看到也還是不通過（和驗收判定一致）
-        if any(a not in LOCATION for a in self.changed):
-            return STATUS_CHANGED
-        if self.unseen:
-            return STATUS_UNSEEN
-        if self.not_collected or self.uncertain or self.ping_unknown:
-            return STATUS_UNSEEN
-        return STATUS_OK
 
     def flags(self) -> dict[str, Any]:
         """存進 Case.change_flags 的樣子（驗收判定用）。底線開頭的是補充資訊。"""
@@ -233,7 +213,7 @@ def analyze(
     """比對一個 Client 的快照（舊 → 新）。
 
     ping = 目前最新的 Ping 結果；first_ping = 這個 Client 第一次的 Ping 結果
-    （基準）；new = 歲修的第一次快照裡還沒有它；baseline = 已經記下的各指標
+    （基準）；new = 專案的第一次快照裡還沒有它；baseline = 已經記下的各指標
     第一個值（舊快照會被清掉，不能每次都從手上的快照重找）。
     """
     from app.services.case_service import is_missing
@@ -247,6 +227,10 @@ def analyze(
     if not snapshots:
         return result
 
+    result.current = {
+        attr: _to_baseline(attr, snapshots[-1])
+        for attr in INDICATORS if _value(snapshots[-1], attr) is not None
+    }
     latest = _data(snapshots[-1]).get("location")
     skipped = set(_data(snapshots[-1]).get("not_collected") or [])
     unread = {a for key in skipped for a in NOT_COLLECTED.get(key, ())}
@@ -307,25 +291,23 @@ def analyze(
     return result
 
 
-def status_of(flags: dict[str, Any] | None, ping: bool | None) -> str:
-    """從存好的 change_flags 加上目前的 Ping 結果得出嚴重程度。"""
-    from app.services.case_service import MISSING_FLAG
+def _shown(value: Any) -> str | None:
+    """清單上寫給人看的值（ACL 可能很長，只留開頭）。"""
+    if value is None:
+        return None
+    text = str(value)
+    return text if len(text) <= 24 else text[:23] + "…"
 
-    flags = flags or {}
-    # 第一次就不通的不算；旗標還沒算出來時先照目前的 Ping
-    if ping is False and not flags.get("_ping_was_down"):
-        return STATUS_PING_FAIL
-    if flags.get(MISSING_FLAG) or flags.get("_lost") or flags.get(OUTSIDE_FLAG):
-        return STATUS_LOST
-    if any(flags.get(attr) for attr in INDICATORS if attr not in LOCATION):
-        return STATUS_CHANGED
-    if flags.get("_unseen"):
-        return STATUS_UNSEEN
-    if flags.get("_not_collected") or flags.get("_uncertain"):
-        return STATUS_UNSEEN
-    if flags.get("_ping_unknown") and ping is None:
-        return STATUS_UNSEEN
-    return STATUS_OK
+
+def status_of(flags: dict[str, Any] | None, ping: bool | None) -> str:
+    """通過、待確認或不通過：存好的 change_flags 加上目前的 Ping 結果。"""
+    from app.services.case_service import VERDICT_FAIL, VERDICT_PENDING, change_verdict
+
+    verdict = change_verdict(flags, ping)
+    return (
+        STATUS_FAIL if verdict == VERDICT_FAIL
+        else STATUS_PENDING if verdict == VERDICT_PENDING else STATUS_OK
+    )
 
 
 def cells(snapshots: list[Any | None], attr: str) -> list[dict[str, Any]]:
@@ -358,7 +340,7 @@ def cells(snapshots: list[Any | None], attr: str) -> list[dict[str, Any]]:
 
 
 async def snapshot_times(session: AsyncSession, maintenance_id: str) -> list[datetime]:
-    """這個歲修有哪幾次快照（舊 → 新）。"""
+    """這個專案有哪幾次快照（舊 → 新）。"""
     rows = await session.execute(
         select(ClientRecord.collected_at)
         .where(
@@ -512,6 +494,17 @@ async def _ranked(
         ).scalars()
     }
 
+    # 討論度：幾個人在關注、幾則備註
+    of_this = select(Case.id).where(Case.maintenance_id == maintenance_id)
+    notes = dict((await session.execute(
+        select(CaseNote.case_id, func.count())
+        .where(CaseNote.case_id.in_(of_this)).group_by(CaseNote.case_id)
+    )).all())
+    watchers = dict((await session.execute(
+        select(CaseWatch.case_id, func.count())
+        .where(CaseWatch.case_id.in_(of_this)).group_by(CaseWatch.case_id)
+    )).all())
+
     rows: list[dict[str, Any]] = []
     counts = dict.fromkeys(FILTERS, 0)
     term = search.strip().lower()
@@ -521,33 +514,21 @@ async def _ranked(
         ping = case.last_ping_reachable if case else None
         row_status = status_of(flags, ping)
         ignored = case is not None and case.status == CaseStatus.IGNORED
-        is_new = bool(flags.get("_new"))
-        was_down = (
-            row_status == STATUS_OK and ping is False and bool(flags.get("_ping_was_down"))
-        )
         ip = (client.ip_address or "").strip()
         if term and not any(
             term in (text or "").lower()
             for text in (client.mac_address, ip, client.description)
         ):
             continue
-        # 略過的另外算，不混在各狀態裡
-        if ignored:
-            counts[FILTER_IGNORED] += 1
-        else:
-            counts[FILTER_WAS_DOWN if was_down else row_status] += 1
-            counts[FILTER_NEW] += is_new
+        # 略過只影響排序：照常算在通過 / 不通過裡，另外有自己的一類方便找
+        counts[row_status] += 1
+        counts[FILTER_IGNORED] += ignored
         if status == FILTER_IGNORED:
             if not ignored:
                 continue
-        elif status == FILTER_NEW:
-            if ignored or not is_new:
-                continue
-        elif status == FILTER_WAS_DOWN:
-            if ignored or not was_down:
-                continue
-        elif status and (ignored or row_status != status or was_down):
+        elif status and row_status != status:
             continue
+        accepted = flags.get("_accepted") if isinstance(flags.get("_accepted"), dict) else None
         rows.append({
             "client_id": client.id,
             "case_id": case.id if case else None,
@@ -555,12 +536,13 @@ async def _ranked(
             "ip_address": ip or None,
             "description": client.description,
             "status": row_status,
-            "verdict": change_verdict(flags),
+            "verdict": change_verdict(flags, ping),
+            # 負責人按過「通過」：誰、什麼時候
+            "accepted": {"by": accepted.get("by"), "at": accepted.get("at")} if accepted else None,
             "ignored": ignored,
-            "new": is_new,
+            "watchers": watchers.get(case.id, 0) if case else 0,
+            "note_count": notes.get(case.id, 0) if case else 0,
             "ping": "fail" if ping is False else "ok" if ping is True else "none",
-            "ping_was_down": bool(flags.get("_ping_was_down")),
-            "was_down": was_down,
             "missing": bool(flags.get("missing")),
             "unseen": bool(flags.get("_unseen")),
             "uncertain": bool(flags.get("_uncertain")),
@@ -584,10 +566,28 @@ async def _ranked(
             ],
         })
 
+    # 有人關注的永遠在最前面（越多人越前面），再來是有備註的；
+    # 其餘的不通過在前、通過在後，略過的沉到最後
     rows.sort(key=lambda r: (
-        r["ignored"], STATUS_ORDER.index(r["status"]), not r["was_down"], r["mac_address"],
+        0 if r["watchers"] else 1 if r["note_count"] else 2,
+        -r["watchers"], -r["note_count"],
+        r["ignored"], STATUS_ORDER.index(r["status"]),
+        r["mac_address"],
     ))
     return rows, counts
+
+
+async def case_follow(session: AsyncSession, case: Case | None, watcher_key: str = "") -> dict[str, Any]:
+    """誰在關注這個客戶端。"""
+    if case is None:
+        return {"watchers": [], "watching": False}
+    watches = (await session.execute(
+        select(CaseWatch).where(CaseWatch.case_id == case.id).order_by(CaseWatch.id)
+    )).scalars().all()
+    return {
+        "watchers": [w.watcher_name for w in watches],
+        "watching": bool(watcher_key) and any(w.watcher_key == watcher_key for w in watches),
+    }
 
 
 async def list_clients(
@@ -599,6 +599,7 @@ async def list_clients(
     page: int = 1,
     limit: int = 50,
     columns: int = 12,
+    watcher_key: str = "",
 ) -> dict[str, Any]:
     """Client 清單：最嚴重的排最前，每列帶最近幾次快照的 Ping 燈號。"""
     rows, counts = await _ranked(session, maintenance_id, search, status)
@@ -612,28 +613,46 @@ async def list_clients(
     ids = [r["client_id"] for r in visible]
     by_client = await _snapshots_by_client(session, maintenance_id, times, ids)
 
-    notes: dict[int, int] = {}
+    mine: set[int] = set()
     case_ids = [r["case_id"] for r in visible if r["case_id"]]
-    if case_ids:
-        notes = dict(
-            (
-                await session.execute(
-                    select(CaseNote.case_id, func.count())
-                    .where(CaseNote.case_id.in_(case_ids))
-                    .group_by(CaseNote.case_id)
-                )
-            ).all()
-        )
+    if case_ids and watcher_key:
+        mine = set((await session.execute(
+            select(CaseWatch.case_id).where(
+                CaseWatch.case_id.in_(case_ids), CaseWatch.watcher_key == watcher_key,
+            )
+        )).scalars())
+
+    # 不一樣的指標要寫出「原本 → 現在」：基準在 Case 上（人工通過過的用那時的值）
+    from app.services import client_accept
+
+    accepted = await client_accept.load(session, maintenance_id) if ids else {}
+    baselines = {
+        client_id: client_accept.effective_baseline(baseline, accepted.get(client_id)) or {}
+        for client_id, baseline in (await session.execute(
+            select(Case.client_id, Case.baseline).where(
+                Case.maintenance_id == maintenance_id, Case.client_id.in_(ids),
+            )
+        )).all()
+    } if ids else {}
 
     for row in visible:
         records = by_client.get(row["client_id"], {})
         latest = next((records[t] for t in reversed(times) if t in records), None)
+        base = baselines.get(row["client_id"], {})
+        row["changes"] = {
+            LABELS[attr]: {
+                "from": _shown((base.get(attr) or {}).get("value")),
+                "to": _shown(_value(latest, attr) if latest is not None else None),
+            }
+            for attr in INDICATORS
+            if attr not in LOCATION and LABELS[attr] in (*row["changed"], *row["lost"])
+        }
         row["pings"] = [_ping_cell(records.get(t)) for t in times]
         if row["pings"]:
             row["pings"][-1] = _latest_ping(row["pings"][-1], row["ping"])
         row["switch_hostname"] = latest.switch_hostname if latest else None
         row["interface_name"] = latest.interface_name if latest else None
-        row["note_count"] = notes.get(row["case_id"], 0)
+        row["watching"] = row["case_id"] in mine
 
     return {
         "times": [_iso(t) for t in times],
@@ -647,7 +666,7 @@ async def list_clients(
 
 
 async def client_detail(
-    session: AsyncSession, maintenance_id: str, client_id: int,
+    session: AsyncSession, maintenance_id: str, client_id: int, watcher_key: str = "",
 ) -> dict[str, Any] | None:
     """一個 Client 的每一次快照、每一個指標。"""
     client = (
@@ -678,11 +697,21 @@ async def client_detail(
     snapshots: list[ClientRecord | None] = [records.get(t) for t in times]
 
     ping = case.last_ping_reachable if case else None
+    from app.services import client_accept
+    from app.services.case_service import fail_reasons
+
+    accepts = await client_accept.load(session, maintenance_id)
+    first_ping = case.first_ping_reachable if case else None
     analysis = analyze(
         analysis_window([s for s in snapshots if s is not None]), ping,
-        case.first_ping_reachable if case else None, new=first > 0,
-        baseline=case.baseline if case else None,
+        first_ping, new=first > 0,
+        baseline=client_accept.effective_baseline(
+            case.baseline if case else None, accepts.get(client_id),
+        ),
     )
+    # 和清單同一套判定：用存好的旗標（沒有就用剛算的），加上現在的 Ping
+    flags = dict((case.change_flags if case else None) or analysis.flags())
+    accepted = flags.get("_accepted") if isinstance(flags.get("_accepted"), dict) else None
 
     columns = []
     for t, record in zip(times, snapshots, strict=True):
@@ -706,11 +735,16 @@ async def client_detail(
         "mac_address": client.mac_address,
         "ip_address": (client.ip_address or "").strip() or None,
         "description": client.description,
-        "status": analysis.status,
+        "status": status_of(flags, ping),
+        "reasons": sorted(fail_reasons(flags, ping)),
+        "accepted": (
+            {"by": accepted.get("by"), "at": accepted.get("at")} if accepted else None
+        ),
         "ignored": case is not None and case.status == CaseStatus.IGNORED,
+        **(await case_follow(session, case, watcher_key)),
+        # 專案的第一次快照裡還沒有它（只用來標第一欄是「第一次看到」還是「維修前」）
         "new": analysis.new,
         "ping": "fail" if ping is False else "ok" if ping is True else "none",
-        "ping_was_down": analysis.ping_was_down,
         "missing": analysis.missing,
         "unseen": analysis.unseen,
         "uncertain": analysis.uncertain,
@@ -730,13 +764,7 @@ async def client_detail(
 
 # ── 匯出 ─────────────────────────────────────────────────────────
 
-STATUS_LABELS = {
-    STATUS_PING_FAIL: "Ping 不通",
-    STATUS_LOST: "最新無資料",
-    STATUS_UNSEEN: "待確認",
-    STATUS_CHANGED: "有變化",
-    STATUS_OK: "正常",
-}
+STATUS_LABELS = {STATUS_FAIL: "不通過", STATUS_PENDING: "待確認", STATUS_OK: "通過"}
 _PING_LABELS = {"ok": "通", "fail": "不通", "none": "", CELL_ABSENT: ""}
 _LOCATION_LABELS = {
     "missing": "沒有設備看到", "uncertain": "位置不確定", "outside": "不在這批設備底下",
@@ -766,14 +794,7 @@ def _safe(value: Any) -> str:
 
 
 def _status_text(row: dict[str, Any]) -> str:
-    """匯出的狀態欄：位置出問題的直接寫是哪一種。"""
-    if row["status"] == STATUS_LOST:
-        if row["missing"]:
-            return "消失"
-        if row["outside"]:
-            return "不在這批設備底下"
-    if row.get("was_down"):
-        return NEW_DOWN_LABEL if row.get("new") else WAS_DOWN_LABEL
+    """匯出的狀態欄。"""
     return STATUS_LABELS[row["status"]]
 
 
@@ -781,12 +802,14 @@ def _attention(row: dict[str, Any]) -> str:
     parts = []
     if row["ignored"]:
         parts.append("已略過")
+    if row.get("accepted"):
+        parts.append(f"人工通過（{row['accepted'].get('by') or ''}）")
     if row["ping"] == "fail":
-        parts.append("Ping 不通（第一次就不通）" if row["ping_was_down"] else "Ping 不通")
+        parts.append("Ping 不通")
     if row["missing"]:
         parts.append("消失")
     if row["unseen"]:
-        parts.append("這次沒看到，等下一次撈取確認")
+        parts.append("這次沒看到")
     if row["outside"]:
         parts.append("不在這批設備底下")
     if row["ip_taken_by"]:
@@ -798,11 +821,9 @@ def _attention(row: dict[str, Any]) -> str:
     if row["changed"]:
         parts.append("有變化：" + "、".join(row["changed"]))
     if row["not_collected"]:
-        parts.append("這次沒撈到，等下一次撈取：" + "、".join(row["not_collected"]))
+        parts.append("這次沒撈到：" + "、".join(row["not_collected"]))
     if row["flapped"]:
         parts.append("中途變過、已恢復：" + "、".join(row["flapped"]))
-    if row["new"]:
-        parts.append("歲修開始後才出現")
     if row["uncertain"]:
         parts.append("位置不確定（速率、雙工、ACL 無法核對）")
     if row["moved"]:
