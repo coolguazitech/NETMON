@@ -40,6 +40,7 @@ import re
 import httpx
 
 from app.core.config import settings
+from app.fetchers.clean import clean
 from app.fetchers.base import BaseFetcher, FetchContext, FetchResult
 
 logger = logging.getLogger(__name__)
@@ -165,7 +166,8 @@ class ConfiguredFetcher(BaseFetcher):
                         headers=headers, timeout=timeout,
                     )
                     resp.raise_for_status()
-                    return FetchResult(raw_output=resp.text)
+                    # 設備 API 回的是包成網頁、補滿空白的設備畫面：先整理成乾淨的文字
+                    return FetchResult(raw_output=clean(resp.text))
                 finally:
                     if own_client:
                         await client.aclose()
