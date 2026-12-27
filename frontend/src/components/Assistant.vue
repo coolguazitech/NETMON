@@ -81,7 +81,7 @@
         <input
           v-model="question"
           maxlength="500"
-          placeholder="問我：這個系統怎麼用、現在先看哪個…"
+          placeholder="問我：哪一台有問題、某個 MAC 接在哪、怎麼用…"
           data-test="assistant-input"
         >
         <button type="submit" :disabled="!question.trim() || asking" data-test="assistant-send">送出</button>

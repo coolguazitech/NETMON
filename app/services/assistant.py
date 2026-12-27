@@ -1,13 +1,13 @@
 """小助手：目前有哪些事要人注意（規則算的），以及用 AI 整理重點、回答怎麼用。
 
 提醒本身不靠 AI：AI 沒設定或連不上時照樣有。
-送給 AI 的內容只有「哪個項目、幾台」這種數字，以及使用者問的話；
-問題裡出現的 IP 和設備名稱先換成代號，回覆再換回來。
+回答問題時，除了使用說明和提醒，還會附上目前有問題的設備和客戶端（名稱、位址、
+狀態、原因），所以問得到「哪一台、為什麼」。這些都是畫面上本來就有的，不含任何密碼或金鑰。
 """
 from __future__ import annotations
 
 import hashlib
-import re
+import logging
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -15,9 +15,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Device, MaintenanceConfig, NeighborRecord
-from app.services import acceptance, auto_collect
+from app.db.models import MaintenanceConfig
+from app.services import acceptance, assistant_facts, auto_collect
 from app.services.ai_client import AiUnavailable
+
+logger = logging.getLogger(__name__)
 
 BAD = "bad"
 WARN = "warn"
@@ -31,17 +33,22 @@ CACHE_SECONDS = 20
 # 設備資料超過這麼久沒更新就提醒（自動撈取停了、或一直失敗）
 STALE_HOURS = 3
 
-GUIDE = """你是維修驗收系統裡的小助手，名字叫 Ora。用繁體中文回答，簡短、直接，最多五句；不知道就說不知道，不要編。
+GUIDE = """你是維修驗收系統裡的小助手，名字叫 Ora。用繁體中文回答，簡短、直接；要列好幾台時一行一個。
+
+你能回答三種問題：
+- 這個系統怎麼用：照下面的說明回答。
+- 這個專案的設備和客戶端現在怎樣（哪一台有問題、為什麼、某個 MAC 接在哪）：只能根據最後面「目前的狀況」裡的資料回答，照實引用名稱、位址和原因。那裡沒有的就說這裡查不到，並告訴對方到哪一頁看；不要猜、不要編數字。
+- 一般的網路知識（協定、名詞、指令、怎麼排查）：照你知道的回答，和現況有關就一起講。沒把握就說沒把握。
 
 這個系統怎麼用：
 0. 專案建好後先到「設備」加入 IP，然後做第一次快照（按「撈取全部」；加入 IP 時也會自動做一次）。第一次快照就是維修前的基準。做過之後系統才會照「自動撈取」設定的頻率自己撈，也可以隨時手動撈；Ping 一直自動在跑，不用設定。沒有暫停；專案數量有上限，做完請 root 刪除。
 1. 「設備」頁：選廠區，按「加入 IP」，把 IP 貼進「設備 IP 清單」，會提供 ARP 的閘道另外貼進「閘道 IP 清單」，再按「撈取全部」。系統會自己撈版本、風扇、電源、光模組、介面錯誤、鄰居、MAC 表；之後照設定的間隔自動撈。
 2. 版本：每個型號設一條標準版本。和標準一模一樣的直接算符合，其他由 AI 判；AI 也看不準的列為「待確認」，在總覽的版本明細可以按「算符合 / 算不符合」。
 3. UPLINK：系統把每台設備往上游的連線照實列出來，依可疑程度排好；哪兩台是一對上游由系統自己推測，推測得不對可以在「上游對」那一行改。正常的可以整批通過；紅色是可疑、黃色是留意，出問題的那一格會直接上色。按「不通過」時要選每一組應該接到哪一台，還沒看到正確的那一台就選「目前都沒看到正確的鄰居」；之後它出現了，這台會回到待確認。
-4. 「客戶端」頁：以 MAC 為準，比較維修前後。Ping、連線、速率、雙工、VLAN、ACL 變了算不通過，「消失」和「不在這批設備底下」也算不通過；只是換了交換器或介面不算；一開始就 Ping 不通的不算這次維修造成的。每個指標一格，有顏色的那一格就是有問題的。
+4. 「客戶端」頁：以 MAC 為準，比較維修前後，分三種狀態。不通過 = 以前 Ping 得到、現在 Ping 不到。待確認 = Ping 得到但 VLAN、連線、速率、雙工、ACL 和第一次不一樣（或後來沒有值），或是從來沒 Ping 通過、沒有 IP。通過 = Ping 得到而且這些都一樣。換了交換器或介面只會標出來，不影響通過與否。確認沒問題的可以按「通過」，先不管的按「略過」。
 5. 不用驗收的東西有三種做法：整台設備不驗收，在「設備」頁點那一台的「明細」按「不列入驗收」；某台設備的某一項不驗收，在總覽明細勾「略過這項」（算通過）；客戶端不驗收，在「客戶端」勾選後按「略過所選」（不列入統計）。
 6. 「總覽」頁：每個驗收項目一張卡片，紅色是有不通過、黃色是有待確認，點卡片看是哪幾台、原因是什麼。全部通過的項目縮成下面的小標籤。標題旁邊可以匯出報告。
-7. 客戶端的「待確認」表示這次沒看到或沒撈到，通常等下一次撈取就有結果，不是不通過；但同時出現在好幾個介面（位置不確定）的不會自己消失，要到客戶端頁確認後略過。設備的「待確認」可能是等你核對、等 AI、或這次沒撈到。
+7. 設備的「待確認」可能是等你核對、等 AI、或這次沒撈到。
 8. 介面錯誤是和基準比有沒有增加；確認沒問題可以按「重新起算」。
 9. 「設備」頁的角色欄是紅色，表示那台的名稱不符合命名規則，系統認不出它的角色。
 10. 版本、ACL、光模組一直沒有資料，通常是設備 API 連不到或設定不對，請找 root 看日誌。
@@ -59,40 +66,6 @@ BRIEF_PROMPT = (
     "用繁體中文寫最多三句話，告訴忙碌的工程師現在最該先處理哪一兩件、為什麼。"
     "只能用下面列出的資訊，不要加數字以外的推測，不要客套話。"
 )
-
-_HEX = "0-9A-Fa-f"
-_MAC = re.compile(
-    rf"(?<![{_HEX}])(?:[{_HEX}]{{2}}[:. -]){{5}}[{_HEX}]{{2}}(?![{_HEX}])"
-    rf"|(?<![{_HEX}.])(?:[{_HEX}]{{4}}[.-]){{2}}[{_HEX}]{{4}}(?![{_HEX}.-])"
-    rf"|(?<![{_HEX}])[{_HEX}]{{6}}-[{_HEX}]{{6}}(?![{_HEX}])"
-    rf"|(?<![A-Za-z0-9])(?=[{_HEX}]*[A-Fa-f])[{_HEX}]{{12}}(?![A-Za-z0-9])"
-)
-_IPV6 = re.compile(rf"(?<![{_HEX}:])(?:[{_HEX}]{{0,4}}:){{2,7}}[{_HEX}]{{0,4}}(?![{_HEX}:])")
-_IPV4 = re.compile(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)")
-# 信箱、網址、帶網域的全名：整段遮掉（網域本身就是公司資訊）
-_DOMAIN = re.compile(
-    r"(?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[A-Za-z0-9._%+-]+@)?"
-    r"(?<![A-Za-z0-9.-])[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
-    r"(?::\d+)?(?:/[^\s，。？！、）]*)?"
-)
-# 清單裡沒有、但長得像設備名稱的字：好幾段用 - 或 _ 接起來，
-# 或只有兩段但帶數字（sw-01）
-_NAMELIKE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+){2,}"
-    r"|(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9]+[-_][A-Za-z0-9]+)"
-    r"(?:\.[A-Za-z0-9-]+)*(?![A-Za-z0-9_-])"
-)
-# 代號用平常不會打出來的括號，使用者自己寫「設備1」不會被當成代號。
-# AI 回覆時可能把括號換成別種、或中間多空白：一樣認得
-_CODE = re.compile(r"[⟦〚\[【［]\s*((?:設備|位址)\s*\d+)\s*[⟧〛\]】］]")
-_BRACKETS = str.maketrans("", "", "⟦⟧")
-_DASHES = str.maketrans({c: "-" for c in "‐‑‒–—―−"})
-# 全形的英數字換成半形（標點不動）
-_FULLWIDTH = str.maketrans({
-    chr(c + 0xFEE0): chr(c) for c in range(0x30, 0x7B) if chr(c).isalnum()
-})
-
 
 def _version_not_set(setup: dict[str, Any]) -> list[str]:
     """還沒設版本標準的型號。
@@ -414,94 +387,35 @@ async def brief(session: AsyncSession, maintenance_id: str, ai: Any) -> str:
     return text
 
 
-class Scrubber:
-    """把設備名稱、IP、MAC 換成代號再送給 AI；回覆裡的代號換回來。"""
-
-    def __init__(self, names: list[str]) -> None:
-        keys: set[str] = set()
-        for name in names:
-            # 存的可能是「名稱 (IP)」或帶網域的全名：只取名稱本身那一段
-            # 鄰居回報的可能是一句描述（「某某 IP Phone 8845」）：只認第一個字，
-            # 而且要長得像名稱，不然會把問題裡的普通字也遮掉
-            parts = [p for p in re.split(r"[\s()]+", name or "") if p]
-            head = parts[0].split(".")[0] if parts else ""
-            named = len(head) >= 4 or bool(re.search(r"\d|[-_]", head))
-            if len(head) >= 2 and not head.isdigit() and named:
-                keys.add(head.lower())
-        # 長的先換，免得短名稱吃掉長名稱的一部分
-        ordered = sorted(keys, key=len, reverse=True)
-        self._known = re.compile(
-            r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(k) for k in ordered)
-            + r")(?:\.[A-Za-z0-9-]+)*(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ) if ordered else None
-        self._code: dict[str, str] = {}
-        self._back: dict[str, str] = {}
-
-    def _of(self, text: str, prefix: str) -> str:
-        key = text.lower()
-        if key not in self._code:
-            count = sum(1 for c in self._code.values() if c.startswith(prefix)) + 1
-            self._code[key] = f"{prefix}{count}"
-            self._back[self._code[key]] = text
-        return f"⟦{self._code[key]}⟧"
-
-    def hide(self, text: str) -> str:
-        # 全形字、各種長短的橫線先換成一般的，不然同一個名稱換個寫法就認不出來
-        text = text.translate(_DASHES).translate(_FULLWIDTH)
-        text = text.translate(_BRACKETS)
-        for pattern in (_MAC, _IPV4, _IPV6):
-            text = pattern.sub(lambda m: self._of(m.group(0), "位址"), text)
-        if self._known:
-            text = self._known.sub(lambda m: self._of(m.group(0), "設備"), text)
-        text = _DOMAIN.sub(lambda m: self._of(m.group(0), "位址"), text)
-        return _NAMELIKE.sub(lambda m: self._of(m.group(0), "設備"), text)
-
-    def restore(self, text: str) -> str:
-        def back(match: re.Match[str]) -> str:
-            code = re.sub(r"\s+", "", match.group(1))
-            return self._back.get(code, code)
-
-        return _CODE.sub(back, text)
-
-
 async def ask(
     session: AsyncSession, maintenance_id: str, ai: Any,
     question: str, history: list[dict[str, str]] | None = None,
 ) -> str:
-    """回答「怎麼用」和「現在該看什麼」。"""
+    """回答「怎麼用」「現在該看什麼」「哪一台、為什麼」，以及一般的網路問題。"""
     if not ai.enabled:
         raise AiUnavailable("AI 服務未設定")
-    names = [
-        row[0] for row in (
-            await session.execute(
-                select(Device.hostname).where(Device.maintenance_id == maintenance_id)
-            )
-        ).all() if row[0]
-    ]
-    # 鄰居回報的名稱（清單以外的設備也可能被問到）
-    names += [
-        row[0] for row in (
-            await session.execute(
-                select(NeighborRecord.remote_hostname).where(
-                    NeighborRecord.maintenance_id == maintenance_id,
-                ).distinct()
-            )
-        ).all() if row[0]
-    ]
-    scrub = Scrubber(names)
+    recent = (history or [])[-MAX_HISTORY:]
     alerts = (await overview(session, maintenance_id))["alerts"]
+    # 前幾句提到的設備也算：接著問「那它的版本呢」時才知道在講哪一台
+    mentioned = "\n".join([*(str(t.get("text", "")) for t in recent), question])
+    try:
+        facts = await assistant_facts.gather(session, maintenance_id, mentioned)
+    except Exception:  # 現況整理不出來時照樣回答怎麼用，不要整個問不了
+        logger.exception("assistant facts failed for %s", maintenance_id)
+        facts = "（現況資料這次沒有整理出來，設備和客戶端的問題請對方到畫面上看。）"
     # 等 AI 的時候不佔著資料庫連線
     await session.close()
 
     messages = [{
         "role": "system",
-        "content": f"{GUIDE}\n目前要注意的事項：\n{_lines(alerts)}",
+        "content": (
+            f"{GUIDE}\n目前要注意的事項：\n{_lines(alerts)}"
+            f"\n\n目前的狀況（{maintenance_id}）：\n{facts}"
+        ),
     }]
-    for turn in (history or [])[-MAX_HISTORY:]:
+    for turn in recent:
         role = "assistant" if turn.get("role") == "assistant" else "user"
-        # 先換代號再截斷：先截的話，名稱可能被切成一半而認不出來
-        messages.append({"role": role, "content": scrub.hide(str(turn.get("text", "")))[:MAX_QUESTION * 2]})
-    messages.append({"role": "user", "content": scrub.hide(question)[:MAX_QUESTION * 2]})
+        messages.append({"role": role, "content": str(turn.get("text", ""))[:MAX_QUESTION * 2]})
+    messages.append({"role": "user", "content": question[:MAX_QUESTION * 2]})
     reply = await ai.chat(messages)
-    return scrub.restore(reply.strip())[:2000]
+    return reply.strip()[:2000]

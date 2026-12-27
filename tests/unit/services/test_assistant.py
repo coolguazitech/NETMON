@@ -214,35 +214,6 @@ def test_steps_run_in_order_and_the_first_unfinished_one_is_next():
     ]
 
 
-def test_device_names_and_addresses_never_reach_the_ai_and_come_back_in_the_reply():
-    scrub = assistant.Scrubber(["EDGE-SW-01"])
-    sent = scrub.hide("edge-sw-01 的風扇壞了，10.1.1.5 和 192.168.9.9 也怪怪的")
-    assert "edge-sw-01" not in sent.lower() and "10.1.1.5" not in sent and "192.168.9.9" not in sent
-    assert sent == "⟦設備1⟧ 的風扇壞了，⟦位址1⟧ 和 ⟦位址2⟧ 也怪怪的"
-    assert scrub.restore("先看 ⟦設備1⟧，再看 ⟦位址2⟧。") == "先看 edge-sw-01，再看 192.168.9.9。"
-
-
-def test_scrubbing_holds_for_the_awkward_cases():
-    scrub = assistant.Scrubber(["EDGE-SW-01", "core", "x1.corp.example", "ab (10.0.0.1)"])
-    cases = {
-        "看 10.1.2.3.": ["10.1.2.3"],                                  # 句點結尾的 IP
-        "aa:bb:cc:dd:ee:ff aabb.ccdd.eeff fe80::1": ["aa:bb", "aabb.ccdd", "fe80"],
-        "edge-sw-01.corp.example 壞了": ["edge-sw-01", "corp.example"],  # 帶網域：網域也不能出去
-        "X1 呢": ["X1"],                                               # 清單存全名、使用者打短名
-        "A-B-C-9 不在清單": ["A-B-C-9"],                               # 清單以外、長得像設備名稱
-    }
-    for text, secrets in cases.items():
-        sent = scrub.hide(text)
-        assert not [s for s in secrets if s.lower() in sent.lower()], (text, sent)
-        assert scrub.restore(sent) == text
-    # 一般的字不受影響；使用者自己寫的「設備1」不是代號
-    assert scrub.hide("score 很高，設備1 是什麼意思") == "score 很高，設備1 是什麼意思"
-    assert scrub.restore("設備1 是第一台") == "設備1 是第一台"
-    # 名稱跨在截斷點上也不會漏出一半
-    long_turn = "x" * 990 + " EDGE-SW-01 的問題"
-    assert "EDGE" not in scrub.hide(long_turn)[:1000]
-
-
 class FakeAi:
     enabled = True
 
@@ -255,36 +226,133 @@ class FakeAi:
         return self.reply
 
 
-async def test_ask_sends_the_guide_and_alerts_but_not_names(monkeypatch):
+class ClosingSession:
+    closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_ask_sends_the_guide_the_alerts_and_the_current_facts(monkeypatch):
     async def fake_overview(session: Any, maintenance_id: str) -> dict[str, Any]:
         return {"alerts": [{"level": "bad", "title": "風扇 1 台不通過"}]}
 
-    class Rows:
-        def all(self) -> list[tuple[str]]:
-            return [("EDGE-SW-01",)]
+    seen: list[str] = []
 
-    class Session:
-        closed = False
-
-        async def execute(self, _query: Any) -> Rows:
-            return Rows()
-
-        async def close(self) -> None:
-            self.closed = True
+    async def fake_facts(session: Any, maintenance_id: str, text: str) -> str:
+        seen.append(text)
+        return "- EDGE-SW-01（10.1.1.5）風扇 不通過（Fan 2 故障）"
 
     monkeypatch.setattr(assistant, "overview", fake_overview)
-    ai = FakeAi("先處理 ⟦設備1⟧ 的風扇。")
-    session = Session()
+    monkeypatch.setattr(assistant.assistant_facts, "gather", fake_facts)
+    ai = FakeAi("先處理 EDGE-SW-01 的風扇。")
+    session = ClosingSession()
     answer = await assistant.ask(
-        session, "M1", ai, "EDGE-SW-01 怎麼辦？",
+        session, "M1", ai, "那它怎麼辦？",
         [{"role": "user", "text": "10.1.1.5 是哪台"}, {"role": "assistant", "text": "是 EDGE-SW-01"}],
     )
     assert answer == "先處理 EDGE-SW-01 的風扇。"
-    everything = "\n".join(m["content"] for m in ai.sent[0])
-    assert "EDGE-SW-01" not in everything and "10.1.1.5" not in everything
-    assert "風扇 1 台不通過" in ai.sent[0][0]["content"] and "怎麼用" in ai.sent[0][0]["content"]
+    system = ai.sent[0][0]["content"]
+    assert "怎麼用" in system and "風扇 1 台不通過" in system and "Fan 2 故障" in system
+    # 名稱照實送出去，回覆也不用再換回來
+    assert ai.sent[0][1]["content"] == "10.1.1.5 是哪台"
     assert [m["role"] for m in ai.sent[0]] == ["system", "user", "assistant", "user"]
+    # 前幾句提到的設備也拿去找：接著問「那它呢」才知道在講哪一台
+    assert "10.1.1.5" in seen[0] and "EDGE-SW-01" in seen[0] and "那它怎麼辦" in seen[0]
     assert session.closed  # 等 AI 的時候不佔著資料庫連線
+
+
+async def test_ask_still_answers_when_the_facts_cannot_be_gathered(monkeypatch):
+    async def fake_overview(session: Any, maintenance_id: str) -> dict[str, Any]:
+        return {"alerts": []}
+
+    async def broken(session: Any, maintenance_id: str, text: str) -> str:
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(assistant, "overview", fake_overview)
+    monkeypatch.setattr(assistant.assistant_facts, "gather", broken)
+    ai = FakeAi("到「設備」頁按「加入 IP」。")
+    assert await assistant.ask(ClosingSession(), "M1", ai, "怎麼加設備") == "到「設備」頁按「加入 IP」。"
+    assert "沒有整理出來" in ai.sent[0][0]["content"]
+
+
+def fact_item(device_id: int, state: str, reason: str = "", ignored: bool = False) -> dict[str, Any]:
+    return {
+        "device_id": device_id, "device": f"EDGE-SW-{device_id:02d}", "ip": f"10.1.1.{device_id}",
+        "state": state, "reason": reason, "ignored": ignored,
+    }
+
+
+def fact_check(title: str, units: list[dict[str, Any]]) -> dict[str, Any]:
+    """和驗收結果同一個形狀：通過的在 passed，其餘在 items。"""
+    live = [u for u in units if not u["ignored"]]
+    return {
+        "title": title,
+        "items": [u for u in units if u["state"] != "pass"],
+        "passed": [u for u in units if u["state"] == "pass"],
+        "pass_count": sum(1 for u in units if u["state"] == "pass" or u["ignored"]),
+        "fail_count": sum(1 for u in live if u["state"] == "fail"),
+        "pending_count": sum(1 for u in live if u["state"] == "pending"),
+    }
+
+
+def test_facts_list_every_problem_with_its_reason_and_skip_what_passes_or_is_ignored():
+    from app.services import assistant_facts as facts
+
+    data = report(checks={
+        "fan": fact_check("風扇", [
+            fact_item(1, "pass"), fact_item(2, "fail", "Fan 2 故障"), fact_item(3, "fail", "x", ignored=True),
+        ]),
+        "version": fact_check("版本", [fact_item(1, "pending", "等 AI 判定")]),
+    })
+    text = "\n".join(facts.device_lines(data, "現在哪一台有問題"))
+    assert "列入驗收 3 台" in text
+    assert "風扇 通過2／不通過1／待確認0" in text   # 略過的算通過
+    assert "- EDGE-SW-02（10.1.1.2）風扇 不通過（Fan 2 故障）" in text
+    assert "- EDGE-SW-01（10.1.1.1）版本 待確認（等 AI 判定）" in text
+    assert text.index("EDGE-SW-02") < text.index("版本 待確認")   # 不通過的排前面
+    assert "EDGE-SW-03" not in text                                # 略過的不算問題
+    assert "問題裡提到的設備" not in text
+
+
+def test_facts_spell_out_every_check_of_a_device_the_question_names():
+    from app.services import assistant_facts as facts
+
+    data = report(checks={
+        "fan": fact_check("風扇", [fact_item(1, "pass"), fact_item(2, "fail", "Fan 2 故障")]),
+        "version": fact_check("版本", [fact_item(1, "pass"), fact_item(2, "pass")]),
+    })
+    for question in ("edge-sw-01 現在正常嗎", "10.1.1.1 呢", "SW-01 怎樣"):
+        text = "\n".join(facts.device_lines(data, question))
+        named = text[text.index("問題裡提到的設備"):]
+        assert "- EDGE-SW-01（10.1.1.1）：風扇 通過；版本 通過" in named, question
+        assert "EDGE-SW-02" not in named, question
+
+
+def test_facts_cap_the_list_and_say_how_many_were_left_out():
+    from app.services import assistant_facts as facts
+
+    items = [fact_item(n, "fail", "壞了") for n in range(1, facts.MAX_DEVICE_LINES + 6)]
+    lines = facts.device_lines(report(checks={"fan": fact_check("風扇", items)}), "")
+    assert sum(1 for line in lines if line.startswith("- ")) == facts.MAX_DEVICE_LINES
+    assert "還有 5 筆沒列出" in lines[-1]
+
+
+def test_a_client_line_says_where_it_is_and_what_changed():
+    from app.services import assistant_facts as facts
+
+    row = {
+        "mac_address": "00:11:22:33:44:55", "ip_address": "10.9.9.9", "status": "pending", "ping": "ok",
+        "changes": {"VLAN": {"from": "10", "to": "20"}}, "missing": False, "outside": False, "moved": True,
+        "switch_hostname": "EDGE-SW-01", "interface_name": "GE1/0/5", "ignored": False,
+        "watchers": 2, "note_count": 1,
+    }
+    assert facts._client_line(row) == (
+        "- 00:11:22:33:44:55（10.9.9.9）待確認：Ping 通；VLAN 10 → 20；換了位置（不影響驗收）；"
+        "接在 EDGE-SW-01 GE1/0/5；2 人關注；備註 1 則"
+    )
+    gone = {**row, "status": "fail", "ping": "fail", "changes": {}, "moved": False, "watchers": 0, "note_count": 0}
+    assert facts._client_line(gone) == "- 00:11:22:33:44:55（10.9.9.9）不通過：現在 Ping 不通；接在 EDGE-SW-01 GE1/0/5"
 
 
 async def test_brief_does_not_call_the_ai_when_there_is_nothing(monkeypatch):
@@ -295,34 +363,6 @@ async def test_brief_does_not_call_the_ai_when_there_is_nothing(monkeypatch):
     ai = FakeAi("x")
     assert "沒有" in await assistant.brief(None, "M1", ai)
     assert ai.sent == []
-
-
-def test_scrubbing_covers_domains_bare_macs_and_other_spellings():
-    scrub = assistant.Scrubber(["rt-core-01.corp.example.test", "Acme IP Phone 8845", "ap"])
-    for text, secret in [
-        ("host9.corp.example.test 連不上", "corp.example"),
-        ("寄給 admin@corp.example.test", "corp.example"),
-        ("看 https://nms.corp.example.test/x 這頁", "corp.example"),
-        ("aabbccddeeff", "aabbccddeeff"),
-        ("aabbcc-ddeeff", "ddeeff"),
-        ("AA BB CC DD EE FF", "CC DD"),
-        ("::ffff:10.1.2.3", "1.2.3"),
-        ("ap-aabb.ccdd.eeff", "ccdd"),
-        ("rt‑core‑01 怎麼了", "core"),
-        ("ｒｔ-core-01 怎麼了", "core"),
-        ("sw-01 壞了", "sw-01"),
-    ]:
-        assert secret not in scrub.hide(text), text
-    # 鄰居回報的描述文字不能把問題裡的普通字遮掉
-    plain = "怎麼加入 IP，ap 是什麼 switch，版本 1.2.3"
-    assert scrub.hide(plain) == plain
-
-
-def test_codes_come_back_even_when_the_ai_rewrites_the_brackets():
-    scrub = assistant.Scrubber(["edge-sw-01"])
-    assert scrub.hide("edge-sw-01 怎麼了") == "⟦設備1⟧ 怎麼了"
-    for reply in ("[設備1] 要看", "【設備 1】 要看", "〚設備1〛 要看", "⟦ 設備1 ⟧ 要看"):
-        assert scrub.restore(reply) == "edge-sw-01 要看", reply
 
 
 def test_stale_alert_follows_the_collect_interval():
