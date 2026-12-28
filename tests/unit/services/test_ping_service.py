@@ -96,7 +96,14 @@ async def test_ip_missing_from_the_response_is_left_out(fab_url: str) -> None:
 async def test_large_lists_are_chunked_and_one_bad_chunk_is_isolated(
     fab_url: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ping_service, "CHUNK_SIZE", 2)
+    monkeypatch.setattr(settings.nmsping, "chunk_size", 2)
+    ping_service._failure_logged.clear()
+    logged: list[str] = []
+
+    async def write_log(**entry) -> None:
+        logged.append(entry["summary"])
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -113,5 +120,98 @@ async def test_large_lists_are_chunked_and_one_bad_chunk_is_isolated(
     async with _client(handler) as http:
         result = await ping_addresses(TenantGroup.F12, ips, http=http)
 
-    assert calls == 3
-    assert set(result) == {"10.0.0.1", "10.0.0.2", "10.0.0.5"}
+    # 被退回的那一批拆開再送，裡面的位址還是拿得到結果
+    assert calls == 5
+    assert set(result) == set(ips)
+    # 失敗的原因要讓使用者看得到；同一種原因短時間內只寫一次
+    assert logged == ["Ping 服務（F12）3 個請求裡有 1 個失敗：HTTP 500："]
+    async with _client(lambda r: httpx.Response(500)) as http:
+        assert await ping_addresses(TenantGroup.F12, ips, http=http) == {}
+    assert len(logged) == 1
+
+
+async def test_a_request_carries_at_most_twenty_addresses_by_default(fab_url: str) -> None:
+    sizes: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sizes.append(len(body["addresses"]))
+        assert body["concurrent_tasks"] <= len(body["addresses"])
+        return httpx.Response(200, json={
+            "result": {ip: {"is_alive": True} for ip in body["addresses"]},
+        })
+
+    ips = [f"10.0.{i // 250}.{i % 250 + 1}" for i in range(45)]
+    async with _client(handler) as http:
+        result = await ping_addresses(TenantGroup.F12, ips, http=http)
+
+    assert sorted(sizes) == [5, 20, 20] and len(result) == 45
+
+
+async def test_one_address_the_service_rejects_does_not_take_the_rest_with_it(
+    fab_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ping_service._failure_logged.clear()
+
+    async def write_log(**entry) -> None:
+        pass
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        addresses = json.loads(request.content)["addresses"]
+        if "10.0.0.7" in addresses:
+            return httpx.Response(500, text="boom")
+        return httpx.Response(200, json={
+            "result": {ip: {"is_alive": True} for ip in addresses},
+        })
+
+    ips = [f"10.0.0.{i}" for i in range(1, 13)]
+    async with _client(handler) as http:
+        result = await ping_addresses(TenantGroup.F12, ips, http=http)
+
+    assert set(result) == set(ips) - {"10.0.0.7"}
+
+
+async def test_a_service_that_rejects_everything_is_not_hammered(
+    fab_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ping_service._failure_logged.clear()
+
+    async def write_log(**entry) -> None:
+        pass
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    ips = [f"10.0.{i // 250}.{i % 250 + 1}" for i in range(2000)]
+    async with _client(handler) as http:
+        assert await ping_addresses(TenantGroup.F12, ips, http=http) == {}
+
+    assert calls <= 100 + 2 * ping_service.SPLIT_BUDGET
+
+
+async def test_addresses_that_cannot_be_pinged_are_not_sent(fab_url: str) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        addresses = json.loads(request.content)["addresses"]
+        sent.extend(addresses)
+        return httpx.Response(200, json={
+            "result": {ip: {"is_alive": True} for ip in addresses},
+        })
+
+    async with _client(handler) as http:
+        result = await ping_addresses(
+            TenantGroup.F12,
+            ["10.0.0.1 ", "", "0.0.0.0", "not-an-ip", "fe80::1", "224.0.0.5", "169.254.1.1"],
+            http=http,
+        )
+
+    assert sent == ["10.0.0.1"]
+    assert result == {"10.0.0.1": True}

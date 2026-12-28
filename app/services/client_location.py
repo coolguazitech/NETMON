@@ -9,9 +9,11 @@
   往上層的 Port-Channel 編號小於門檻。
 
 1. 先拿掉接交換器的介面和 Port-Channel，剩下唯一一個 → 就是它。
-2. 剩下兩個以上 → 不猜，回報「位置不確定」並列出候選
-   （通常代表有一條交換器互連沒有綁 Port-Channel）。
-3. 一個都不剩 → Client 自己用 Port-Channel 接，或它的交換器不在清單裡：
+2. 剩下兩個以上 → 最下層的設備優先；還是分不出來就不猜，回報「位置不確定」
+   並列出候選（通常代表有一條交換器互連沒有綁 Port-Channel）。
+3. 一個都不剩 → Client 自己用 Port-Channel 接、它的交換器不在清單裡，或只是
+   末端那台的 MAC 表這次還沒學到它。下面照樣挑一個最像的，但標成「位置可疑」
+   由使用者確認 — 這種快照的速率、VLAN 是 Port-Channel 的，不能拿來當基準：
    a. 去掉往上層的；全部都是往上層 → 「不在這批設備底下」
    a2. 對面不是交換器的 Port-Channel 優先（那是 Client 自己的）
    b. 選「那個 Port-Channel 上 MAC 最少」的 — 接 Client 的只有一兩個，
@@ -27,13 +29,15 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from app.core.interfaces import is_port_channel
-from app.core.roles import is_access
+from app.core.interfaces import is_port_channel as _normalized_is_port_channel
+from app.core.interfaces import normalize_interface_name
+from app.core.roles import is_access, rank_of
 
 LOCATED = "located"      # 找到唯一的位置
 UNCERTAIN = "uncertain"  # 有看到，但分不出是哪一個
 MISSING = "missing"      # 這次沒有任何設備看到它
 OUTSIDE = "outside"      # 只在往上層的介面看得到：它不在這批設備底下
+SUSPECT = "suspect"      # 只在 Port-Channel 上看得到：挑了一個，但要人確認
 
 # 介面對面是交換器時的方向
 UP = "up"      # 往上層（或 MLAG 的另一台）
@@ -64,6 +68,11 @@ class Location:
     state: str
     seen: Seen | None = None
     candidates: list[Seen] = field(default_factory=list)
+
+
+def is_port_channel(interface: str | None) -> bool:
+    """長名稱（Bridge-Aggregation1、Port-channel12）也認得。"""
+    return _normalized_is_port_channel(normalize_interface_name(interface or ""))
 
 
 def channel_number(interface: str) -> int | None:
@@ -119,9 +128,11 @@ def locate(
     if len(direct) == 1:
         return Location(LOCATED, direct[0], candidates)
     if len(direct) > 1:
-        access = [s for s in direct if is_access(s.switch)]
-        if len(access) == 1:
-            return Location(LOCATED, access[0], candidates)
+        # 最下層的設備優先（看不出角色的排在最上面）
+        ranks = {s.port: rank_of(s.switch) or 0 for s in direct}
+        lowest = [s for s in direct if ranks[s.port] == max(ranks.values())]
+        if len(lowest) == 1:
+            return Location(LOCATED, lowest[0], candidates)
         return Location(UNCERTAIN, None, direct)
 
     downlinks = [s for s in candidates if kinds[s.port] != UP]
@@ -140,4 +151,4 @@ def locate(
             s.interface,
         ),
     )
-    return Location(LOCATED, chosen, candidates)
+    return Location(SUSPECT, chosen, candidates)

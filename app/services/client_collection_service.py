@@ -97,7 +97,7 @@ class ClientCollectionService:
             from app.core.config import settings
             from app.repositories.typed_records import get_typed_repo
             from app.services import client_discovery
-            from app.services.client_location import LOCATED, OUTSIDE, UNCERTAIN, locate
+            from app.services.client_location import LOCATED, OUTSIDE, SUSPECT, UNCERTAIN, locate
 
             sightings = await client_discovery.load_sightings(
                 session, maintenance_id,
@@ -281,7 +281,7 @@ class ClientCollectionService:
                         "ip_taken_by": taken_by,
                         "candidates": (
                             [str(s) for s in location.candidates]
-                            if location.state in (UNCERTAIN, OUTSIDE) else []
+                            if location.state in (UNCERTAIN, OUTSIDE, SUSPECT) else []
                         ),
                     },
                 ))

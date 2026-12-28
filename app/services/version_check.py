@@ -31,6 +31,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Device, Judgement, VersionStandard
+from app.parsers.protocols import unique_packages
 from app.services.ai_client import AiClient, AiError, AiUnavailable
 
 logger = logging.getLogger(__name__)
@@ -339,7 +340,7 @@ async def _latest_versions(session: AsyncSession, maintenance_id: str) -> dict[i
             )
         )
     ).all()
-    return {device_id: ", ".join(packages or []) or None for device_id, packages in rows}
+    return {device_id: ", ".join(unique_packages(packages)) or None for device_id, packages in rows}
 
 
 async def judge_pending(

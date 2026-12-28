@@ -91,6 +91,24 @@ afterEach(() => {
 })
 
 describe('empty maintenance', () => {
+  it('refuses an IP that is filled in as both a two-uplink and a four-uplink device', async () => {
+    server.inventory.tenant_group = null
+    api.post.mockResolvedValue({ data: { added: ['10.0.0.1', '10.0.0.9'], already_present: [], duplicates: [], invalid: [], run_id: 1 } })
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="fab-select"]').setValue('F12')
+    await wrapper.find('[data-test="ip-text"]').setValue('10.0.0.1 10.0.0.2')
+    await wrapper.find('[data-test="four-text"]').setValue('10.0.0.2 10.0.0.9')
+
+    expect(wrapper.find('[data-test="four-clash"]').text()).toContain('10.0.0.2')
+    expect(wrapper.find('[data-test="add-submit"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-test="four-text"]').setValue('10.0.0.9')
+    expect(wrapper.find('[data-test="four-clash"]').exists()).toBe(false)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.post.mock.calls[0][1].four_uplink_ips).toBe('10.0.0.9')
+  })
+
   it('lets the user start with just a fab and an IP list', async () => {
     server.inventory.tenant_group = null
     api.post.mockResolvedValue({
@@ -108,7 +126,8 @@ describe('empty maintenance', () => {
     await flushPromises()
 
     expect(api.post).toHaveBeenCalledWith(`/inventory/${MID}/devices`, {
-      ips: '10.0.0.1\n10.0.0.2 x', gateway_ips: '10.0.0.254', tenant_group: 'F12', discover: true,
+      ips: '10.0.0.1\n10.0.0.2 x', gateway_ips: '10.0.0.254', four_uplink_ips: '',
+      tenant_group: 'F12', discover: true,
     })
     // 格式不正確的要告訴使用者是哪些
     expect(showMessage.mock.calls[0][0]).toContain('x')
@@ -718,5 +737,54 @@ describe('transceivers and AI parsing', () => {
     expect(bad[0].classes()).toContain('text-red-300')
     expect(section.find('[data-test="ai-parsed-get_gbic_details"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="ai-pending-get_static_acl"]').exists()).toBe(true)
+  })
+
+
+  it('follows the item progress while collecting, not the number of finished devices', async () => {
+    server.inventory.devices = [device(1, '10.0.0.1')]
+    server.inventory.run = {
+      id: 9, trigger: 'manual', status: 'running', scope: 'full', stage: 'collect',
+      total_devices: 6, processed_devices: 0, progress: 0.4, summary: null, error: null,
+      started_at: '2026-12-20T02:30:00', finished_at: null,
+    }
+    const wrapper = await mountPage()
+    expect(wrapper.find('[data-test="progress-fill"]').attributes('style')).toContain('width: 40%')
+  })
+
+  it('removes the ticked devices in one go', async () => {
+    server.inventory.devices = [device(1, '10.0.0.1'), device(2, '10.0.0.2')]
+    api.post.mockResolvedValue({ data: { removed: 2, clients: 3 } })
+    const wrapper = await mountPage()
+    for (const box of wrapper.findAll('tbody input[type="checkbox"]')) await box.setValue(true)
+    await wrapper.find('[data-test="remove-picked"]').trigger('click')
+    await flushPromises()
+    expect(showConfirm.mock.calls[0][0]).toContain('2 台設備')
+    expect(api.post).toHaveBeenCalledWith(`/inventory/${MID}/devices/remove`, { device_ids: [1, 2] })
+    expect(showMessage.mock.calls.at(-1)[0]).toContain('連同 3 個客戶端')
+  })
+
+  it('pages the device list, and ticking all only takes the page on screen', async () => {
+    localStorage.removeItem('devices.pageSize')
+    server.inventory.devices = Array.from({ length: 60 }, (_, i) => device(i + 1, `10.0.1.${i + 1}`))
+    const wrapper = await mountPage()
+    const rows = () => wrapper.findAll('tbody input[type="checkbox"]').length
+    expect(wrapper.find('[data-test="pager"]').text()).toContain('共 60 台')
+    expect(rows()).toBe(50)
+
+    await wrapper.find('thead input[type="checkbox"]').setValue(true)
+    expect(wrapper.text()).toContain('已選 50 台')
+
+    await wrapper.find('[data-test="page-next"]').trigger('click')
+    expect(rows()).toBe(10)
+    expect(wrapper.text()).not.toContain('已選')
+    expect(wrapper.find('[data-test="page-next"]').attributes('disabled')).toBeDefined()
+
+    const size = wrapper.find('[data-test="page-size"]')
+    size.element.value = '20'
+    await size.trigger('change')
+    expect(rows()).toBe(20)
+    expect(wrapper.find('[data-test="pager"]').text()).toContain('/ 3')
+    expect(localStorage.getItem('devices.pageSize')).toBe('20')
+    localStorage.removeItem('devices.pageSize')
   })
 })

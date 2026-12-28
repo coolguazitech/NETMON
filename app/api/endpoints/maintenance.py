@@ -293,6 +293,13 @@ async def delete_maintenance(
     case_ids = [row[0] for row in case_ids_result.fetchall()]
 
     if case_ids:
+        from app.db.models import CaseWatch
+
+        # 不依賴 ON DELETE CASCADE（SQLite 預設不啟用）
+        for start in range(0, len(case_ids), 500):
+            await session.execute(
+                delete(CaseWatch).where(CaseWatch.case_id.in_(case_ids[start:start + 500]))
+            )
         result = await session.execute(
             delete(CaseNote).where(CaseNote.case_id.in_(case_ids))
         )
@@ -393,6 +400,7 @@ async def delete_maintenance(
     from app.db.models import (
         AiParseJob,
         Judgement,
+        AcceptanceHistory,
         PingRecord,
         ThresholdConfig,
         VersionStandard,
@@ -404,6 +412,8 @@ async def delete_maintenance(
         (AiParseJob, "ai_parse_jobs"),
         (ThresholdConfig, "threshold_configs"),
         (PingRecord, "ping_records"),
+        # 趨勢紀錄：留著的話，之後用同一個代號再建專案會看到舊的趨勢
+        (AcceptanceHistory, "acceptance_history"),
     ):
         result = await session.execute(
             delete(model).where(model.maintenance_id == maintenance_id)

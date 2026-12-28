@@ -435,3 +435,21 @@ button:active:not(:disabled) { transform: scale(0.97); }
   @apply inline-block ml-1 text-[12px] leading-5 font-bold tracking-wide self-start;
   color: #fbbf24;
 }
+
+/* 分頁列上的小欄位（每頁幾個、跳到第幾頁） */
+.pager-field { @apply h-7 px-2 rounded-md border border-slate-600 bg-slate-900 text-xs text-slate-200 focus:outline-none focus:border-cyan-500; }
+.pager-field[type='number'] { appearance: textfield; -moz-appearance: textfield; }
+.pager-field[type='number']::-webkit-outer-spin-button,
+.pager-field[type='number']::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+
+/* 進度條：兩秒問一次進度，寬度用同樣長的時間勻速補上；上面有一道光一直在走，
+   數字沒變的時候也看得出還在跑 */
+.progress-fill { position: relative; overflow: hidden; transition: width 2s linear; }
+.progress-fill::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  transform: translateX(-100%);
+  animation: progress-sheen 1.6s ease-in-out infinite;
+}
+@keyframes progress-sheen { to { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .progress-fill::after { animation: none; } }

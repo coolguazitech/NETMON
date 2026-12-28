@@ -134,6 +134,37 @@ describe('Login', () => {
     expect(mockLogin).toHaveBeenCalledWith('testuser', 'testpass')
   })
 
+  it('greets with a happy Ora for a moment before going in', async () => {
+    vi.useFakeTimers()
+    try {
+      mockLogin.mockResolvedValue({ ok: true })
+      const wrapper = createWrapper()
+      await flushPromises()
+      expect(wrapper.find('[data-test="welcome"]').exists()).toBe(false)
+
+      await wrapper.find('input[placeholder="請輸入帳號"]').setValue('amy')
+      await wrapper.find('input[placeholder="請輸入密碼"]').setValue('secret')
+      await wrapper.find('form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(wrapper.find('[data-test="welcome"]').text()).toContain('amy')
+      expect(wrapper.find('[data-test="welcome-mascot"]').attributes('data-mood')).toBe('happy')
+      expect(wrapper.find('[data-test="login-mascot"]').attributes('data-mood')).toBe('happy')
+
+      // 登入失敗不會有過場
+      await vi.advanceTimersByTimeAsync(2000)
+      mockLogin.mockResolvedValue({ ok: false, error: '帳號或密碼錯誤' })
+      const failed = createWrapper()
+      await failed.find('input[placeholder="請輸入帳號"]').setValue('amy')
+      await failed.find('input[placeholder="請輸入密碼"]').setValue('wrong')
+      await failed.find('form').trigger('submit.prevent')
+      await flushPromises()
+      expect(failed.find('[data-test="welcome"]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('lets a visitor in without an account, and has no registration form any more', async () => {
     const wrapper = createWrapper()
     await flushPromises()

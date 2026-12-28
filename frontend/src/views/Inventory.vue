@@ -107,8 +107,9 @@
       </div>
       <div class="h-1.5 rounded-full bg-slate-700/60 overflow-hidden">
         <div
-          class="h-full bg-cyan-400 transition-all duration-500"
+          class="progress-fill h-full bg-cyan-400"
           :style="{ width: progressPercent + '%' }"
+          data-test="progress-fill"
         ></div>
       </div>
     </div>
@@ -207,7 +208,22 @@
           @click="setGateway(true)"
         >設為閘道</button>
         <button class="btn-quiet" data-test="unmark-gateway" @click="setGateway(false)">取消閘道</button>
-        <button class="btn-quiet" @click="picked = new Set()">取消選取</button>
+        <span class="text-slate-500">|</span>
+        <button
+          class="btn-quiet"
+          title="這幾台要有四條 UPLINK 才算通過（沒標的只要兩條）"
+          data-test="mark-four"
+          @click="setFourUplinks(true)"
+        >UPLINK 四條</button>
+        <button class="btn-quiet" title="改回只要兩條 UPLINK" data-test="unmark-four" @click="setFourUplinks(false)">UPLINK 兩條</button>
+        <span class="text-slate-500">|</span>
+        <button
+          class="btn-quiet hover:!text-red-300"
+          title="從清單移除：撈到的資料和接在它們底下的客戶端一起刪掉"
+          data-test="remove-picked"
+          @click="removePicked"
+        >移除</button>
+        <button class="btn-quiet ml-auto" @click="picked = new Set()">取消選取</button>
       </div>
 
       <!-- 一列一台，整排比較 -->
@@ -242,7 +258,7 @@
               </tr>
             </thead>
             <tbody>
-              <template v-for="d in visibleDevices" :key="d.id">
+              <template v-for="d in pagedDevices" :key="d.id">
                 <tr
                   class="cursor-pointer transition-colors"
                   :class="[
@@ -286,6 +302,12 @@
                       :title="d.gateway_role_wrong ? '閘道的角色必須是 RT：請取消這台的閘道' : '客戶端的閘道：系統會向它撈 ARP 表，把客戶端的 MAC 配上 IP'"
                       :data-test="'gateway-' + d.ip_address"
                     >閘道</span>
+                    <span
+                      v-if="d.four_uplinks"
+                      class="tag ml-1.5 font-sans"
+                      title="要有四條 UPLINK 才算通過"
+                      :data-test="'four-' + d.ip_address"
+                    >4 UPLINK</span>
                     <span
                       v-if="d.probe_status !== 'ok'"
                       class="tag ml-1.5 font-sans"
@@ -374,6 +396,27 @@
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div v-if="visibleDevices.length" class="flex items-center justify-end gap-2 mt-2 pr-20 text-xs text-slate-400" data-test="pager">
+        <span>共 {{ visibleDevices.length }} 台</span>
+        <select :value="limit" class="pager-field" title="一頁顯示幾台" aria-label="一頁顯示幾台" data-test="page-size" @change="resize($event.target.value)">
+          <option v-for="n in PAGE_SIZES" :key="n" :value="n">每頁 {{ n }}</option>
+        </select>
+        <button class="btn-quiet" :disabled="page <= 1" title="第一頁" aria-label="第一頁" data-test="page-first" @click="go(1)">«</button>
+        <button class="btn-quiet" :disabled="page <= 1" data-test="page-prev" @click="go(page - 1)">上一頁</button>
+        <input
+          :value="page"
+          type="number" min="1" :max="pages"
+          class="pager-field w-14 text-center tabular-nums"
+          title="輸入頁數後按 Enter" aria-label="跳到第幾頁"
+          data-test="page-jump"
+          @change="jump($event.target)"
+          @keyup.enter="$event.target.blur()"
+        />
+        <span>/ {{ pages }}</span>
+        <button class="btn-quiet" :disabled="page >= pages" data-test="page-next" @click="go(page + 1)">下一頁</button>
+        <button class="btn-quiet" :disabled="page >= pages" title="最後一頁" aria-label="最後一頁" data-test="page-last" @click="go(pages)">»</button>
       </div>
 
       <p class="mt-2 text-[12px] text-slate-500">
@@ -529,6 +572,8 @@ const fullBusy = computed(() => fullQueued.value || (running.value && run.value?
 const stageLabel = computed(() => STAGE_LABEL[run.value?.stage] || '執行中')
 const progressPercent = computed(() => {
   const r = run.value
+  // 撈資料時照「撈完幾個項目」走：設備是同時撈的，照台數會很久不動、最後一起跳滿
+  if (typeof r?.progress === 'number') return Math.max(5, Math.round(r.progress * 100))
   if (!r?.total_devices) return 5
   return Math.max(5, Math.round((r.processed_devices / r.total_devices) * 100))
 })
@@ -616,6 +661,8 @@ const filters = computed(() => {
   if (out) list.push({ key: 'out', label: '不列入驗收', count: out })
   const gateways = devices.value.filter((d) => d.is_gateway).length
   if (gateways) list.push({ key: 'gateway', label: '閘道', count: gateways })
+  const four = devices.value.filter((d) => d.four_uplinks).length
+  if (four) list.push({ key: 'four', label: '4 UPLINK', count: four })
   return list
 })
 
@@ -626,6 +673,7 @@ const visibleDevices = computed(() => {
     if (filter.value === 'unreachable' && d.probe_status !== 'unreachable') return false
     if (filter.value === 'out' && d.in_acceptance !== false) return false
     if (filter.value === 'gateway' && !d.is_gateway) return false
+    if (filter.value === 'four' && !d.four_uplinks) return false
     if (!term) return true
     return [d.ip_address, d.hostname, d.serial_number, d.model, d.vendor]
       .some((v) => (v || '').toLowerCase().includes(term))
@@ -714,12 +762,13 @@ async function standardsSaved() {
 }
 
 
-async function addDevices({ ips, gatewayIps, tenantGroup }) {
+async function addDevices({ ips, gatewayIps, fourUplinkIps, tenantGroup }) {
   adding.value = true
   try {
     const { data } = await api.post(`/inventory/${maintenanceId.value}/devices`, {
       ips,
       gateway_ips: gatewayIps || '',
+      four_uplink_ips: fourUplinkIps || '',
       tenant_group: tenantGroup,
       discover: true,
     })
@@ -781,9 +830,47 @@ async function setDeviceScope(device, inAcceptance) {
   }
 }
 
+// ── 分頁：幾百台設備不要一次全部攤開 ──
+const PAGE_SIZES = [20, 50, 100, 200]
+const DEFAULT_PAGE_SIZE = 50
+const PAGE_SIZE_KEY = 'devices.pageSize'
+function savedPageSize() {
+  try {
+    const n = Number(localStorage.getItem(PAGE_SIZE_KEY))
+    return PAGE_SIZES.includes(n) ? n : DEFAULT_PAGE_SIZE
+  } catch { return DEFAULT_PAGE_SIZE }
+}
+const limit = ref(savedPageSize())
+const wantedPage = ref(1)
+const pages = computed(() => Math.max(1, Math.ceil(visibleDevices.value.length / limit.value)))
+// 清單變短（移除、換篩選）時頁數跟著縮，不會停在不存在的那一頁
+const page = computed(() => Math.min(wantedPage.value, pages.value))
+const pagedDevices = computed(() =>
+  visibleDevices.value.slice((page.value - 1) * limit.value, page.value * limit.value),
+)
+
+function go(n) {
+  wantedPage.value = Math.min(Math.max(1, n), pages.value)
+  // 換頁就清掉選取：看不到的設備不能被整批改掉或移除
+  picked.value = new Set()
+}
+
+function jump(input) {
+  const n = Math.round(Number(input.value))
+  if (Number.isFinite(n) && n >= 1) go(n)
+  input.value = page.value
+}
+
+function resize(value) {
+  const n = Number(value)
+  limit.value = PAGE_SIZES.includes(n) ? n : DEFAULT_PAGE_SIZE
+  try { localStorage.setItem(PAGE_SIZE_KEY, String(limit.value)) } catch { /* 記不住就算了 */ }
+  go(1)
+}
+
 // ── 勾選多台：要不要列入驗收 ──
 const allPicked = computed(() =>
-  visibleDevices.value.length > 0 && visibleDevices.value.every((d) => picked.value.has(d.id)),
+  pagedDevices.value.length > 0 && pagedDevices.value.every((d) => picked.value.has(d.id)),
 )
 
 function pick(device, on) {
@@ -793,8 +880,11 @@ function pick(device, on) {
   picked.value = next
 }
 
+// 換了篩選或搜尋就清掉選取：看不到的設備不能被整批改掉或移除
+watch([filter, search], () => { picked.value = new Set(); wantedPage.value = 1 })
+
 function pickAll(on) {
-  picked.value = on ? new Set(visibleDevices.value.map((d) => d.id)) : new Set()
+  picked.value = on ? new Set(pagedDevices.value.map((d) => d.id)) : new Set()
 }
 
 async function setScope(inAcceptance) {
@@ -823,10 +913,23 @@ async function setGateway(isGateway) {
   }
 }
 
+async function setFourUplinks(fourUplinks) {
+  try {
+    await api.put(`/inventory/${maintenanceId.value}/four-uplinks`, {
+      device_ids: [...picked.value],
+      four_uplinks: fourUplinks,
+    })
+    picked.value = new Set()
+    await loadInventory()
+  } catch (e) {
+    showMessage(errorText(e, '操作失敗'), 'error')
+  }
+}
+
 /** 移除前的提醒：這台撈到的資料會一起刪掉，以及會連帶變動的判定。 */
 function removalWarning(device, impact) {
   const lines = [`從清單移除 ${device.hostname || device.ip_address}？這台撈到的資料會一起刪掉。`]
-  if (impact?.clients) lines.push(`・${impact.clients} 個客戶端現在接在這台上，移除後會找不到位置（只標示，不影響客戶端驗收）`)
+  if (impact?.clients) lines.push(`・${impact.clients} 個客戶端現在接在這台上，會一起從客戶端清單移除`)
   if (impact?.is_gateway) {
     lines.push(impact.other_gateways
       ? '・它是閘道：之後只靠其他閘道查客戶端的 IP'
@@ -836,6 +939,23 @@ function removalWarning(device, impact) {
   if (impact?.pair_with?.length) lines.push(`・它和 ${impact.pair_with.join('、')} 是確認過的上游對，這一對會解散`)
   lines.push('設備被換掉或下線請改用「不列入驗收」，資料才會保留。')
   return lines.join('\n')
+}
+
+async function removePicked() {
+  const ids = [...picked.value]
+  const ok = await showConfirm(
+    `從清單移除所選的 ${ids.length} 台設備？\n撈到的資料、接在它們底下的客戶端會一起刪掉，不能復原。\n設備被換掉或下線請改用「不列入驗收」，資料才會保留。`,
+    '移除設備',
+  )
+  if (!ok) return
+  try {
+    const { data } = await api.post(`/inventory/${maintenanceId.value}/devices/remove`, { device_ids: ids })
+    picked.value = new Set()
+    showMessage(`移除 ${data.removed} 台設備${data.clients ? `，連同 ${data.clients} 個客戶端` : ''}`, 'success')
+    await loadInventory()
+  } catch (e) {
+    showMessage(errorText(e, '移除失敗'), 'error')
+  }
 }
 
 async function removeDevice(device) {

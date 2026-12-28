@@ -34,6 +34,7 @@ from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.parsers.protocols import unique_items
 from app.core.enums import DeviceType, TenantGroup
 from app.db.models import (
     CollectionError,
@@ -198,6 +199,18 @@ class ApiItems(list):  # type: ignore[type-arg]
 CollectFn = Callable[[CollectTarget, str], Awaitable[list[BaseModel]]]
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 ProgressFn = Callable[[int, int], Awaitable[None]]
+# ItemResult.parse_problem：解析器有讀出資料，請 AI 再核對一次
+VERIFY = "verify"
+
+# 正在撈的專案：撈完幾個項目 / 總共幾個項目。設備是同時撈的，整台做完的台數會
+# 很久不動、最後一起跳滿；項目數才看得出有在前進。只放在記憶體，給進度條用。
+_item_progress: dict[str, list[int]] = {}
+
+
+def item_progress(maintenance_id: str) -> float | None:
+    """這個專案這一次撈到哪裡（0–1）；沒有在撈回 None。"""
+    done, total = _item_progress.get(maintenance_id) or (0, 0)
+    return done / total if total else None
 
 
 # ── 預設的 SNMP / API 撈法 ───────────────────────────────────────
@@ -275,7 +288,7 @@ def make_api_collect(http: Any) -> CollectFn:
             raise RuntimeError(result.error or "API 沒有回應")
         raw = result.raw_output if isinstance(result.raw_output, str) else None
         try:
-            items = ApiItems(parser.parse(result.raw_output))
+            items = ApiItems(unique_items(parser.parse(result.raw_output)))
         except Exception as e:
             if raw:
                 raise ParseFailed(raw, e) from e
@@ -342,6 +355,9 @@ async def collect_item(
             # API 的原始輸出仍交給 AI — 它可能有這種方式拿不到的內容（如光模組門檻）
             if empty is not None and empty.raw:
                 result.raw, result.parse_problem = empty.raw, "empty"
+            elif result.raw and api_name in settings.ai.verify_items:
+                # 讀出來了，但各型號格式不一：原始輸出也交給 AI 核對
+                result.parse_problem = VERIFY
             return result
         # 沒有資料：可能真的沒有，也可能是這種方式讀不懂 → 還有別的方式就再試
         if empty is None or result.raw:
@@ -379,6 +395,7 @@ async def collect_device(
     parallel: int,
     timeout: float | None = None,
     queue: QueueWait | None = None,
+    on_item: Callable[[], None] | None = None,
 ) -> DeviceCollectResult:
     """撈一台設備的所有項目，同時最多 parallel 個。
 
@@ -388,8 +405,12 @@ async def collect_device(
     queue = queue or QueueWait()
 
     async def one(api_name: str) -> ItemResult:
-        async with sem:
-            return await collect_item(target, api_name, snmp=snmp, api=api)
+        try:
+            async with sem:
+                return await collect_item(target, api_name, snmp=snmp, api=api)
+        finally:
+            if on_item is not None:
+                on_item()
 
     tasks = {asyncio.create_task(one(name)): name for name in api_names}
     pending = set(tasks)
@@ -572,6 +593,11 @@ async def save_device_result(
     target = result.target
     mid = target.maintenance_id
 
+    # 撈到一半這台被使用者從清單移除了：結果不存，否則會留下沒有主人的資料，
+    # 它底下剛被移除的客戶端也會跟著被重新發現
+    if await session.scalar(select(Device.id).where(Device.id == target.device_id)) is None:
+        return
+
     # 「目前狀態」表只留現在這台的資料：
     # - 這個 IP 換機了（序號不同）→ 舊的列作廢，下面會重建
     # - 這個名稱之前屬於別的設備 → 現在歸這台
@@ -633,7 +659,10 @@ async def save_device_result(
         # 解析器讀不出來的輸出：AI 以前解過同樣的就直接用，否則排進佇列
         if item.raw and item.parse_problem:
             known = await ai_parse.resolve_or_enqueue(session, target, item)
-            if known:
+            if known and (
+                item.parse_problem != VERIFY
+                or ai_parse.covers(item.api_name, known, item.items)
+            ):
                 item.items, item.status = known, "ok"
 
         if item.status == "ok":
@@ -749,6 +778,12 @@ class DeviceCollectionService:
         counts: Counter[str] = Counter()
         if progress is not None:
             await progress(0, len(targets))
+        items = _item_progress[maintenance_id] = [
+            0, sum(len(items_for_target(t, api_names)) for t in targets),
+        ]
+
+        def item_done() -> None:
+            items[0] += 1
         if not targets:
             return dict(counts)
 
@@ -801,6 +836,7 @@ class DeviceCollectionService:
                         parallel=self._per_device_parallel,
                         timeout=self._device_timeout,
                         queue=queues[target.device_id],
+                        on_item=item_done,
                     )
                 # 存檔在名額之外，讓下一台可以先開始
                 await self._save(result)
@@ -808,16 +844,19 @@ class DeviceCollectionService:
 
             tasks = [asyncio.create_task(one(t)) for t in targets]
             done = 0
+            # 台數少時每台都回報；多的時候大約分二十次
+            every = max(1, len(targets) // 20)
             try:
                 for finished in asyncio.as_completed(tasks):
                     result = await finished
                     counts[f"collected_{result.status}"] += 1
                     done += 1
                     if progress is not None and (
-                        done % 10 == 0 or done == len(targets)
+                        done % every == 0 or done == len(targets)
                     ):
                         await progress(done, len(targets))
             finally:
+                _item_progress.pop(maintenance_id, None)
                 for task in tasks:
                     if not task.done():
                         task.cancel()

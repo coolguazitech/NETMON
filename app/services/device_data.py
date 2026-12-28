@@ -20,6 +20,7 @@ from app.db.models import (
     DeviceIdentity,
     LatestCollectionBatch,
 )
+from app.parsers.protocols import unique_packages
 from app.repositories.typed_records import TYPED_REPO_MAP
 from app.services.device_collection import CLIENT_ITEMS, STATIC_ITEMS
 
@@ -274,8 +275,19 @@ def _transceiver_row(row: dict[str, Any], down: set[str] = frozenset()) -> dict[
     """明細頁的一列：門檻欄位收成一個「判定」，不攤成九欄。"""
     link_up = _interface_key(row.get("interface_name")) not in down
     issues = transceiver_issues(row, link_up)
+    # 判定用的是哪些門檻：寫出來讓人對得回設備的輸出（每顆模組的門檻都是它自己回報的）
+    limits = []
+    for name, label in _TRANSCEIVER_METRICS:
+        low, high = row.get(f"{name}_low"), row.get(f"{name}_high")
+        if low is not None or high is not None:
+            limits.append(
+                f"{label} {'' if low is None else format(low, 'g')}～{'' if high is None else format(high, 'g')}"
+            )
+    if not limits and row.get("device_alarm") is not None:
+        limits.append("設備自己標示告警")
     for key in _TRANSCEIVER_EXTRA:
         row.pop(key, None)
+    row["thresholds"] = "；".join(limits) or None
     row["check"] = None if issues is None else ("；".join(issues) or "通過")
     if not link_up and row["check"] is not None:
         row["check"] += "（介面沒有 up，不判收發光）"
@@ -531,7 +543,7 @@ async def inventory_summary(
     ).all()
     for device_id, packages in versions:
         if device_id in summary:
-            summary[device_id]["version"] = ", ".join(packages or []) or None
+            summary[device_id]["version"] = ", ".join(unique_packages(packages)) or None
 
     # 失敗的項目（錯誤表以名稱為鍵，對回設備）
     name_to_device: dict[str, int] = {}

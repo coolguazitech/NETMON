@@ -89,6 +89,8 @@ class SchedulerService:
                 "misfire_grace_time": 30,
             },
         )
+        # 定時工作上一次動起來的時間：畫面靠它知道背景工作有沒有在跑
+        self._last_tick: float | None = None
 
     # ── 工作註冊 ─────────────────────────────────────────────────
 
@@ -146,6 +148,7 @@ class SchedulerService:
         action: Callable[[str], Awaitable[Any]],
     ) -> None:
         """對每個進行中的專案執行 action；一個失敗不影響其他專案。"""
+        self._last_tick = _time.monotonic()
         try:
             maintenance_ids = await get_active_maintenance_ids()
         except Exception as e:
@@ -269,6 +272,12 @@ class SchedulerService:
 
     def is_running(self) -> bool:
         return self.scheduler.running
+
+    def idle_seconds(self) -> int | None:
+        """定時工作上一次動起來是幾秒前；還沒動過回 None。"""
+        if self._last_tick is None:
+            return None
+        return int(_time.monotonic() - self._last_tick)
 
 
 # ── Singleton ────────────────────────────────────────────────────

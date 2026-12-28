@@ -20,7 +20,9 @@ from app.core import roles
 from app.core.enums import TenantGroup
 from app.db.base import get_async_session
 from app.db.models import CollectionRun, Device
-from app.services import acceptance, auto_collect, device_data, inventory, links, version_check
+from app.services import (
+    acceptance, auto_collect, device_collection, device_data, inventory, links, version_check,
+)
 from app.services.ai_client import get_ai_client
 from app.services.system_log import audit
 from app.services.device_collection import SCOPE_CLIENT, SCOPE_FULL
@@ -58,6 +60,7 @@ class DeviceOut(BaseModel):
     last_probed_at: datetime | None
     in_acceptance: bool
     is_gateway: bool
+    four_uplinks: bool = False
     description: str | None
     # 設備在拓樸裡的角色；名稱看不出來時為 None
     role: str | None = None
@@ -73,6 +76,8 @@ class RunOut(BaseModel):
     stage: str
     total_devices: int
     processed_devices: int
+    # 撈資料階段走到哪裡（0–1，以項目計）；不在那個階段時是 None
+    progress: float | None = None
     summary: dict[str, int] | None
     error: str | None
     started_at: datetime
@@ -109,6 +114,8 @@ class AddDevicesIn(BaseModel):
     ips: list[str] | str = ""
     # Client 的閘道設備：一樣加入清冊，另外標成閘道（只有閘道會被撈 ARP 表）
     gateway_ips: list[str] | str = ""
+    # UPLINK 要有四條的設備：一樣加入清冊，另外標起來（沒填在這裡的只要兩條）
+    four_uplink_ips: list[str] | str = ""
     # 廠區還沒設定時可以一起帶，省一次請求
     tenant_group: TenantGroup | None = None
     # 加入後是否立刻開始探索
@@ -187,6 +194,7 @@ def _device_out(d: Device) -> DeviceOut:
         last_probed_at=d.last_probed_at,
         in_acceptance=d.in_acceptance,
         is_gateway=bool(d.is_gateway),
+        four_uplinks=bool(d.four_uplinks),
         description=d.description,
         role=roles.role_of(d.hostname),
         gateway_role_wrong=bool(d.is_gateway) and not roles.can_be_gateway(d.hostname),
@@ -204,6 +212,10 @@ def _run_out(r: CollectionRun | None) -> RunOut | None:
         stage=r.stage,
         total_devices=r.total_devices,
         processed_devices=r.processed_devices,
+        progress=(
+            device_collection.item_progress(r.maintenance_id)
+            if r.status == "running" and r.stage == "collect" else None
+        ),
         summary=r.summary,
         error=r.error,
         started_at=r.started_at,
@@ -323,15 +335,27 @@ async def add_devices(
         raise HTTPException(status_code=404, detail="專案不存在")
 
     gateways = inventory.parse_ip_list(body.gateway_ips)
+    four = inventory.parse_ip_list(body.four_uplink_ips)
+    plain = inventory.parse_ip_list(body.ips)
+    # 兩條和四條只能是其中一種；閘道那一格不受限
+    both = [ip for ip in plain.valid if ip in set(four.valid)]
+    if both:
+        raise HTTPException(
+            status_code=400,
+            detail="同一個 IP 不能同時填在「設備」和「四條 UPLINK」兩格："
+            + "、".join(both[:10]) + ("…" if len(both) > 10 else ""),
+        )
     parsed = inventory.parse_ip_list(
         [body.ips if isinstance(body.ips, str) else "\n".join(body.ips)]
-        + gateways.valid
+        + four.valid + gateways.valid
     )
-    parsed.invalid += [t for t in gateways.invalid if t not in parsed.invalid]
-    # 同一個 IP 同時出現在兩份清單不算重複輸入
+    for extra in (four, gateways):
+        parsed.invalid += [t for t in extra.invalid if t not in parsed.invalid]
+    # 閘道那一格和其他格重複不算重複輸入
+    marked = set(gateways.valid) | set(four.valid)
     parsed.duplicates = [
-        ip for ip in parsed.duplicates if ip not in gateways.valid
-    ] + gateways.duplicates
+        ip for ip in parsed.duplicates if ip not in marked
+    ] + four.duplicates + gateways.duplicates
     if not parsed.valid:
         raise HTTPException(status_code=400, detail="清單中沒有合法的 IPv4 位址")
 
@@ -357,15 +381,26 @@ async def add_devices(
             .values(is_gateway=True)
         )
 
+    if four.valid:
+        await session.execute(
+            update(Device)
+            .where(
+                Device.maintenance_id == maintenance_id,
+                Device.ip_address.in_(four.valid),
+            )
+            .values(four_uplinks=True)
+        )
+
     if result.added or gateways.valid:
         await auto_collect.mark_list_changed(session, maintenance_id)
     # 探索在背景用自己的連線讀設備，必須先讓這批設備落地
     await session.commit()
-    if result.added:
+    if result.added or gateways.valid or four.valid:
         await _audit(
             user, maintenance_id,
             f"加入 {len(result.added)} 台設備"
-            + (f"（其中 {len(gateways.valid)} 台標成閘道）" if gateways.valid else ""),
+            + (f"；{len(gateways.valid)} 台標成閘道" if gateways.valid else "")
+            + (f"；{len(four.valid)} 台標成要四條 UPLINK" if four.valid else ""),
         )
 
     run_id: int | None = None
@@ -445,15 +480,75 @@ async def delete_device(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, bool]:
-    """從清冊移除（輸入錯誤時用），撈到的資料一起刪掉。設備不再使用請改用「不列入驗收」，資料才會保留。"""
+    """從清冊移除（輸入錯誤時用），撈到的資料和接在它底下的客戶端一起刪掉。
+
+    設備不再使用請改用「不列入驗收」，資料才會保留。
+    """
     check_maintenance_access(user, maintenance_id)
     device = await _get_device(session, maintenance_id, device_id)
     name = _name(device)
-    await inventory.remove_device(session, device)
-    await auto_collect.mark_list_changed(session, maintenance_id)
+    clients = await _remove_devices(session, maintenance_id, [device])
     await session.commit()
-    await _audit(user, maintenance_id, f"從清單移除設備 {name}", level="WARNING")
+    await _audit(
+        user, maintenance_id,
+        f"從清單移除設備 {name}" + (f"（連同 {clients} 個客戶端）" if clients else ""),
+        level="WARNING",
+    )
     return {"deleted": True}
+
+
+async def _remove_devices(
+    session: AsyncSession, maintenance_id: str, devices: list[Device],
+) -> int:
+    """移除設備，連同最新一次接在它們底下的客戶端。回傳移除的客戶端數。"""
+    from app.services import client_assembly
+
+    below = await inventory.clients_on(session, maintenance_id, devices)
+    # 和背景的客戶端拼裝錯開：它正在替這些客戶端寫紀錄時不能同時刪
+    async with client_assembly.lock_for(maintenance_id):
+        for device in devices:
+            await inventory.remove_device(session, device)
+        clients = await inventory.remove_clients(session, maintenance_id, below)
+        await auto_collect.mark_list_changed(session, maintenance_id)
+        await session.commit()
+    return clients
+
+
+class RemoveDevicesIn(BaseModel):
+    device_ids: list[int] = Field(min_length=1, max_length=5000)
+
+
+@router.post("/{maintenance_id}/devices/remove")
+async def remove_devices(
+    maintenance_id: str,
+    body: RemoveDevicesIn,
+    user: Annotated[dict[str, Any], Depends(require_write())],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, int]:
+    """一次從清冊移除好幾台設備，撈到的資料和接在它們底下的客戶端一起刪掉。"""
+    check_maintenance_access(user, maintenance_id)
+    devices = list(
+        (
+            await session.execute(
+                select(Device).where(
+                    Device.maintenance_id == maintenance_id,
+                    Device.id.in_(body.device_ids),
+                )
+            )
+        ).scalars()
+    )
+    if not devices:
+        return {"removed": 0, "clients": 0}
+    clients = await _remove_devices(session, maintenance_id, devices)
+    await session.commit()
+    names = "、".join(_name(d) for d in devices[:5]) + ("…" if len(devices) > 5 else "")
+    await _audit(
+        user, maintenance_id,
+        f"從清單移除 {len(devices)} 台設備（{names}）"
+        + (f"，連同 {clients} 個客戶端" if clients else ""),
+        level="WARNING",
+    )
+    return {"removed": len(devices), "clients": clients}
 
 
 @router.post("/{maintenance_id}/discover", response_model=DiscoverOut)
@@ -840,6 +935,38 @@ async def put_gateways(
         await _audit(
             user, maintenance_id,
             f"把 {updated} 台設備{'標成' if body.is_gateway else '取消'}閘道",
+        )
+    return {"updated": updated}
+
+
+class FourUplinksIn(BaseModel):
+    device_ids: list[int] = Field(min_length=1, max_length=5000)
+    four_uplinks: bool
+
+
+@router.put("/{maintenance_id}/four-uplinks")
+async def put_four_uplinks(
+    maintenance_id: str,
+    body: FourUplinksIn,
+    user: Annotated[dict[str, Any], Depends(require_write())],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, int]:
+    """一次把多台設備標成（或取消）「UPLINK 要有四條」；沒標的只要兩條。"""
+    check_maintenance_access(user, maintenance_id)
+    result = await session.execute(
+        update(Device)
+        .where(
+            Device.maintenance_id == maintenance_id,
+            Device.id.in_(body.device_ids),
+        )
+        .values(four_uplinks=body.four_uplinks)
+    )
+    updated = result.rowcount or 0
+    if updated:
+        await session.commit()
+        await _audit(
+            user, maintenance_id,
+            f"把 {updated} 台設備的 UPLINK 改成要{'四' if body.four_uplinks else '兩'}條",
         )
     return {"updated": updated}
 

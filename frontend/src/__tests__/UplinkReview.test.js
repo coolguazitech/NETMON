@@ -440,4 +440,33 @@ describe('UplinkReview', () => {
     expect(api.put).toHaveBeenLastCalledWith(`/inventory/${MID}/uplinks/pairs`, { device_ids: [11, 12], confirmed: false })
     window.confirm = original
   })
+
+  it('counts against four when a device needs four, and leaves spare members alone otherwise', async () => {
+    const spare = (local) => member(local, null, '', { up: false, uplink: false })
+    const groups = [{
+      port_channel: 'Po1', status: 'up',
+      members: [member('Te1/0/49', 'agg-1', 'Te1/0/1'), member('Te1/0/50', 'agg-2', 'Te1/0/1'), spare('Te1/0/51'), spare('Te1/0/52')],
+    }]
+    server.devices = [
+      device(1, 'edge-1', { groups, required: 2, working: 2, state: 'pass', auto: true }),
+      device(2, 'edge-2', {
+        groups, required: 4, working: 2, short: true, state: 'fail', confirmable: false, level: 'suspect',
+        findings: [{ code: 'too_few', level: 'suspect', text: 'UPLINK 只有 2 條，要有 4 條', ports: [], where: '' }],
+      }),
+    ]
+    const wrapper = await mountIt()
+    await wrapper.find('[data-test="tab-failed"]').trigger('click')
+
+    const count = wrapper.find('[data-test="count-2"]')
+    expect(count.text()).toBe('UPLINK 2 / 4 條')
+    expect(count.classes()).toContain('bad')
+    expect(wrapper.find('[data-test="state-2"]').text()).toBe('不通過')
+    expect(wrapper.find('[data-test="pass-2"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="down-2-Te1/0/51"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="tab-passed"]').trigger('click')
+    expect(wrapper.find('[data-test="count-1"]').text()).toBe('UPLINK 2 條')
+    expect(wrapper.find('[data-test="down-1-Te1/0/51"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="spare-1-Te1/0/51"]').text()).toBe('沒在用')
+  })
 })

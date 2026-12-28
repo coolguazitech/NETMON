@@ -151,6 +151,10 @@ class Device(Base):
     is_gateway: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("0"),
     )
+    # 這台的 UPLINK 要有四條才算過（沒標的只要兩條）。
+    four_uplinks: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0"),
+    )
     # 使用者手動排除的驗收項目，例如 ["fan", "power"]
     ignored_checks: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # 介面錯誤「重新起算」時存下的基準：

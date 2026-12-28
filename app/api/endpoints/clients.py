@@ -207,6 +207,39 @@ async def put_ignore_many(
     return {"changed": changed}
 
 
+class RemoveIn(BaseModel):
+    client_ids: list[int] = Field(min_length=1, max_length=5000)
+
+
+@router.post("/{maintenance_id}/remove")
+async def remove_many(
+    maintenance_id: str,
+    body: RemoveIn,
+    user: Annotated[dict[str, Any], Depends(require_write())],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, int]:
+    """從清單移除客戶端，紀錄、備註、關注一起刪掉。
+
+    還接在清單裡的設備上的，下一輪撈取會被重新發現、當成新的客戶端；
+    不想再看到它請改用「略過」。
+    """
+    from app.services import inventory
+    from app.services.system_log import audit
+
+    check_maintenance_access(user, maintenance_id)
+    from app.services import client_assembly
+
+    # 和背景的客戶端拼裝錯開：它正在替這些客戶端寫紀錄時不能同時刪
+    async with client_assembly.lock_for(maintenance_id):
+        removed = await inventory.remove_clients(session, maintenance_id, body.client_ids)
+        await session.commit()
+    await audit(
+        user, f"從清單移除 {removed} 個客戶端",
+        maintenance_id=maintenance_id, module="clients", level="WARNING",
+    )
+    return {"removed": removed}
+
+
 class AcceptIn(BaseModel):
     client_ids: list[int] = Field(min_length=1, max_length=5000)
     accepted: bool

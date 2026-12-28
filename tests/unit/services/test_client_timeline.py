@@ -510,3 +510,40 @@ def test_accepting_a_pending_client_passes_it() -> None:
 def test_accepting_with_a_changed_location_still_reads_as_moved() -> None:
     flags = {"switch_hostname": True, "_accepted": {"allow": ["ping"]}}
     assert change_verdict(flags, False) == VERDICT_MOVED
+
+
+# ── 位置可疑的快照不當基準 ───────────────────────────────────────
+
+
+def on_channel(**values: Any) -> SimpleNamespace:
+    return snap("suspect", interface_name="BAGG1", speed="40G", vlan_id=1, **values)
+
+
+def test_a_first_snapshot_on_a_port_channel_is_not_the_baseline() -> None:
+    result = analyze([on_channel(), snap(), snap()], ping=True, first_ping=True)
+    # 之後正確位置的快照不會被拿去跟 Port-Channel 那一次比
+    assert result.differs == [] and result.suspect is False
+    assert result.learned["speed"] == {"value": "1G"}
+    assert result.learned["interface_name"] == {"value": "GE1/0/1"}
+    assert status(result) == STATUS_OK
+
+
+def test_a_client_still_only_on_a_port_channel_waits_for_someone() -> None:
+    result = analyze([on_channel(), on_channel()], ping=True, first_ping=True)
+    assert result.suspect is True and result.learned == {}
+    assert status(result) == STATUS_PENDING
+    assert fail_reasons(stored(result), True) == {"suspect"}
+    # 負責人按過通過：這個原因不再算
+    accepted = {**stored(result), "_accepted": {"allow": ["suspect"]}}
+    assert status_of(accepted, True) == STATUS_OK
+
+
+def test_a_baseline_recorded_on_a_port_channel_is_dropped_but_an_accepted_one_is_kept() -> None:
+    from app.services import client_accept
+
+    bad = {"interface_name": {"value": "Bridge-Aggregation1"}, "speed": {"value": "40G"}}
+    assert client_accept.tainted(bad) is True
+    assert client_accept.tainted({"interface_name": {"value": "GE1/0/1"}}) is False
+    assert client_accept.effective_baseline(bad, None) is None
+    kept = client_accept.effective_baseline(bad, {"values": {"speed": {"value": "20G"}}, "allow": []})
+    assert kept == {"speed": {"value": "20G"}}

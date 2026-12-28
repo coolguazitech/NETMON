@@ -33,7 +33,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AiParseJob, DeviceIdentity, LatestCollectionBatch
-from app.parsers.protocols import AclData, ArpData, TransceiverData
+from app.parsers.protocols import AclData, ArpData, TransceiverData, unique_items
 from app.services.ai_client import AiClient, AiError, AiUnavailable
 
 logger = logging.getLogger(__name__)
@@ -248,7 +248,7 @@ def validate_answer(
             kept.append(item)
         else:
             dropped += 1
-    return kept, dropped
+    return unique_items(kept), dropped
 
 
 async def parse_with_ai(
@@ -302,6 +302,48 @@ def pack(sizes: list[int], max_count: int, max_chars: int) -> list[list[int]]:
 RETRY_AFTER = timedelta(minutes=30)
 # 失敗原因是 AI 服務本身有問題（不是這份輸出難解）時，錯誤訊息的開頭
 OUTAGE = "AI 服務連不上："
+
+
+def _keys(items: list[BaseModel]) -> set[str]:
+    """這份資料提到哪些介面（沒有介面欄位的項目：每筆資料自己）。"""
+    return {
+        str(getattr(item, "interface_name", None) or item.model_dump_json()).lower()
+        for item in items
+    }
+
+
+def covers(api_name: str, ai_items: list[BaseModel], parsed: list[BaseModel]) -> bool:
+    """AI 的答案有沒有涵蓋解析器讀到的每一個介面。
+
+    少了介面的答案不採用：少掉的那一顆可能正好是有問題的。
+    """
+    return _keys(parsed) <= _keys(ai_items)
+
+
+def same_items(first: list[BaseModel], second: list[BaseModel]) -> bool:
+    def dump(items: list[BaseModel]) -> list[str]:
+        return sorted(item.model_dump_json(exclude_none=True) for item in items)
+
+    return dump(first) == dump(second)
+
+
+def parse_again(api_name: str, vendor: str, raw: str) -> list[BaseModel] | None:
+    """用一般解析器再讀一次同一份輸出（核對用）；讀不了回 None。"""
+    from app.core.enums import DeviceType
+    from app.services.device_collection import item_sources
+    from app.parsers.registry import parser_registry
+
+    try:
+        device_type = DeviceType(vendor)
+        command = f"{api_name}_{device_type.api_value}_{item_sources().get(api_name, '').lower()}"
+        parser = (
+            parser_registry.get(command=command, device_type=device_type)
+            or parser_registry.get(command=api_name, device_type=device_type)
+        )
+        return unique_items(parser.parse(raw)) if parser is not None else None
+    except Exception:
+        logger.exception("could not re-parse %s for comparison", api_name)
+        return None
 
 
 def _enabled() -> bool:
@@ -455,6 +497,20 @@ async def _done_result(
 Parsed = tuple[list[BaseModel], int]
 
 
+async def _note_mismatch(job: AiParseJob, what: str) -> None:
+    """解析器和 AI 對不上：寫進系統紀錄，這樣才知道哪一種輸出格式要修解析器。"""
+    try:
+        from app.services.system_log import write_log
+
+        await write_log(
+            level="WARNING", source="scheduler", module="ai_parse",
+            maintenance_id=job.maintenance_id,
+            summary=f"{job.storage_name} 的 {job.api_name}：{what}"[:500],
+        )
+    except Exception:
+        logger.exception("could not record the parser mismatch")
+
+
 async def process_job(
     session_factory: SessionFactory, ai: AiClient, job_id: int,
     *, parsed: Parsed | None = None, failure: str | None = None,
@@ -497,6 +553,18 @@ async def process_job(
             job.item_count = len(items)
             if items and await _is_stale(session, job):
                 status = "stale"
+            elif items and job.reason == "verify":
+                # 解析器已經有資料了：兩邊一樣就不動，不一樣才換成 AI 的
+                parsed_items = parse_again(api_name, vendor, raw)
+                if parsed_items is not None and same_items(items, parsed_items):
+                    pass
+                elif parsed_items is not None and not covers(api_name, items, parsed_items):
+                    job.error = "AI 的結果比一般解析器少了介面，沒有採用"
+                    await _note_mismatch(job, "AI 的結果少了介面，維持一般解析器的結果")
+                else:
+                    job.saved_batch_id = await _save_items(session, job, items)
+                    job.error = "和一般解析器的結果不一樣，已改用 AI 的結果"
+                    await _note_mismatch(job, "一般解析器和 AI 的結果不一樣，已改用 AI 的結果")
             elif items:
                 job.saved_batch_id = await _save_items(session, job, items)
         job.status = status

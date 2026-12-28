@@ -39,9 +39,22 @@ api.interceptors.response.use(
     if (error.response?.status === 401) {
       logoutAndRedirect()
     }
+    const data = error.response?.data
+    if (data && Array.isArray(data.detail)) data.detail = plainDetail(data.detail)
     return Promise.reject(error)
   }
 )
+
+/**
+ * 欄位檢查沒過時，後端回的是一串物件（連同整份送出去的內容）。
+ * 畫面只要那幾句說明，不要把整份內容印出來。
+ */
+export function plainDetail(detail) {
+  const lines = detail
+    .map((item) => String(item?.msg || '').replace(/^Value error,\s*/, ''))
+    .filter(Boolean)
+  return [...new Set(lines)].join('；') || '送出的內容不符合格式'
+}
 
 // 導出 axios 實例作為 default
 export default api

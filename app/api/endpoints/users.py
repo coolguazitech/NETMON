@@ -9,7 +9,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.api.endpoints.auth import get_current_user, require_root
 from app.core.enums import UserRole
@@ -501,6 +501,10 @@ async def delete_user(
     deleted_name = user.display_name
     deleted_mid = user.maintenance_id
 
+    # 這個人認領的關注一起拿掉，否則客戶端上會一直掛著一個不存在的人
+    from app.db.models import CaseWatch
+
+    await session.execute(delete(CaseWatch).where(CaseWatch.watcher_key == f"u:{user.id}"))
     # 刪除使用者
     await session.delete(user)
     await session.commit()

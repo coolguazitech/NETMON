@@ -1,6 +1,17 @@
 <template>
   <div class="min-h-screen flex items-center justify-center px-4">
-    <div class="w-full max-w-sm">
+    <!-- 登入成功的過場：Ora 開心地迎接，再進系統 -->
+    <Transition name="welcome">
+      <div v-if="welcoming" class="welcome" data-test="welcome" role="status" aria-live="polite">
+        <div class="welcome-stage">
+          <span class="ring"></span><span class="ring late"></span>
+          <Mascot :size="168" bust mood="happy" class="welcome-ora" data-test="welcome-mascot" />
+        </div>
+        <p class="welcome-name">{{ welcomeName }}</p>
+        <span class="welcome-bar"><i></i></span>
+      </div>
+    </Transition>
+    <div class="w-full max-w-sm login-panel" :class="{ leaving: welcoming }">
       <div class="text-center mb-6">
         <Mascot :size="84" bust :mood="mood" class="mx-auto mb-3" data-test="login-mascot" />
         <!-- 名稱對齊吉祥物正中間；AI 掛在名稱右上角，不佔寬度 -->
@@ -124,6 +135,24 @@ const showPassword = ref(false)
 const loading = ref(false)
 const errorMsg = ref('')
 
+// 登入成功後的過場要停多久（毫秒）；系統設定成減少動態效果時縮短
+const WELCOME_MS = 1500
+const welcoming = ref(false)
+const welcomeName = ref('')
+let welcomeTimer = null
+const welcome = (name) => new Promise((resolve) => {
+  welcomeName.value = name
+  welcoming.value = true
+  const calm = typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  welcomeTimer = setTimeout(resolve, calm ? 400 : WELCOME_MS)
+})
+
+// 過場上顯示的是使用者的顯示名稱；拿不到就用打進來的帳號
+const shownName = () => {
+  try { return JSON.parse(localStorage.getItem('auth_user') || '{}').display_name || '' } catch { return '' }
+}
+
 const goNext = () => {
   const redirect = router.currentRoute.value.query.redirect || '/'
   const safePath = (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')) ? redirect : '/'
@@ -138,6 +167,7 @@ const typingPassword = ref(false)
 // 正在取名字才開心；名字是上次留下來的就不算，不然會一直停在開心
 const typingName = ref(false)
 const mood = computed(() => {
+  if (welcoming.value) return 'happy'
   if (loading.value) return 'thinking'
   if (typingPassword.value && !showPassword.value) return 'shy'
   if (errorMsg.value || guestError.value) return 'worried'
@@ -157,7 +187,7 @@ const scheduleWhim = () => {
   }, 15000 + Math.random() * 20000)
 }
 onMounted(scheduleWhim)
-onBeforeUnmount(() => clearTimeout(whimTimer))
+onBeforeUnmount(() => { clearTimeout(whimTimer); clearTimeout(welcomeTimer) })
 const entering = ref(false)
 
 const handleGuest = async () => {
@@ -165,9 +195,11 @@ const handleGuest = async () => {
   entering.value = true
   guestError.value = ''
   const result = await enterAsGuest(guestNameInput.value)
+  if (result.ok) {
+    await welcome(guestNameInput.value.trim())
+    goNext()
+  } else guestError.value = result.error || '沒辦法進入'
   entering.value = false
-  if (result.ok) goNext()
-  else guestError.value = result.error || '沒辦法進入'
 }
 
 // 登入處理
@@ -181,6 +213,7 @@ const handleLogin = async () => {
     const result = await login(username.value, password.value)
 
     if (result.ok) {
+      await welcome(shownName() || username.value.trim())
       goNext()
     } else {
       errorMsg.value = result.error || '登入失敗'
@@ -194,6 +227,47 @@ const handleLogin = async () => {
 </script>
 
 <style scoped>
+/* ── 登入成功的過場 ── */
+.login-panel { transition: opacity 0.3s ease, transform 0.3s ease, filter 0.3s ease; }
+.login-panel.leaving { opacity: 0; transform: translateY(10px) scale(0.98); filter: blur(3px); pointer-events: none; }
+.welcome {
+  @apply fixed inset-0 z-50 flex flex-col items-center justify-center gap-5;
+  background: radial-gradient(circle at 50% 46%, rgba(8, 51, 68, 0.72), rgba(2, 6, 23, 0.94) 62%);
+  backdrop-filter: blur(2px);
+}
+.welcome-enter-active { transition: opacity 0.3s ease; }
+.welcome-enter-from { opacity: 0; }
+.welcome-stage { @apply relative flex items-center justify-center; width: 220px; height: 220px; }
+.welcome-ora { animation: welcome-pop 0.6s cubic-bezier(0.2, 1.5, 0.4, 1) both; }
+@keyframes welcome-pop {
+  0% { transform: translateY(18px) scale(0.55); opacity: 0; }
+  60% { opacity: 1; }
+  100% { transform: none; opacity: 1; }
+}
+/* 像哨兵確認安全後往外擴的一圈 */
+.ring {
+  @apply absolute rounded-full border border-cyan-400/60;
+  inset: 20px;
+  animation: welcome-ring 1.3s ease-out 0.15s both;
+}
+.ring.late { animation-delay: 0.5s; }
+@keyframes welcome-ring {
+  0% { transform: scale(0.7); opacity: 0; }
+  25% { opacity: 0.9; }
+  100% { transform: scale(1.55); opacity: 0; }
+}
+.welcome-name {
+  @apply text-lg font-semibold tracking-wide text-slate-100;
+  animation: welcome-rise 0.45s ease-out 0.3s both;
+}
+@keyframes welcome-rise { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+.welcome-bar { @apply block h-0.5 w-28 overflow-hidden rounded-full bg-slate-700/70; animation: welcome-rise 0.3s ease-out 0.35s both; }
+.welcome-bar i { @apply block h-full w-full origin-left bg-cyan-400; animation: welcome-fill 1.05s ease-in-out 0.4s both; }
+@keyframes welcome-fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .welcome-ora, .ring, .welcome-name, .welcome-bar, .welcome-bar i { animation: none; }
+  .ring { display: none; }
+}
 .guest-enter {
   @apply mt-3 flex items-center gap-2 p-2 bg-slate-900/90 border border-slate-600 rounded-xl;
 }

@@ -498,6 +498,11 @@ def _groups(t: _Topology, device_id: int) -> list[dict[str, Any]]:
     return result
 
 
+def working_uplinks(groups: list[dict[str, Any]]) -> int:
+    """真的在用的 UPLINK 條數：有連上、也看得到上游的成員。"""
+    return sum(1 for g in groups for m in g["members"] if m["uplink"] and m["up"])
+
+
 def _snapshot(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -529,6 +534,7 @@ def _group_label(t: _Topology, group: int) -> str:
 
 def _assess(
     t: _Topology, device_id: int, groups: list[dict[str, Any]], channel_data: bool,
+    required: int = 2,
 ) -> list[dict[str, Any]]:
     """這台設備的 UPLINK 有哪些地方值得看。規則是固定的，同樣的資料結果一樣。
 
@@ -536,6 +542,9 @@ def _assess(
           對面看得到別台卻沒回報這條。
     留意：上游不在任何上游對裡（含串接）、上游不在清冊裡、只有一條、
           成員沒連上或沒看到鄰居、沒綁 Port-Channel、對面回報的埠不一樣。
+
+    required：這台要有幾條 UPLINK。條數夠了，Port-Channel 裡多綁、沒在用的成員
+    （沒連上、沒看到鄰居）就不算問題；不夠時把那幾個成員標出來。
     """
     members = [m for g in groups for m in g["members"]]
     uplinks = [m for m in members if m["uplink"]]
@@ -627,9 +636,15 @@ def _assess(
             other_port, "remote",
         ))
 
-    if len(uplinks) == 1:
+    working = working_uplinks(groups)
+    enough = working >= required
+    if not enough and required > 2:
+        found.append(_finding(
+            "too_few", SUSPECT, f"UPLINK 只有 {working} 條，要有 {required} 條",
+        ))
+    elif len(uplinks) == 1:
         found.append(_finding("single", WATCH, "只有一條 UPLINK"))
-    down = [m for m in members if not m["up"]]
+    down = [] if enough else [m for m in members if not m["up"]]
     if down or any(g["port_channel"] and g["status"] not in ("up", "") for g in groups):
         found.append(_finding(
             "member_down", WATCH,
@@ -637,7 +652,7 @@ def _assess(
             else "Port-Channel 不是 up",
             down, "local",
         ))
-    silent = [m for m in members if not m["peer"]]
+    silent = [] if enough else [m for m in members if not m["peer"]]
     if silent:
         found.append(_finding(
             "no_neighbor", WATCH, "成員沒有看到鄰居：" + _names(m["local"] for m in silent),
@@ -657,11 +672,12 @@ def _shape(entry: dict[str, Any]) -> tuple[int, int]:
 
 def _compare_with_peers(listed: list[dict[str, Any]]) -> None:
     """同角色的設備大多長得一樣時，不一樣的那幾台標出來。"""
-    by_role: dict[str, list[dict[str, Any]]] = {}
+    by_role: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for entry in listed:
         if entry["role"] and entry["collected"] and entry["uplink_count"]:
-            by_role.setdefault(entry["role"], []).append(entry)
-    for role, same in by_role.items():
+            # 要四條的和只要兩條的本來就長得不一樣，分開比
+            by_role.setdefault((entry["role"], entry["required"]), []).append(entry)
+    for (role, _), same in by_role.items():
         if len(same) < 3:
             continue
         (usual, count), = Counter(_shape(e) for e in same).most_common(1)
@@ -791,7 +807,7 @@ async def uplink_overview(
     每台設備：
         device_id, device, ip, role, collected, channel_data,
         groups [{port_channel, status, members [{local, peer, remote, up, uplink, added}]}],
-        uplink_count, state (pass / fail / pending), reason, changes [差異說明],
+        uplink_count, required (要有幾條：2 或 4), state (pass / fail / pending), reason, changes [差異說明],
         removed [核對時有、現在沒有的成員], ignored, confirmed ({by, at} 或 None), confirmable,
         level (suspect / watch / ok), score, findings [{code, level, text}],
         tracked, ai (AI 的白話說明或 None)
@@ -866,11 +882,23 @@ async def uplink_overview(
             reason = "這次鄰居或 Port-Channel 資料沒撈齊，撈齊後才能核對"
         else:
             reason = "等你核對後按通過"
+        required = 4 if device.four_uplinks else 2
+        working = working_uplinks(groups)
+        short = False
+        if (
+            required > 2 and 0 < working < required and collected
+            and device_id not in t.partial and device.is_reachable is not False
+        ):
+            # 標成要四條的：條數不夠就是不通過，不等使用者核對，核對過也一樣
+            state, recheck, short = FAIL, False, True
+            reason = f"UPLINK 只有 {working} 條，要有 {required} 條"
         review = device.uplink_review or {}
         listed.append({
             "findings": (
-                _assess(t, device_id, groups, device_id in t.channels) if collected else []
+                _assess(t, device_id, groups, device_id in t.channels, required)
+                if collected else []
             ),
+            "required": required, "working": working, "short": short,
             "tracked": bool(review.get("tracked")),
             "_recheck": recheck,
             "ai": review.get("ai"),
@@ -895,7 +923,10 @@ async def uplink_overview(
                 key=str.lower,
             ),
             # 資料沒撈齊時不能按通過：存下來的會是缺一塊的樣子，撈齊後又變成「不一樣」
-            "confirmable": collected and uplink_count > 0 and device_id not in t.partial,
+            # 條數不夠的也不能按通過：規則說了算
+            "confirmable": (
+                collected and uplink_count > 0 and device_id not in t.partial and not short
+            ),
         })
 
     _compare_with_peers(listed)

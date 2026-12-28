@@ -472,6 +472,8 @@ docker compose -f docker-compose.production.yml down
 | 設備撈不到資料 | SNMP community 不對，或主機到設備的 UDP 161 不通 | 在容器內測試：`docker exec netmon_app snmpget -v2c -c <community> <設備 IP> 1.3.6.1.2.1.1.5.0` |
 | 客戶端都沒有 IP | 閘道還沒標 | 到「設備」把閘道標出來再撈一次 |
 | Ping 全部沒有結果 | Ping 服務網址或 token 不對 | 檢查 `.env` 的 `NMSPING__*`，從主機 `curl` 該網址 |
+| 設備有燈、客戶端全部灰色，也不會自動撈取 | 沿用了舊版的部署檔：app 開了不只一份，或同時撈取、Ping 的工作沒在跑 | 開 `/health` 看 `scheduler_running` 和 `scheduler_idle_seconds`；照 `deploy/k8s/netmon.example.yaml` 改成 1 份、`Recreate`，「日誌」頁有「客戶端 Ping」的紀錄可以看原因 |
+| 畫面上方出現「背景停擺」 | 定時工作沒有在跑 | 重啟 app；重啟後還在就看容器日誌 |
 | 版本一直停在「等 AI 判定」 | AI 服務連不上 | 管理員開「AI 設定」按「測試連線」看原因；不用 AI 就把網址清空後儲存 |
 | AI 設定的測試連線說「HTTP 429」 | 對方限制發問頻率 | 在「AI 設定」把間隔秒數調大、同時請求數調成 1 |
 | AI 設定的測試連線說「看不懂 AI 服務的回應」 | 網址指到的不是發問用的位址（例如登入頁） | 確認網址；可以填到 `/v1` 或完整的 `/chat/completions` |

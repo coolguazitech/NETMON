@@ -43,9 +43,13 @@ class NmsPingConfig(BaseModel):
         NMSPING__TOKEN=your-nmsping-token
         NMSPING__BASE_URLS__F18=http://nmsping-f18:8001
         NMSPING__BASE_URLS__F6=http://nmsping-f6:8001
+        NMSPING__CHUNK_SIZE=20            # 一次請求送幾個 IP
+        NMSPING__CHUNK_CONCURRENCY=8      # 同時最多送幾個請求
     """
 
     timeout: int = 60
+    chunk_size: int = 20
+    chunk_concurrency: int = 8
     endpoint: str = "/api/v1/ping"
     token: str = ""  # NMSPING token（所有 tenant 共用）
     base_urls: dict[str, str] = {}  # TenantGroup value → base_url
@@ -144,12 +148,14 @@ class AiConfig(BaseModel):
         AI__BASE_URL=http://<ai-host>/v1      # 也可以直接給到 /chat/completions
         AI__API_KEY=                          # 不需要金鑰就留空
         AI__MODEL=<model-name>
+        AI__VERIFY_TLS=true                   # 要檢查 https 憑證時才設（預設不檢查，內部服務多半是自簽）
     """
 
     base_url: str = ""
     api_key: str = ""
     model: str = "default"
     timeout: float = 60.0
+    verify_tls: bool = False
     # 節流：同時最多幾個請求、兩個請求之間至少隔多久
     max_concurrency: int = 2
     min_interval_seconds: float = 1.0
@@ -159,6 +165,10 @@ class AiConfig(BaseModel):
     failure_cooldown_seconds: float = 300.0
     # 版本判定一次請求最多問幾題（不同的「型號＋標準＋回報版本」才算一題）
     version_batch_size: int = 20
+    # 一般解析器有讀出資料，也再請 AI 核對一次的項目：各型號的輸出格式不一樣，
+    # 解析器可能「讀得出來但讀錯」。兩邊不一樣時以 AI 為準。
+    # 環境變數：AI__VERIFY_ITEMS='["get_gbic_details","get_dynamic_acl"]'
+    verify_items: list[str] = ["get_gbic_details"]
     # AI 備援解析：超過這個長度的設備輸出不送（避免超出模型的上下文）
     max_input_chars: int = 60000
     # AI 備援解析：同一種輸出打包成一次請求，最多幾份、合計最多幾個字
@@ -219,12 +229,6 @@ class Settings(BaseSettings):
     force_default_password_change: bool = Field(
         default=True,
         description="Force the root account to change the factory password after login.",
-    )
-
-    # Scheduler toggle (set to false for API-only replicas in K8s)
-    enable_scheduler: bool = Field(
-        default=True,
-        description="Enable background scheduler. Set false for API-only pods in K8s split deployment.",
     )
 
     # Scheduling

@@ -71,6 +71,8 @@ FILTERS = (*STATUS_ORDER, FILTER_IGNORED)
 CELL_VALUE = "value"      # 有值，跟上一個有採集到的值一樣（或是第一個值）
 # 不在這批設備底下：不通過（不是底線開頭，所以會參與驗收判定）
 OUTSIDE_FLAG = "outside"
+# 只在 Port-Channel 上看得到：待確認，使用者按通過之後不再問
+SUSPECT_FLAG = "suspect"
 
 CELL_CHANGED = "changed"  # 有值，跟上一個有採集到的值不一樣
 CELL_NONE = "none"        # 這次沒有資料：不算變化
@@ -154,6 +156,7 @@ class Analysis:
     unseen: bool = False       # 以前看得到，只有最新一次沒看到：先不判
     uncertain: bool = False    # 最新一次同時出現在不只一個介面
     outside: bool = False      # 最新一次只在往上層的介面看得到：不在這批設備底下
+    suspect: bool = False      # 最新一次只在 Port-Channel 上看得到：位置要人確認
     ip_changed: bool = False   # IP 和第一次不一樣（只提示）
     ip_taken_by: str | None = None  # 它的 IP 現在在 ARP 表裡是另一個 MAC
     ping_fail: bool = False    # 第一次 Ping 得到，現在不通
@@ -192,6 +195,7 @@ class Analysis:
         flags["_lost"] = list(self.lost)
         flags["_uncertain"] = self.uncertain
         flags[OUTSIDE_FLAG] = self.outside
+        flags[SUSPECT_FLAG] = self.suspect
         flags["_ip_changed"] = self.ip_changed
         flags["_ip_taken_by"] = self.ip_taken_by
         flags["_unseen"] = self.unseen
@@ -249,6 +253,7 @@ def analyze(
         result.missing, result.unseen = twice, not twice
     result.uncertain = latest == "uncertain"
     result.outside = latest == "outside"
+    result.suspect = latest == "suspect"
     result.ip_taken_by = _data(snapshots[-1]).get("ip_taken_by") or None
     addresses = [ip for ip in (_value(s, "ip_address") for s in snapshots) if ip]
     result.ip_changed = bool(addresses) and addresses[0] != addresses[-1]
@@ -262,6 +267,9 @@ def analyze(
             if _value(record, attr) is None:
                 continue
             if first is None:
+                # 位置可疑的快照不當基準：等第一筆位置確定的
+                if _data(record).get("location") == "suspect":
+                    continue
                 first = record
             if previous is not None and not _unchanged(attr, previous, record):
                 changed.append(index)
@@ -547,6 +555,7 @@ async def _ranked(
             "unseen": bool(flags.get("_unseen")),
             "uncertain": bool(flags.get("_uncertain")),
             "outside": bool(flags.get(OUTSIDE_FLAG)),
+            "suspect": bool(flags.get(SUSPECT_FLAG)),
             "ip_changed": bool(flags.get("_ip_changed")),
             "ip_taken_by": flags.get("_ip_taken_by") or None,
             "flapped": [
@@ -749,6 +758,7 @@ async def client_detail(
         "unseen": analysis.unseen,
         "uncertain": analysis.uncertain,
         "outside": analysis.outside,
+        "suspect": analysis.suspect,
         "ip_changed": analysis.ip_changed,
         "ip_taken_by": analysis.ip_taken_by,
         "flapped": [LABELS[a] for a in analysis.flapped],
@@ -768,6 +778,7 @@ STATUS_LABELS = {STATUS_FAIL: "不通過", STATUS_PENDING: "待確認", STATUS_O
 _PING_LABELS = {"ok": "通", "fail": "不通", "none": "", CELL_ABSENT: ""}
 _LOCATION_LABELS = {
     "missing": "沒有設備看到", "uncertain": "位置不確定", "outside": "不在這批設備底下",
+    "suspect": "位置可疑",
 }
 _NOT_COLLECTED_LABELS = {
     "interface": "介面狀態", "acl": "ACL", "mac": "部分設備的 MAC 表",
@@ -826,6 +837,8 @@ def _attention(row: dict[str, Any]) -> str:
         parts.append("中途變過、已恢復：" + "、".join(row["flapped"]))
     if row["uncertain"]:
         parts.append("位置不確定（速率、雙工、ACL 無法核對）")
+    if row.get("suspect"):
+        parts.append("位置可疑（只在 Port-Channel 上看到，請確認）")
     if row["moved"]:
         parts.append("已換位置（不影響驗收）")
     return "；".join(parts)

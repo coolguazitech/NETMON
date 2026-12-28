@@ -113,6 +113,30 @@ def _validate_ipv4(v: str) -> str:
 # ── ParsedData Models ────────────────────────────────────────────
 
 
+def unique_packages(packages: list[Any] | None) -> list[str]:
+    """同一個映像檔只留第一次出現的（不分大小寫），順序不變。"""
+    seen: set[str] = set()
+    kept: list[str] = []
+    for package in packages or []:
+        text = str(package).strip()
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            kept.append(text)
+    return kept
+
+
+def unique_items(items: list[Any]) -> list[Any]:
+    """一模一樣的資料只留一筆（設備輸出重複、或同一段被解析兩次），順序不變。"""
+    seen: set[str] = set()
+    kept: list[Any] = []
+    for item in items:
+        key = item.model_dump_json() if isinstance(item, BaseModel) else repr(item)
+        if key not in seen:
+            seen.add(key)
+            kept.append(item)
+    return kept
+
+
 class ParsedData(BaseModel):
     """Base class for all parsed data."""
 
@@ -187,6 +211,12 @@ class VersionData(ParsedData):
     """
 
     packages: list[str]
+
+    @field_validator("packages", mode="before")
+    @classmethod
+    def _once_each(cls, value: Any) -> Any:
+        # 多個模組（slot）的設備每個模組都列一次同樣的映像檔
+        return unique_packages(value) if isinstance(value, list) else value
 
 
 class DeviceIdentityData(ParsedData):

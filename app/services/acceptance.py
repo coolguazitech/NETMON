@@ -282,6 +282,9 @@ def _transceiver_verdict(
             f"{entry['transceivers']} 顆中有 {entry['transceiver_unjudged']} 顆"
             "沒有門檻或告警資訊，無法判定",
         )
+    if waiting_ai:
+        # 一般解析器說正常，但各型號格式不一：AI 核對完才算數
+        return _unit(device, PENDING, "等待 AI 核對")
     return _unit(device, PASS)
 
 

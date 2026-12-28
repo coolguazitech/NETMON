@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 _locks: dict[str, asyncio.Lock] = {}
 
 
+def lock_for(maintenance_id: str) -> asyncio.Lock:
+    """這個專案的拼裝鎖：會動到客戶端清單的操作（移除）也要拿。"""
+    return _locks.setdefault(maintenance_id, asyncio.Lock())
+
+
 async def assemble_clients(
     maintenance_id: str, snapshot: bool = False,
 ) -> dict[str, int]:
@@ -32,7 +37,7 @@ async def assemble_clients(
         get_client_collection_service,
     )
 
-    lock = _locks.setdefault(maintenance_id, asyncio.Lock())
+    lock = lock_for(maintenance_id)
     async with lock:
         result = await get_client_collection_service().collect_client_data(
             maintenance_id=maintenance_id, snapshot=snapshot,

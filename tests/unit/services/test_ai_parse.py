@@ -580,3 +580,83 @@ async def test_when_the_service_is_down_the_batch_fails_without_asking_again(db,
     assert stats == {"failed": 3} and calls == 1
     assert all("連不上" in j.error for j in await jobs(db))
     assert await saved_acls(db) == {}
+
+
+# ── 解析器有讀出資料，AI 再核對一次 ──────────────────────────────
+
+DOM_ANSWER = [{
+    "interface_name": "Te1/1/1", "temperature": 30.5, "voltage": 3.3,
+    "channels": [{"channel": 1, "tx_power": -2.1, "rx_power": -3.4}],
+    "tx_power_low": -9.5, "tx_power_high": 0.5,
+    "rx_power_low": -14.4, "rx_power_high": 0.5,
+}]
+
+
+def parsed_dom(**changes):
+    from app.parsers.protocols import TransceiverData
+
+    return [TransceiverData.model_validate({**DOM_ANSWER[0], **changes})]
+
+
+async def test_parsed_transceivers_are_still_handed_to_the_ai_to_check():
+    async def api(target, name):
+        items = ApiItems(parsed_dom())
+        items.raw = DOM_RAW
+        return items
+
+    result = await collect_item(target_stub(), "get_gbic_details", snmp=unsupported, api=api)
+
+    assert (result.parse_problem, len(result.items), result.raw) == ("verify", 1, DOM_RAW)
+
+
+async def check(db, monkeypatch, parsed, answer):
+    """解析器讀到 parsed、AI 回 answer：回傳（工作, 存下來的光模組列, 系統紀錄）。"""
+    logged: list[str] = []
+
+    async def write_log(**entry) -> None:
+        logged.append(entry["summary"])
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
+    monkeypatch.setattr(ai_parse, "parse_again", lambda *a: parsed)
+    target = await make_target(db)
+    await save(db, target, ItemResult(
+        api_name="get_gbic_details", status="ok", via="api", items=list(parsed),
+        raw=DOM_RAW, parse_problem="verify",
+    ), monkeypatch)
+    await ai_parse.run_pending(session_context(db), FakeAi(answer))
+    [job] = await jobs(db)
+    async with db() as s:
+        latest = (await s.execute(select(LatestCollectionBatch))).scalar_one()
+        rows = (
+            await s.execute(
+                select(TransceiverRecord).where(TransceiverRecord.batch_id == latest.batch_id)
+            )
+        ).scalars().all()
+    return job, rows, logged
+
+
+async def test_when_the_ai_agrees_nothing_changes(db, monkeypatch):
+    job, rows, logged = await check(db, monkeypatch, parsed_dom(), DOM_ANSWER)
+
+    assert (job.status, job.reason, job.saved_batch_id, job.error) == ("done", "verify", None, None)
+    assert [r.rx_power_low for r in rows] == [-14.4] and logged == []
+
+
+async def test_when_the_ai_reads_it_differently_its_answer_is_used_and_noted(db, monkeypatch):
+    # 解析器把 Rx 的下限讀成了 Tx 的
+    job, rows, logged = await check(db, monkeypatch, parsed_dom(rx_power_low=-9.5), DOM_ANSWER)
+
+    assert job.saved_batch_id is not None and "不一樣" in job.error
+    assert [r.rx_power_low for r in rows] == [-14.4]
+    assert logged == ["sw-10.0.0.1 的 get_gbic_details：一般解析器和 AI 的結果不一樣，已改用 AI 的結果"]
+
+
+async def test_an_answer_that_lost_a_module_is_not_used(db, monkeypatch):
+    from app.parsers.protocols import TransceiverData
+
+    two = parsed_dom() + [TransceiverData.model_validate({**DOM_ANSWER[0], "interface_name": "Te1/1/2"})]
+    job, rows, logged = await check(db, monkeypatch, two, DOM_ANSWER)
+
+    assert job.saved_batch_id is None and "少了介面" in job.error
+    assert sorted(r.interface_name.lower() for r in rows) == ["te1/1/1", "te1/1/2"]
+    assert len(logged) == 1

@@ -850,3 +850,68 @@ async def test_removing_an_upstream_that_only_the_inventory_could_place_asks_aga
     edge = entry(view, "edge")
     assert edge["state"] == "pending" and edge["reason"].startswith("跟確認時不一樣：少了")
     assert members(edge) == []
+
+
+# ── 要兩條還是四條 ───────────────────────────────────────────────
+
+
+async def spare_members(s, working: int = 2) -> dict[str, Any]:
+    """EDGE 的 Po1 綁了四個成員，其中 working 個真的接到上游。"""
+    d = await named_tree(s)
+    ports = ["Te1/0/49", "Te1/0/50", "Te1/0/51", "Te1/0/52"]
+    await put(s, d[EDGE], "get_uplink_lldp", [
+        neighbor(port, AGG1 if index % 2 == 0 else AGG2, "Te1/0/1")
+        for index, port in enumerate(ports[:working])
+    ])
+    await put(s, d[EDGE], "get_channel_group", [channel("Po1", *ports, down=tuple(ports[working:]))])
+    return d
+
+
+async def test_spare_members_of_a_port_channel_are_not_a_problem_when_two_links_work(db):
+    async with db() as s:
+        await spare_members(s)
+        await s.commit()
+        edge = entry(await links.uplink_overview(s, MID), EDGE)
+
+    assert (edge["required"], edge["uplink_count"]) == (2, 2)
+    assert codes(edge) == set() and (edge["state"], edge["auto"]) == ("pass", True)
+
+
+async def test_a_device_that_needs_four_uplinks_fails_with_fewer(db):
+    async with db() as s:
+        d = await spare_members(s)
+        d[EDGE].four_uplinks = True
+        await s.commit()
+        edge = entry(await links.uplink_overview(s, MID), EDGE)
+        assert (edge["required"], edge["state"], edge["reason"]) == (
+            4, "fail", "UPLINK 只有 2 條，要有 4 條",
+        )
+        assert {"too_few", "member_down"} <= codes(edge) and edge["level"] == "suspect"
+        # 不能靠按通過蓋掉
+        assert edge["confirmable"] is False
+        assert await links.confirm_uplinks(s, MID, [d[EDGE].id], True, "pm") == 0
+        report = await acceptance.evaluate(s, MID)
+
+    assert state_of(report, "uplink", EDGE) == ("fail", "UPLINK 只有 2 條，要有 4 條")
+
+
+async def test_four_working_uplinks_pass_a_device_that_needs_four(db):
+    async with db() as s:
+        d = await spare_members(s, working=4)
+        d[EDGE].four_uplinks = True
+        await s.commit()
+        edge = entry(await links.uplink_overview(s, MID), EDGE)
+
+    assert (edge["uplink_count"], edge["state"], codes(edge)) == (4, "pass", set())
+
+
+async def test_an_earlier_pass_does_not_cover_a_device_later_marked_as_needing_four(db):
+    async with db() as s:
+        d = await spare_members(s)
+        await links.confirm_uplinks(s, MID, [d[EDGE].id], True, "pm")
+        d[EDGE].four_uplinks = True
+        await s.commit()
+        assert entry(await links.uplink_overview(s, MID), EDGE)["state"] == "fail"
+        d[EDGE].four_uplinks = False
+        await s.commit()
+        assert entry(await links.uplink_overview(s, MID), EDGE)["state"] == "pass"

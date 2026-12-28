@@ -31,6 +31,7 @@ SETTINGS_MIGRATION = VERSIONS / "a8b9c0d1e2f3_system_settings.py"
 UPLINK_REVIEW_MIGRATION = VERSIONS / "b9c0d1e2f3a4_device_uplink_review.py"
 NOTE_AUTHOR_MIGRATION = VERSIONS / "c0d1e2f3a4b5_case_note_author.py"
 ERROR_DEVICE_MIGRATION = VERSIONS / "d1e2f3a4b5c6_error_device_and_ignore_origin.py"
+FOUR_UPLINKS_MIGRATION = VERSIONS / "e8f9a0b1c2d3_device_four_uplinks.py"
 
 
 def _load(path: Path = MIGRATION) -> ModuleType:
@@ -98,6 +99,10 @@ def test_upgrade_creates_tables_matching_the_models() -> None:
             ))
             later.upgrade()
             later.upgrade()  # 已升級過時不可失敗
+            four = _load(FOUR_UPLINKS_MIGRATION)
+            assert four.down_revision == "d7e8f9a0b1c2"
+            four.upgrade()
+            four.upgrade()  # 已升級過時不可失敗
             assert "device_id" in _columns(conn, "collection_errors")
             assert "status_before_ignore" in _columns(conn, "cases")
 

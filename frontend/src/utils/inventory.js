@@ -84,6 +84,7 @@ export const ITEMS = [
 export const ITEM_LABEL = Object.fromEntries(ITEMS.map((i) => [i.key, i.label]))
 
 export const COLUMN_LABEL = {
+  thresholds: '模組自己的門檻',
   interface_name: '介面',
   status: '狀態',
   fan_id: '風扇',

@@ -325,6 +325,9 @@ async def test_removing_a_device_takes_everything_it_left_behind(env: Env) -> No
 
     assert (await env.client.delete(f"/inventory/{MID}/devices/{gone}")).status_code == 200
     await env.service.wait(MID)
+    # 接在它底下的客戶端一起移除
+    async for session in session_dep():
+        assert await session.scalar(select(func.count()).select_from(ClientRecord)) == 0
 
     async for session in session_dep():
         for model in (CollectionBatch, LatestCollectionBatch, CollectionError, AiParseJob):
@@ -885,7 +888,7 @@ async def test_what_people_do_to_the_device_list_is_on_record(env: Env) -> None:
     await put(f"/inventory/{MID}/gateways", json={"device_ids": [b], "is_gateway": False})
 
     assert await records() == [
-        ("root", "INFO", "加入 2 台設備（其中 1 台標成閘道）"),
+        ("root", "INFO", "加入 2 台設備；1 台標成閘道"),
         ("root", "INFO", "把 1 台設備標成閘道"),
         ("root", "INFO", "把 2 台設備移出驗收"),
         ("root", "INFO", "設定版本標準：* → R1"),
@@ -964,3 +967,98 @@ async def test_only_a_device_whose_role_is_rt_can_be_a_gateway(env: Env) -> None
     assert resp.status_code == 400
     devices = {d["ip_address"]: d for d in (await env.client.get(f"/inventory/{MID}")).json()["devices"]}
     assert devices["10.0.0.2"]["is_gateway"] is False
+
+
+async def test_devices_that_need_four_uplinks_come_as_their_own_list(env: Env) -> None:
+    env.ping = {"10.0.0.1": True, "10.0.0.2": True, "10.0.0.3": True}
+    env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2", "10.0.0.3": "SN-3"}
+
+    # 同一個 IP 填在兩格：整批擋下來，一台都不加
+    resp = await env.client.post(f"/inventory/{MID}/devices", json={
+        "tenant_group": "F12", "ips": "10.0.0.1 10.0.0.2", "four_uplink_ips": "10.0.0.2 10.0.0.3",
+    })
+    assert resp.status_code == 400 and "10.0.0.2" in resp.json()["detail"]
+    assert (await env.client.get(f"/inventory/{MID}")).json()["devices"] == []
+
+    # 閘道那一格可以和四條的重複
+    resp = await env.client.post(f"/inventory/{MID}/devices", json={
+        "tenant_group": "F12", "ips": "10.0.0.1",
+        "four_uplink_ips": "10.0.0.2 10.0.0.3", "gateway_ips": "10.0.0.3",
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["added"] == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+    assert resp.json()["duplicates"] == []
+    await env.service.wait(MID)
+    devices = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
+    assert {d["ip_address"]: d["four_uplinks"] for d in devices} == {
+        "10.0.0.1": False, "10.0.0.2": True, "10.0.0.3": True,
+    }
+
+    ids = {d["ip_address"]: d["id"] for d in devices}
+    resp = await env.client.put(f"/inventory/{MID}/four-uplinks", json={
+        "device_ids": [ids["10.0.0.1"], ids["10.0.0.2"]], "four_uplinks": False,
+    })
+    assert resp.json() == {"updated": 2}
+    devices = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
+    assert [d["ip_address"] for d in devices if d["four_uplinks"]] == ["10.0.0.3"]
+
+
+async def test_several_devices_are_removed_at_once_with_the_clients_below_them(env: Env) -> None:
+    from app.db.models import Case, MaintenanceMacList
+
+    env.ping = {f"10.0.0.{n}": True for n in (1, 2, 3)}
+    env.snmp = {f"10.0.0.{n}": f"SN-{n}" for n in (1, 2, 3)}
+    await env.client.post(f"/inventory/{MID}/devices", json={
+        "tenant_group": "F12", "ips": "10.0.0.1 10.0.0.2 10.0.0.3",
+    })
+    await env.service.wait(MID)
+    devices = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
+    ids = {d["ip_address"]: d["id"] for d in devices}
+    names = {d["ip_address"]: d["hostname"] for d in devices}
+    from datetime import datetime
+    from sqlalchemy import func, select
+    from app.core.enums import ClientDetectionStatus
+    from app.db.models import ClientRecord
+
+    session_dep = env.app.dependency_overrides[get_async_session]
+    now = datetime(2026, 12, 20, 3, 0)
+    async for session in session_dep():
+        for index, ip in enumerate(("10.0.0.1", "10.0.0.2", "10.0.0.3"), start=1):
+            mac = f"02:00:00:00:00:0{index}"
+            client = MaintenanceMacList(
+                maintenance_id=MID, mac_address=mac, ip_address=f"10.9.0.{index}",
+                tenant_group="F12", detection_status=ClientDetectionStatus.NOT_CHECKED,
+            )
+            session.add(client)
+            await session.flush()
+            session.add_all([
+                Case(maintenance_id=MID, client_id=client.id, mac_address=mac),
+                ClientRecord(
+                    maintenance_id=MID, client_id=client.id, mac_address=mac,
+                    switch_hostname=names[ip], collected_at=now,
+                ),
+            ])
+        await session.commit()
+
+    resp = await env.client.post(f"/inventory/{MID}/devices/remove", json={
+        "device_ids": [ids["10.0.0.1"], ids["10.0.0.2"], 999999],
+    })
+    assert resp.json() == {"removed": 2, "clients": 2}
+    left = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
+    assert [d["ip_address"] for d in left] == ["10.0.0.3"]
+    async for session in session_dep():
+        macs = (await session.execute(select(MaintenanceMacList.mac_address))).scalars().all()
+        assert macs == ["02:00:00:00:00:03"]
+        assert (await session.execute(select(Case.mac_address))).scalars().all() == macs
+
+    # 客戶端也可以自己挑幾個移除
+    async for session in session_dep():
+        last = await session.scalar(select(MaintenanceMacList.id))
+    from app.services import inventory
+
+    async for session in session_dep():
+        assert await inventory.remove_clients(session, MID, [last, 424242]) == 1
+        await session.commit()
+    async for session in session_dep():
+        for model in (MaintenanceMacList, Case, ClientRecord):
+            assert await session.scalar(select(func.count()).select_from(model)) == 0

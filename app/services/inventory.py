@@ -22,6 +22,7 @@ from app.db.models import (
     DeviceIdentity,
     LatestCollectionBatch,
     MaintenanceConfig,
+    MaintenanceMacList,
 )
 
 # 使用者貼上的清單可能用換行、空白、逗號、分號、頓號分隔
@@ -143,26 +144,102 @@ async def add_devices(
     return AddDevicesResult(added=added, already_present=already)
 
 
+async def clients_on(
+    session: AsyncSession, maintenance_id: str, devices: list[Device],
+) -> list[int]:
+    """最後一次有位置時接在這幾台設備上的客戶端。
+
+    看「最後一次有位置」而不是「最新一次」：設備先壞掉或先拔掉再被移除時，
+    它底下的客戶端最新一次已經沒有位置了，照最新一次看會全部留下來。
+    """
+    # 客戶端紀錄上記的是撈取時存檔用的名稱：沒有名稱的設備是 IP，同名的兩台會帶上 IP
+    stored = (
+        await session.execute(
+            select(LatestCollectionBatch.switch_hostname).where(
+                LatestCollectionBatch.maintenance_id == maintenance_id,
+                LatestCollectionBatch.device_id.in_([d.id for d in devices]),
+            ).distinct()
+        )
+    ).scalars().all() if devices else []
+    names = sorted({
+        name for name in (*stored, *(d.hostname for d in devices), *(d.ip_address for d in devices))
+        if name
+    })
+    if not names:
+        return []
+    newest = (
+        select(func.max(ClientRecord.id))
+        .where(
+            ClientRecord.maintenance_id == maintenance_id,
+            ClientRecord.client_id.is_not(None),
+            ClientRecord.switch_hostname.is_not(None),
+        )
+        .group_by(ClientRecord.client_id)
+    )
+    found: list[int] = []
+    for start in range(0, len(names), 200):
+        found += (
+            await session.execute(
+                select(ClientRecord.client_id).where(
+                    ClientRecord.id.in_(newest),
+                    ClientRecord.switch_hostname.in_(names[start:start + 200]),
+                )
+            )
+        ).scalars().all()
+    return sorted(set(found))
+
+
+async def remove_clients(
+    session: AsyncSession, maintenance_id: str, client_ids: list[int],
+) -> int:
+    """把這幾個客戶端連同紀錄、備註、關注一起移除（呼叫的人負責 commit）。回傳移除的個數。
+
+    還接在清單裡的設備上的客戶端，下一輪撈取會被重新發現，當成新的客戶端。
+    不依賴資料庫的 ON DELETE CASCADE（SQLite 預設不啟用）。
+    """
+    from app.db.models import Case, CaseNote, CaseWatch, Judgement, LatestClientRecord
+    from app.services.client_accept import KIND as ACCEPT_KIND
+
+    removed = 0
+    ids = sorted(set(client_ids))
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        cases = select(Case.id).where(
+            Case.maintenance_id == maintenance_id, Case.client_id.in_(chunk),
+        )
+        for model in (CaseNote, CaseWatch):
+            await session.execute(delete(model).where(model.case_id.in_(cases)))
+        await session.execute(
+            delete(Case).where(Case.maintenance_id == maintenance_id, Case.client_id.in_(chunk))
+        )
+        # 人工通過的紀錄也要清：編號之後被新的客戶端用到時不能繼承
+        await session.execute(
+            delete(Judgement).where(
+                Judgement.maintenance_id == maintenance_id, Judgement.kind == ACCEPT_KIND,
+                Judgement.input_hash.in_([str(i) for i in chunk]),
+            )
+        )
+        for model in (LatestClientRecord, ClientRecord):
+            await session.execute(
+                delete(model).where(
+                    model.maintenance_id == maintenance_id, model.client_id.in_(chunk),
+                )
+            )
+        result = await session.execute(
+            delete(MaintenanceMacList).where(
+                MaintenanceMacList.maintenance_id == maintenance_id,
+                MaintenanceMacList.id.in_(chunk),
+            )
+        )
+        removed += result.rowcount or 0
+    return removed
+
+
 async def removal_impact(session: AsyncSession, device: Device) -> dict[str, Any]:
     """移除這台設備會連帶影響什麼：給使用者在按下確定之前看。"""
     from app.services import links
 
-    clients = 0
-    if device.hostname:
-        newest = (
-            select(func.max(ClientRecord.id))
-            .where(
-                ClientRecord.maintenance_id == device.maintenance_id,
-                ClientRecord.client_id.is_not(None),
-            )
-            .group_by(ClientRecord.client_id)
-        )
-        clients = await session.scalar(
-            select(func.count()).select_from(ClientRecord).where(
-                ClientRecord.id.in_(newest),
-                ClientRecord.switch_hostname == device.hostname,
-            )
-        ) or 0
+    clients = len(await clients_on(session, device.maintenance_id, [device]))
 
     others = (
         await session.execute(

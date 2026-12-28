@@ -86,6 +86,12 @@
               </option>
             </select>
             <span v-if="selectedMaintenanceId && !canWrite" class="tag" data-test="read-only" title="這個專案你只能看，不能改">唯讀</span>
+            <span
+              v-if="backgroundDown"
+              class="tag bad"
+              data-test="background-down"
+              title="背景工作沒有在跑：不會自動 Ping、不會自動撈取，客戶端狀態不會更新。請管理員檢查部署（只能有一個 Pod）並重啟。"
+            >⚠ 背景停擺</span>
             <button
               v-if="isRoot"
               @click="showMaintenanceModal = true"
@@ -365,6 +371,27 @@ watch(isAuthenticated, async (authenticated) => {
     }
     await loadMaintenanceList()
   }
+})
+
+// 背景工作（Ping、自動撈取）有沒有在跑：停了要直接標在畫面上
+const backgroundDown = ref(false)
+const BACKGROUND_STALE_SECONDS = 180
+
+async function checkBackground() {
+  try {
+    const { data } = await api.get('/health', { baseURL: '/' })
+    if (!data || typeof data.scheduler_running !== 'boolean') return
+    const idle = data.scheduler_idle_seconds
+    backgroundDown.value = data.scheduler_running === false
+      || (typeof idle === 'number' && idle > BACKGROUND_STALE_SECONDS)
+  } catch {
+    // 連不上時別的地方會顯示，這裡不重複
+  }
+}
+
+onMounted(() => {
+  checkBackground()
+  setInterval(checkBackground, 60000)
 })
 
 onMounted(async () => {

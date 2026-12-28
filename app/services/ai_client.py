@@ -127,6 +127,8 @@ class AiClient:
         self._last_request = 0.0
         # 最近一次成功的回應是哪種格式（測試連線時顯示）
         self.last_format = ""
+        # 有些閘道不收 temperature：被拒絕過一次之後就不再帶
+        self._send_temperature = True
 
     @property
     def enabled(self) -> bool:
@@ -156,7 +158,9 @@ class AiClient:
         headers = {"Content-Type": "application/json"}
         if self._cfg.api_key:
             headers["Authorization"] = f"Bearer {self._cfg.api_key}"
-        payload = {"model": self._cfg.model, "messages": messages, "temperature": 0}
+        payload: dict[str, Any] = {"model": self._cfg.model, "stream": False, "messages": messages}
+        if self._send_temperature:
+            payload["temperature"] = 0
 
         async with self._slots:
             for attempt in range(BUSY_RETRIES + 1):
@@ -165,6 +169,15 @@ class AiClient:
                     response = await self._post(payload, headers)
                 except (httpx.HTTPError, httpx.InvalidURL) as e:
                     raise AiUnavailable(f"連不上 AI 服務：{type(e).__name__}") from e
+                if response.status_code in (400, 422) and "temperature" in payload:
+                    del payload["temperature"]
+                    await self._wait_turn()
+                    try:
+                        response = await self._post(payload, headers)
+                    except (httpx.HTTPError, httpx.InvalidURL) as e:
+                        raise AiUnavailable(f"連不上 AI 服務：{type(e).__name__}") from e
+                    if response.status_code < 400:
+                        self._send_temperature = False
                 if response.status_code == 429 and attempt < BUSY_RETRIES:
                     wait = _busy_wait(response, attempt)
                     logger.warning("AI service is busy (429); waiting %.0fs", wait)
@@ -189,7 +202,7 @@ class AiClient:
         if self._http is not None:
             return await self._http.post(url, json=payload, headers=headers)
         timeout = httpx.Timeout(self._cfg.timeout, connect=CONNECT_TIMEOUT)
-        async with httpx.AsyncClient(timeout=timeout) as http:
+        async with httpx.AsyncClient(timeout=timeout, verify=self._cfg.verify_tls) as http:
             return await http.post(url, json=payload, headers=headers)
 
     async def ask(self, system: str, user: str, schema: type[T]) -> T:

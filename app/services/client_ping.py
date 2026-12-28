@@ -15,6 +15,44 @@ from app.parsers.protocols import PingResultData
 logger = logging.getLogger(__name__)
 
 
+# 每個專案上一次的結果是哪一種；變了才寫一筆系統紀錄
+_last_outcome: dict[tuple[str, str], str] = {}
+
+
+async def _note(
+    maintenance_id: str, tenant_group: TenantGroup, asked: int, results: dict[str, bool],
+) -> None:
+    """Client Ping 的結果寫進系統紀錄：沒有網址、沒有回答、全部不通都要看得到。"""
+    from app.services.ping_service import ping_url
+
+    alive = sum(1 for ok in results.values() if ok)
+    if ping_url(tenant_group) is None:
+        outcome, level = "no_url", "WARNING"
+        text = f"{tenant_group.value} 沒有設定 Ping 服務網址，{asked} 個客戶端沒有 Ping"
+    elif not results:
+        outcome, level = "no_answer", "WARNING"
+        text = f"送出 {asked} 個 IP，Ping 服務沒有回答任何一個"
+    elif not alive:
+        outcome, level = "none_alive", "WARNING"
+        text = f"送出 {asked} 個 IP，Ping 服務回答 {len(results)} 個，全部不通"
+    else:
+        outcome, level = "ok", "INFO"
+        text = f"送出 {asked} 個 IP，Ping 服務回答 {len(results)} 個，{alive} 個通"
+    key = (maintenance_id, tenant_group.value)
+    if _last_outcome.get(key) == outcome:
+        return
+    _last_outcome[key] = outcome
+    try:
+        from app.services.system_log import write_log
+
+        await write_log(
+            level=level, source="scheduler", module="client_ping",
+            maintenance_id=maintenance_id, summary=f"客戶端 Ping：{text}",
+        )
+    except Exception:
+        logger.exception("could not write the client ping outcome to the system log")
+
+
 async def ping_clients(maintenance_id: str) -> int:
     """Ping 一個專案的所有 Client IP。回傳取得結果的 IP 數。"""
     from app.db.base import get_session_context
@@ -38,12 +76,13 @@ async def ping_clients(maintenance_id: str) -> int:
     groups: dict[TenantGroup, set[str]] = {}
     for ip, tenant_group in rows:
         if ip and ip.strip():
-            groups.setdefault(tenant_group or TenantGroup.F18, set()).add(ip)
+            groups.setdefault(tenant_group or TenantGroup.F18, set()).add(ip.strip())
 
     answered = 0
     for tenant_group, ips in groups.items():
-        # Client 對單一封包遺失比較敏感（省電、Wi-Fi），維持原本的 1 次
-        results = await ping_addresses(tenant_group, sorted(ips), count=1)
+        # 和設備 Ping 送一模一樣的請求
+        results = await ping_addresses(tenant_group, sorted(ips))
+        await _note(maintenance_id, tenant_group, len(ips), results)
         if not results:
             continue
         answered += len(results)

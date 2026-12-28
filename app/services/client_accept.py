@@ -41,10 +41,28 @@ async def load(session: AsyncSession, maintenance_id: str) -> dict[int, dict[str
     return found
 
 
+def tainted(baseline: dict[str, Any] | None) -> bool:
+    """這份基準是在「位置可疑」的快照上記下的：介面是 Port-Channel。
+
+    那時的速率、VLAN 是 Port-Channel 的，之後正確位置的快照跟它比反而每次都不一樣。
+    """
+    from app.core.interfaces import is_port_channel, normalize_interface_name
+
+    entry = (baseline or {}).get("interface_name")
+    value = entry.get("value") if isinstance(entry, dict) else None
+    return bool(value) and is_port_channel(normalize_interface_name(str(value)))
+
+
 def effective_baseline(
     baseline: dict[str, Any] | None, accepted: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """比對用的基準：人工通過時的值蓋過原本的（當時沒有值的指標維持原本的基準）。"""
+    """比對用的基準：人工通過時的值蓋過原本的（當時沒有值的指標維持原本的基準）。
+
+    系統自己記下的基準如果是在 Port-Channel 上記的就不採用（見 `tainted`）；
+    人工通過的不受限 — 那是使用者看過、確認它就是接在那裡。
+    """
+    if tainted(baseline):
+        baseline = None
     if not accepted:
         return baseline
     values = {

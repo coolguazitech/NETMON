@@ -124,6 +124,11 @@ def test_detail_row_folds_the_limits_into_one_check_column():
     assert shown == {
         "interface_name": "Te1/1/1", "temperature": 35.0, "voltage": 3.3,
         "tx_power": -2.0, "rx_power": -18.2, "check": "Rx 過低（-18.2，下限 -14.4）",
+        # 判定用的門檻寫出來，對得回設備的輸出
+        "thresholds": "溫度 -5～75；電壓 2.97～3.63；Tx -9.5～0.5；Rx -14.4～0.5",
     }
     assert _transceiver_row({"interface_name": "x", **row()})["check"] == "通過"
     assert _transceiver_row({"interface_name": "x", "rx_power": -3.0})["check"] is None
+    assert _transceiver_row({"interface_name": "x", "rx_power": -3.0})["thresholds"] is None
+    flagged = _transceiver_row({"interface_name": "x", "rx_power": -3.0, "device_alarm": ""})
+    assert (flagged["thresholds"], flagged["check"]) == ("設備自己標示告警", "通過")

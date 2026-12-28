@@ -558,13 +558,20 @@ class CaseService:
                     for attr in INDICATORS:
                         flags[attr] = False
                     flags["_lost"] = []
-                    if analysis.current != (baseline or {}):
+                    if analysis.suspect:
+                        # 位置可疑：這次的值不能當基準，之前記到的可疑基準也清掉
+                        if client_accept.tainted(baseline):
+                            values["baseline"] = {}
+                    elif analysis.current != (baseline or {}):
                         values["baseline"] = dict(analysis.current)
                 if flags != old:
                     values["change_flags"] = flags
                 if first is True and analysis.learned:
                     # 只補還沒記過的指標，記過的不覆蓋
-                    values["baseline"] = {**analysis.learned, **(baseline or {})}
+                    kept = {} if client_accept.tainted(baseline) else (baseline or {})
+                    values["baseline"] = {**analysis.learned, **kept}
+                elif first is True and client_accept.tainted(baseline):
+                    values["baseline"] = {}
                 if values:
                     await session.execute(
                         update(Case).where(Case.id == case_id).values(**values)

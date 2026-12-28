@@ -70,6 +70,8 @@
       <button class="btn-quiet" :disabled="skipping" title="接受現在這個樣子：算通過。之後再變要再確認一次" data-test="accept-picked" @click="setPickedAccepted(true)">通過</button>
       <button class="btn-quiet" :disabled="skipping" title="只是排到最後面：照常監控、照常驗收" data-test="skip-picked" @click="setPickedIgnored(true)">略過</button>
       <button class="btn-quiet" :disabled="skipping" title="取消人工通過和略過，回到系統自己的判定" data-test="restore-picked" @click="setPickedAccepted(false)">復原</button>
+      <span class="text-slate-500">|</span>
+      <button class="btn-quiet hover:!text-red-300" :disabled="skipping" title="從清單移除，紀錄和備註一起刪掉。還接在設備上的，下一輪會被重新發現" data-test="remove-picked" @click="removePicked">移除</button>
       <button class="btn-quiet ml-auto" data-test="clear-picked" @click="picked = new Set()">取消選取</button>
     </div>
     <div v-if="!maintenanceId" class="banner">請先選擇專案。</div>
@@ -152,7 +154,13 @@
               </td>
               <td class="text-xs text-slate-500 whitespace-nowrap hide-open" :data-test="`place-${row.mac_address}`">
                 <template v-if="row.switch_hostname">
-                  <span :title="`${row.switch_hostname} ${row.interface_name || ''}`">{{ midEllipsis(row.switch_hostname, 24) }} {{ row.interface_name }}</span>
+                  <span
+                    :class="{ 'spot warn': row.suspect }"
+                    :title="row.suspect
+                      ? `只在 Port-Channel 上看到它，位置可疑：${row.switch_hostname} ${row.interface_name || ''}。確認它就是接在這裡的話按「通過」，之後以那時的樣子為基準`
+                      : `${row.switch_hostname} ${row.interface_name || ''}`"
+                    :data-test="`where-${row.mac_address}`"
+                  >{{ midEllipsis(row.switch_hostname, 24) }} {{ row.interface_name }}</span>
                 </template>
                 <template v-else>—</template>
                 <span v-if="row.uncertain" class="flag unsure ml-1" title="同時出現在不只一個介面，位置不確定（速率、雙工、ACL 無法核對）" :data-test="`uncertain-${row.mac_address}`">?</span>
@@ -268,6 +276,9 @@
         </div>
         <div v-else-if="detail.outside" class="note-line quiet" data-test="outside-note">
           最新一次只在往上層的介面看得到它（{{ lastCandidates.join('、') }}）：它接的設備不在這批設備裡。
+        </div>
+        <div v-else-if="detail.suspect" class="note-line warn" data-test="suspect-note">
+          最新一次只在 Port-Channel 上看到它，位置可疑；這種快照不會被當成基準。它真的接在這裡的話按「通過」，之後以那時的樣子為基準。
         </div>
         <div v-else-if="detail.uncertain" class="note-line quiet">
           最新一次同時出現在不只一個介面，系統不猜：{{ lastCandidates.join('、') }}
@@ -433,10 +444,25 @@
     </aside>
     </Transition>
 
-    <div v-if="pages > 1" class="flex items-center justify-end gap-2 mt-2 text-xs text-slate-400">
-      <button class="btn-quiet" :disabled="page <= 1" @click="go(page - 1)">上一頁</button>
-      <span>{{ page }} / {{ pages }}（共 {{ total }} 個）</span>
-      <button class="btn-quiet" :disabled="page >= pages" @click="go(page + 1)">下一頁</button>
+    <div v-if="total > 0" class="flex items-center justify-end gap-2 mt-2 pr-20 text-xs text-slate-400" data-test="pager">
+      <span>共 {{ total }} 個</span>
+      <select :value="limit" class="pager-field" title="一頁顯示幾個" aria-label="一頁顯示幾個" data-test="page-size" @change="resize($event.target.value)">
+        <option v-for="n in PAGE_SIZES" :key="n" :value="n">每頁 {{ n }}</option>
+      </select>
+      <button class="btn-quiet" :disabled="page <= 1" title="第一頁" aria-label="第一頁" data-test="page-first" @click="go(1)">«</button>
+      <button class="btn-quiet" :disabled="page <= 1" data-test="page-prev" @click="go(page - 1)">上一頁</button>
+      <input
+        :value="page"
+        type="number" min="1" :max="pages"
+        class="pager-field w-14 text-center tabular-nums"
+        title="輸入頁數後按 Enter" aria-label="跳到第幾頁"
+        data-test="page-jump"
+        @change="jump($event.target)"
+        @keyup.enter="$event.target.blur()"
+      />
+      <span>/ {{ pages }}</span>
+      <button class="btn-quiet" :disabled="page >= pages" data-test="page-next" @click="go(page + 1)">下一頁</button>
+      <button class="btn-quiet" :disabled="page >= pages" title="最後一頁" aria-label="最後一頁" data-test="page-last" @click="go(pages)">»</button>
     </div>
   </div>
 </template>
@@ -509,7 +535,17 @@ const firstPing = (row) => (row.status === 'fail' ? 'ok'
 const nowPing = (row) => row.ping || row.pings[row.pings.length - 1] || 'none'
 const PING_TEXT = { ok: '通', fail: '不通', none: '┄', absent: '' }
 const NOT_COLLECTED = { interface: '介面狀態', acl: 'ACL', mac: '部分設備的 MAC 表' }
-const LIMIT = 50
+// 一頁顯示幾個：使用者選的記在這台電腦上
+const PAGE_SIZES = [20, 50, 100, 200]
+const DEFAULT_PAGE_SIZE = 50
+const PAGE_SIZE_KEY = 'clients.pageSize'
+function savedPageSize() {
+  try {
+    const n = Number(localStorage.getItem(PAGE_SIZE_KEY))
+    return PAGE_SIZES.includes(n) ? n : DEFAULT_PAGE_SIZE
+  } catch { return DEFAULT_PAGE_SIZE }
+}
+const limit = ref(savedPageSize())
 const REFRESH_MS = 30000
 
 const data = ref(null)
@@ -634,7 +670,7 @@ const loaded = computed(() => !!data.value)
 const items = computed(() => data.value?.items || [])
 const times = computed(() => data.value?.times || [])
 const total = computed(() => data.value?.total || 0)
-const pages = computed(() => Math.max(1, Math.ceil(total.value / LIMIT)))
+const pages = computed(() => Math.max(1, Math.ceil(total.value / limit.value)))
 const counts = computed(() => data.value?.counts || {})
 
 const filters = computed(() => {
@@ -691,6 +727,9 @@ function cellText(cell, column, attribute) {
 }
 
 function cellTitle(cell, column, attribute) {
+  if (column.location === 'suspect' && (attribute === 'switch_hostname' || attribute === 'interface_name')) {
+    return '這一次只在 Port-Channel 上看到它，位置可疑；這次的值不當基準'
+  }
   if (cell.state === 'changed') return '和上一次撈到的值不同'
   if (cell.state === 'lost') return '以前撈得到，最新一次沒有'
   if (cell.state === 'none') {
@@ -717,13 +756,13 @@ async function load() {
   const mine = ++request
   try {
     const { data: body } = await api.get(`/clients/${encodeURIComponent(maintenanceId.value)}`, {
-      params: { search: search.value.trim(), status: filter.value, page: page.value, limit: LIMIT },
+      params: { search: search.value.trim(), status: filter.value, page: page.value, limit: limit.value },
     })
     if (mine !== request) return
     data.value = body
     error.value = ''
     // 筆數變少了、這一頁已經不存在：退到最後一頁
-    const last = Math.max(1, Math.ceil((body.total || 0) / LIMIT))
+    const last = Math.max(1, Math.ceil((body.total || 0) / limit.value))
     if (page.value > last) {
       page.value = last
       await load()
@@ -836,7 +875,8 @@ function show(row) {
 
 async function addNote() {
   const content = newNote.value.trim()
-  if (!content || !detail.value?.case_id) return
+  // 剛切到另一個客戶端、明細還沒載回來時，畫面上還是前一個的：不能把備註寫到它身上
+  if (!content || detail.value?.client_id !== openId.value || !detail.value?.case_id) return
   const mid = encodeURIComponent(maintenanceId.value)
   try {
     const { data: body } = await api.post(`/cases/${mid}/${detail.value.case_id}/notes`, { content })
@@ -878,8 +918,29 @@ async function setPickedIgnored(ignored) {
     // 選取先留著，按錯了旁邊的「復原」馬上改得回來
     error.value = ''
     await load()
+    const open = items.value.find((r) => r.client_id === openId.value)
+    if (open && ids.includes(open.client_id)) await loadDetail(open)
   } catch (e) {
     error.value = errorText(e, '沒有改成功')
+  } finally {
+    skipping.value = false
+  }
+}
+
+async function removePicked() {
+  const ids = [...picked.value]
+  if (!window.confirm(
+    `從清單移除所選的 ${ids.length} 個客戶端？紀錄和備註會一起刪掉，不能復原。\n還接在設備上的，下一輪撈取會被重新發現；只是不想看到它請改用「略過」。`,
+  )) return
+  skipping.value = true
+  try {
+    await api.post(`/clients/${encodeURIComponent(maintenanceId.value)}/remove`, { client_ids: ids })
+    picked.value = new Set()
+    if (ids.includes(openId.value)) openId.value = null
+    error.value = ''
+    await load()
+  } catch (e) {
+    error.value = errorText(e, '沒有移除成功')
   } finally {
     skipping.value = false
   }
@@ -905,10 +966,11 @@ async function setAccepted(rows, accepted) {
     skipping.value = false
   }
 }
+// 選取可以跨頁：不在這一頁上的也要一起送
 const setPickedAccepted = (accepted) => setAccepted(
-  items.value.filter((r) => picked.value.has(r.client_id)).length
-    ? items.value.filter((r) => picked.value.has(r.client_id))
-    : [...picked.value].map((client_id) => ({ client_id })),
+  [...picked.value].map(
+    (client_id) => items.value.find((r) => r.client_id === client_id) || { client_id },
+  ),
   accepted,
 )
 
@@ -944,7 +1006,7 @@ function applyFollow(clientId, state) {
 }
 async function follow(path, body, fallback) {
   const clientId = openId.value
-  if (!clientId || following.value) return null
+  if (!clientId || following.value || detail.value?.client_id !== clientId) return null
   following.value = true
   try {
     const { data } = await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/${clientId}/${path}`, body)
@@ -993,9 +1055,22 @@ function setFilter(key) {
 }
 
 function go(n) {
-  page.value = n
+  page.value = Math.min(Math.max(1, n), pages.value)
   openId.value = null
   load()
+}
+
+function jump(input) {
+  const n = Math.round(Number(input.value))
+  if (Number.isFinite(n) && n >= 1) go(n)
+  input.value = page.value
+}
+
+function resize(value) {
+  const n = Number(value)
+  limit.value = PAGE_SIZES.includes(n) ? n : DEFAULT_PAGE_SIZE
+  try { localStorage.setItem(PAGE_SIZE_KEY, String(limit.value)) } catch { /* 記不住就算了 */ }
+  go(1)
 }
 
 let searchTimer = null

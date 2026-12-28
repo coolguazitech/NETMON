@@ -217,7 +217,7 @@
               :class="countTone(d)"
               :title="countTitle(d)"
               :data-test="'count-' + d.device_id"
-            >UPLINK {{ d.uplink_count }} 條</span>
+            >UPLINK {{ d.required > 2 ? `${d.working} / ${d.required}` : d.uplink_count }} 條</span>
             <span
               v-if="d.uplink_count && headFindings(d).length"
               class="flex flex-wrap items-center gap-1"
@@ -387,6 +387,7 @@
                         :data-test="`spot-${d.device_id}-${m.local}-remote`"
                       >{{ m.remote }}</span>
                     </template>
+                    <span v-else-if="d.working >= (d.required || 2)" class="text-slate-500" title="這個埠沒有收到對面設備的 LLDP / CDP；UPLINK 條數已經夠了，不算問題" :data-test="`spare-${d.device_id}-${m.local}`">沒在用</span>
                     <span v-else class="spot warn" title="這個埠沒有收到對面設備的 LLDP / CDP" :data-test="`spot-${d.device_id}-${m.local}-peer`">沒看到鄰居</span>
                   </td>
                   <td class="px-3 py-1 text-right leading-6">
@@ -488,12 +489,15 @@ const FINDING = {
   not_upstream: '不是上游', unseen_back: '對面沒回報', other_port: '對面埠不同',
   single: '只有一條', member_down: '埠 Down', no_neighbor: '沒看到鄰居',
   no_channel: '沒綁 Port-Channel', unlike_peers: '和同角色不同', no_uplink: '沒有 UPLINK',
+  too_few: '條數不夠',
 }
 // 這個成員被哪些判定點名
 function marksOf(d, m) {
   const found = (d.findings || []).filter((f) => (f.ports || []).includes(m.local))
   // 舊資料沒有帶位置時，照成員本身的狀態補上
-  if (!m.up && !found.some((f) => f.code === 'member_down')) {
+  // 條數夠了：多綁、沒在用的成員不是問題
+  const spare = d.working >= (d.required || 2)
+  if (!m.up && !spare && !found.some((f) => f.code === 'member_down')) {
     found.push({ code: 'member_down', level: 'watch', text: '成員沒有連上', where: 'local' })
   }
   if (m.peer && !m.uplink && !found.some((f) => f.code === 'not_upstream')) {
@@ -518,14 +522,18 @@ function rowTone(d, m) {
   return tone === 'bad' ? 'row-bad' : tone === 'warn' ? 'row-warn' : ''
 }
 // 條數本身的問題直接標在條數上
-const COUNT_CODES = ['single', 'no_uplink']
+const COUNT_CODES = ['single', 'no_uplink', 'too_few']
 // 標不到某一格的判定才放在設備那一行
 // （沒綁 Port-Channel 已經標在那一組的格子上）
 const headFindings = (d) => (d.findings || []).filter(
   (f) => !(f.ports || []).length && !COUNT_CODES.includes(f.code) && f.code !== 'no_channel',
 )
 const countFindings = (d) => (d.findings || []).filter((f) => COUNT_CODES.includes(f.code))
-const countTone = (d) => (d.collected && countFindings(d).length ? 'spot warn' : 'text-slate-400')
+const countTone = (d) => (
+  d.collected && countFindings(d).length
+    ? (countFindings(d).some((f) => f.level === 'suspect') ? 'spot bad' : 'spot warn')
+    : 'text-slate-400'
+)
 const countTitle = (d) => countFindings(d).map((f) => f.text).join('；')
 
 const levelLabel = (key) => LEVELS[key]?.label || ''
@@ -619,6 +627,7 @@ function labelOf(d) {
   if (d.ignored) return '已略過，不驗收'
   if (d.state === 'pass' && d.auto) return '通過（系統自動：看不出問題）'
   if (d.state === 'pass') return `通過（${d.confirmed?.by || ''} ${when(d.confirmed?.at)}）`.replace('（ ）', '')
+  if (d.short) return '不通過'
   if (d.state === 'fail') return `不通過（${d.confirmed?.by || ''} ${when(d.confirmed?.at)}）`.replace('（ ）', '')
   if (d.changes.length) return '內容變了，請重新核對'
   if (!d.collected) return d.reason

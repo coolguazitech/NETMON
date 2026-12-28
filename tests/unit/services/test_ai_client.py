@@ -209,3 +209,30 @@ async def test_too_many_requests_waits_and_tries_again(monkeypatch):
     with pytest.raises(AiUnavailable):
         await ai.chat([{"role": "user", "content": "hi"}])
     assert len(seen) == 3 and waits == [60.0, 60.0]
+
+
+async def test_request_says_not_to_stream():
+    ai, seen = client(lambda r: reply("ok"))
+    await ai.chat([{"role": "user", "content": "Hello"}])
+    assert json.loads(seen[0].content)["stream"] is False
+
+
+async def test_a_service_that_refuses_temperature_is_asked_again_without_it():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "temperature" in json.loads(request.content):
+            return httpx.Response(400, json={"error": "temperature is not supported"})
+        return reply("ok")
+
+    ai, seen = client(handler)
+    assert await ai.chat([{"role": "user", "content": "a"}]) == "ok"
+    assert await ai.chat([{"role": "user", "content": "b"}]) == "ok"
+    # 第一題問了兩次，之後就不再帶
+    assert ["temperature" in json.loads(r.content) for r in seen] == [True, False, False]
+
+
+async def test_a_rejected_request_keeps_temperature_for_next_time():
+    ai, seen = client(lambda r: httpx.Response(400, json={"error": "too long"}))
+    for _ in range(2):
+        with pytest.raises(AiError):
+            await ai.chat([{"role": "user", "content": "a"}])
+    assert ["temperature" in json.loads(r.content) for r in seen] == [True, False, True, False]

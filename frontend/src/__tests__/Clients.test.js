@@ -871,4 +871,63 @@ describe('client snapshots', () => {
     expect(status.text()).toBe('通過')
     expect(wrapper.find('[data-test="row-AA:00:00:00:00:04"]').classes()).toContain('ok')
   })
+
+  it('removes every ticked client after one confirm', async () => {
+    api.post.mockResolvedValue({ data: { removed: 2 } })
+    window.confirm = vi.fn(() => false)
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="pick-AA:00:00:00:00:01"]').setValue(true)
+    await wrapper.find('[data-test="pick-AA:00:00:00:00:03"]').setValue(true)
+
+    await wrapper.find('[data-test="remove-picked"]').trigger('click')
+    await flushPromises()
+    expect(api.post).not.toHaveBeenCalledWith(`/clients/${MID}/remove`, expect.anything())
+
+    window.confirm = vi.fn(() => true)
+    await wrapper.find('[data-test="remove-picked"]').trigger('click')
+    await flushPromises()
+    expect(window.confirm.mock.calls[0][0]).toContain('2 個客戶端')
+    expect(api.post).toHaveBeenCalledWith(`/clients/${MID}/remove`, { client_ids: [1, 3] })
+    expect(wrapper.find('[data-test="picked-bar"]').exists()).toBe(false)
+  })
+
+  it('jumps to a page, to either end, and changes how many a page shows', async () => {
+    localStorage.removeItem('clients.pageSize')
+    server.listing.total = 1234
+    const wrapper = await mountPage()
+    const asked = () => api.get.mock.calls.filter(([url]) => url === `/clients/${MID}`).at(-1)[1].params
+    expect(wrapper.find('[data-test="pager"]').text()).toContain('/ 25')
+
+    await wrapper.find('[data-test="page-last"]').trigger('click')
+    await flushPromises()
+    expect(asked().page).toBe(25)
+
+    const jump = wrapper.find('[data-test="page-jump"]')
+    await jump.setValue('7')
+    await flushPromises()
+    expect(asked().page).toBe(7)
+    // 超過最後一頁就停在最後一頁
+    await jump.setValue('999')
+    await flushPromises()
+    expect(asked().page).toBe(25)
+    await wrapper.find('[data-test="page-first"]').trigger('click')
+    await flushPromises()
+    expect(asked().page).toBe(1)
+
+    await wrapper.find('[data-test="page-size"]').setValue('200')
+    await flushPromises()
+    expect(asked()).toMatchObject({ page: 1, limit: 200 })
+    expect(wrapper.find('[data-test="pager"]').text()).toContain('/ 7')
+    expect(localStorage.getItem('clients.pageSize')).toBe('200')
+    localStorage.removeItem('clients.pageSize')
+  })
+
+  it('marks a place that was only seen on a port-channel', async () => {
+    server.listing.items[3] = { ...server.listing.items[3], status: 'pending', suspect: true, switch_hostname: 'SW-A', interface_name: 'BAGG1' }
+    const wrapper = await mountPage()
+    const where = wrapper.find('[data-test="where-AA:00:00:00:00:04"]')
+    expect(where.classes()).toEqual(expect.arrayContaining(['spot', 'warn']))
+    expect(where.attributes('title')).toContain('Port-Channel')
+    expect(wrapper.find('[data-test="where-AA:00:00:00:00:01"]').classes()).not.toContain('spot')
+  })
 })

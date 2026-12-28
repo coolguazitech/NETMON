@@ -223,23 +223,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.services import ai_parse
     ai_parse.ensure_running()
 
-    # Start scheduled jobs (可透過 ENABLE_SCHEDULER=false 停用，用於 K8s 拆分 API / Worker)
-    enable_scheduler = settings.enable_scheduler
-    if enable_scheduler:
-        jobs = fetcher_config.get("jobs", [])
-        if jobs:
-            await setup_scheduled_jobs(jobs)
-            logger.info(f"Started {len(jobs)} scheduled jobs")
-    else:
-        logger.info("Scheduler disabled (ENABLE_SCHEDULER=false), running as API-only")
+    # 定時工作一律啟動（Ping、自動撈取、客戶端狀態都靠它），沒有開關，
+    # 也不靠設定檔才啟動
+    await setup_scheduled_jobs(fetcher_config.get("jobs", []))
+    logger.info("Scheduler started")
 
     yield
 
     # Shutdown
     logger.info("Shutting down application...")
-    if enable_scheduler:
-        scheduler = get_scheduler_service()
-        scheduler.stop()
+    get_scheduler_service().stop()
     await close_db()
 
 
@@ -451,6 +444,8 @@ def create_app() -> FastAPI:
             "version": app_version(),
             "scheduler_running": scheduler.is_running(),
             "scheduled_jobs": len(scheduler.get_jobs()),
+            # 定時工作上一次動起來是幾秒前；一直沒動過是 None
+            "scheduler_idle_seconds": scheduler.idle_seconds(),
         }
         try:
             async with get_session_context() as session:

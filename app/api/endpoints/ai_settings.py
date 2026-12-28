@@ -108,7 +108,11 @@ async def test_ai_settings(
     values = _checked(data)
     if not values["base_url"]:
         raise HTTPException(status_code=400, detail="請先填網址")
-    cfg = ai_settings.effective().model_copy(
+    current = ai_settings.effective()
+    if not (data.api_key or "").strip() and values["base_url"] != current.base_url.strip():
+        # 換了網址又沒重新填金鑰：存著的金鑰不送到新的網址（否則等於可以把它讀出來）
+        values["api_key"] = ""
+    cfg = current.model_copy(
         update={**values, "min_interval_seconds": 0, "timeout": 30.0},
     )
     ai = AiClient(cfg)

@@ -157,3 +157,26 @@ def test_without_neighbor_data_for_a_port_the_number_rule_still_applies() -> Non
     sightings = [Seen("acc", "BAGG1", 10), Seen("acc", "GE1/0/7", 10)]
     result = locate(sightings, {}, kind_of=kinds({}))
     assert result.seen == Seen("acc", "GE1/0/7", 10)
+
+
+def test_a_client_seen_only_on_port_channels_is_a_guess_someone_has_to_confirm() -> None:
+    from app.services.client_location import SUSPECT
+
+    found = locate(
+        [Seen("core", "BAGG201", 10), Seen("acc", "Bridge-Aggregation120", 10)],
+        {("core", "BAGG201"): 40, ("acc", "Bridge-Aggregation120"): 1},
+    )
+    assert (found.state, str(found.seen)) == (SUSPECT, "acc Bridge-Aggregation120")
+    assert locate([Seen("acc", "BAGG120", 10)], {}).state == SUSPECT
+    # 有任何一個不是 Port-Channel 的埠就以它為準
+    found = locate([Seen("core", "BAGG201", 10), Seen("acc", "GE1/0/7", 10)], {})
+    assert (found.state, str(found.seen)) == (LOCATED, "acc GE1/0/7")
+
+
+def test_among_plain_ports_the_lowest_layer_wins() -> None:
+    top = "S1-L1_A-M1-0-1-RT-X"
+    found = locate([Seen(top, "Gi1/0/1"), Seen(UPPER, "Gi1/0/2")], {})
+    assert (found.state, str(found.seen)) == (LOCATED, f"{UPPER} Gi1/0/2")
+    # 看不出角色的排在最上面
+    found = locate([Seen("core", "Gi1/0/1"), Seen(UPPER, "Gi1/0/2")], {})
+    assert str(found.seen) == f"{UPPER} Gi1/0/2"

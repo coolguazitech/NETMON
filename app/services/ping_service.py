@@ -7,8 +7,10 @@ Ping 服務客戶端。
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import time
 
 import httpx
 
@@ -18,10 +20,58 @@ from app.parsers.protocols import PingResultData
 
 logger = logging.getLogger(__name__)
 
-# 一次請求最多送幾個 IP
-CHUNK_SIZE = 500
-# 同時最多送幾批（太多會把 Ping 服務壓垮）
-CHUNK_CONCURRENCY = 4
+# 一次請求送幾個 IP、同時最多送幾個請求：見 settings.nmsping
+# 同一種失敗多久才再寫一次系統紀錄（Ping 每十幾秒一輪，不能每輪都寫）
+FAILURE_LOG_EVERY = 600.0
+_failure_logged: dict[tuple[str, str], float] = {}
+
+
+def _why(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}：{error.response.text[:200]}"
+    return type(error).__name__
+
+
+async def _report_failures(tenant_group: TenantGroup, reasons: list[str], total: int) -> None:
+    """Ping 服務有請求失敗：寫進系統紀錄，使用者才看得到原因。"""
+    reason = reasons[0]
+    key = (tenant_group.value, reason.split("：")[0])
+    now = time.monotonic()
+    if now - _failure_logged.get(key, -FAILURE_LOG_EVERY) < FAILURE_LOG_EVERY:
+        return
+    _failure_logged[key] = now
+    try:
+        from app.services.system_log import write_log
+
+        await write_log(
+            level="WARNING", source="scheduler", module="ping",
+            summary=f"Ping 服務（{tenant_group.value}）{total} 個請求裡有 {len(reasons)} 個失敗：{reason}"[:500],
+        )
+    except Exception:
+        logger.exception("could not write the ping failure to the system log")
+# 一批裡有請求被 Ping 服務退回時，最多再拆開重送幾次
+SPLIT_BUDGET = 40
+
+
+def pingable(address: str) -> bool:
+    """能不能送去 Ping：只有一般的 IPv4 位址可以。
+
+    一批裡混進一個 Ping 服務不收的位址，整批都拿不到結果。
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return (
+        ip.version == 4
+        and not ip.is_unspecified
+        and not ip.is_multicast
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and address != "255.255.255.255"
+    )
+
+
 # 連線到 Ping 服務本身的逾時（秒）
 CONNECT_TIMEOUT = 5.0
 
@@ -102,7 +152,7 @@ async def ping_addresses(
         請求失敗、或回應裡沒有的 IP 都不會出現在結果中，呼叫端應把它們
         當成「不知道」，而不是「不通」。
     """
-    unique = sorted(set(addresses))
+    unique = sorted({a.strip() for a in addresses if a and pingable(a.strip())})
     if not unique:
         return {}
 
@@ -130,10 +180,13 @@ async def ping_addresses(
     )
     results: dict[str, bool] = {}
     # 幾千個 IP 分成好幾批；一批一批排隊送的話，很多不通時一輪要將近一分鐘
-    slots = asyncio.Semaphore(CHUNK_CONCURRENCY)
+    size = max(1, cfg.chunk_size)
+    slots = asyncio.Semaphore(max(1, cfg.chunk_concurrency))
+    failures: list[str] = []
 
-    async def one(start: int) -> None:
-        chunk = unique[start:start + CHUNK_SIZE]
+    budget = [SPLIT_BUDGET]
+
+    async def one(chunk: list[str]) -> None:
         async with slots:
             try:
                 resp = await client.post(
@@ -145,7 +198,7 @@ async def ping_addresses(
                         "count": count,
                         "interval": 0.1,
                         "timeout": timeout,
-                        "concurrent_tasks": 100,
+                        "concurrent_tasks": min(100, len(chunk)),
                         "family": 4,
                         "privileged": True,
                     },
@@ -153,19 +206,34 @@ async def ping_addresses(
                 resp.raise_for_status()
             except Exception as e:
                 logger.error(
-                    "Ping request failed for fab %s (%d IPs from #%d): %s",
-                    tenant_group.value, len(chunk), start, e,
+                    "Ping request failed for fab %s (%d IPs): %s",
+                    tenant_group.value, len(chunk), e,
                 )
-                return
+                failures.append(_why(e))
+                rejected = isinstance(e, httpx.HTTPStatusError)
+            else:
+                rejected = None
+        if rejected is not None:
+            # 被退回（不是連不上）：可能只是其中一個位址有問題，拆開再送，
+            # 其他位址才不會跟著沒有結果
+            if rejected and len(chunk) > 1 and budget[0] > 0:
+                budget[0] -= 1
+                half = len(chunk) // 2
+                await asyncio.gather(one(chunk[:half]), one(chunk[half:]))
+            return
         wanted = set(chunk)
         for item in parse_ping_response(resp.text):
             if item.target in wanted:
                 results[item.target] = item.is_reachable
 
     try:
-        await asyncio.gather(*(one(start) for start in range(0, len(unique), CHUNK_SIZE)))
+        await asyncio.gather(*(
+            one(unique[start:start + size]) for start in range(0, len(unique), size)
+        ))
     finally:
         if owns_client:
             await client.aclose()
+    if failures:
+        await _report_failures(tenant_group, failures, -(-len(unique) // size))
 
     return results

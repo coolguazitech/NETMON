@@ -85,6 +85,32 @@ describe('App — 專案', () => {
   })
 })
 
+describe('App — 背景工作', () => {
+  const withHealth = (health) => {
+    api.get.mockImplementation(async (url) => (
+      url === '/health' ? { data: health } : { data: structuredClone(server) }
+    ))
+  }
+
+  it('says nothing while the background jobs are running', async () => {
+    withHealth({ status: 'ok', scheduler_running: true, scheduler_idle_seconds: 12 })
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-test="background-down"]').exists()).toBe(false)
+  })
+
+  it('marks it when the background jobs are not running', async () => {
+    withHealth({ status: 'ok', scheduler_running: false, scheduler_idle_seconds: null })
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-test="background-down"]').exists()).toBe(true)
+  })
+
+  it('marks it when the jobs have not moved for minutes', async () => {
+    withHealth({ status: 'ok', scheduler_running: true, scheduler_idle_seconds: 900 })
+    const wrapper = await mountApp()
+    expect(wrapper.find('[data-test="background-down"]').exists()).toBe(true)
+  })
+})
+
 describe('App — 變更密碼', () => {
   it('is reachable from the user menu for everyone', async () => {
     isRoot.value = false

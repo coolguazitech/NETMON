@@ -119,13 +119,13 @@ async def before_maintenance(s) -> dict[str, Device]:
         ArpRecord(ip_address="10.0.0.11", mac_address="00:E0:FC:00:00:11"),
     ], T0)
     await put(s, old, "get_mac_table", [
-        mac(A, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "BAGG120"),
+        mac(A, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "GE1/0/20"),
         mac(CORE_MAC, "BAGG1"), mac(OUTSIDE, "BAGG1"),
         mac("00:E0:FC:00:00:11", "GE1/0/9"),       # 設備自己的 MAC（ARP 對到設備 IP）
         mac("01:00:5E:00:00:01", "GE1/0/3"),       # 群播
     ], T0)
     await put(s, old, "get_interface_status", [
-        port("GE1/0/1"), port("GE1/0/2"), port("BAGG120", "20G"),
+        port("GE1/0/1"), port("GE1/0/2"), port("GE1/0/20", "20G"),
     ], T0)
     await put(s, old, "get_static_acl", [
         StaticAclRecord(interface_name="GE1/0/1", acl_number="3001"),
@@ -222,7 +222,7 @@ async def test_clients_are_discovered_with_ip_and_location(db) -> None:
     assert (records[B].interface_name, records[B].ip_address) == ("GE1/0/2", None)
     # 用 Port-Channel 接的：選 MAC 最少的那個，不是編號最大的
     assert (records[SERVER].switch_hostname, records[SERVER].interface_name) == (
-        "OLD-ACC", "BAGG120",
+        "OLD-ACC", "GE1/0/20",
     )
 
 
@@ -996,7 +996,7 @@ async def test_a_client_first_seen_after_the_start_is_judged_like_any_other(db) 
             mac(A, "BAGG201"), mac(B, "BAGG201"), mac(SERVER, "BAGG201"), mac(late, "BAGG201"),
         ], later)
         await put(s, old, "get_mac_table", [
-            mac(A, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "BAGG120"),
+            mac(A, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "GE1/0/20"),
             mac(late, "GE1/0/7"), mac(CORE_MAC, "BAGG1"),
         ], later)
         await s.commit()
@@ -1033,7 +1033,7 @@ async def test_long_maintenances_compare_the_first_snapshot_with_the_recent_ones
     async with db() as s:
         old = await s.get(Device, devices["old"].id)
         await put(s, old, "get_interface_status", [
-            port("GE1/0/1"), port("GE1/0/2", "100M"), port("BAGG120", "20G"),
+            port("GE1/0/1"), port("GE1/0/2", "100M"), port("GE1/0/20", "20G"),
         ], later)
         await s.commit()
     for _ in range(client_timeline.ANALYSIS_RECENT + 4):
@@ -1071,7 +1071,7 @@ async def test_a_client_seen_only_towards_the_upper_layer_is_outside_but_not_fai
         # A 被搬到不在清單裡的交換器：只剩往上層的 Port-Channel 看得到它
         await put(s, core, "get_mac_table", [mac(B, "BAGG201"), mac(SERVER, "BAGG201")], later)
         await put(s, old, "get_mac_table", [
-            mac(A, "BAGG1"), mac(B, "GE1/0/2"), mac(SERVER, "BAGG120"),
+            mac(A, "BAGG1"), mac(B, "GE1/0/2"), mac(SERVER, "GE1/0/20"),
         ], later)
         await s.commit()
     await assemble()
@@ -1182,7 +1182,7 @@ async def test_the_arp_table_of_a_gateway_that_went_offline_does_not_hold_the_ip
             ArpRecord(ip_address="10.1.100.99", mac_address=A),
         ], later)
         await put(s, old, "get_mac_table", [
-            mac(A, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "BAGG120"),
+            mac(A, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "GE1/0/20"),
         ], later)
         await s.commit()
     await assemble()
@@ -1216,7 +1216,7 @@ async def test_an_ip_now_answered_by_another_mac_is_pointed_out_on_the_old_one(d
                 mac(new_card, "BAGG201"), mac(B, "BAGG201"), mac(SERVER, "BAGG201"),
             ], later)
             await put(s, old, "get_mac_table", [
-                mac(new_card, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "BAGG120"),
+                mac(new_card, "GE1/0/1"), mac(B, "GE1/0/2"), mac(SERVER, "GE1/0/20"),
             ], later)
             await put(s, core, "get_arp_table", [
                 ArpRecord(ip_address="10.1.100.10", mac_address=new_card),
@@ -1371,7 +1371,7 @@ async def _set_speed_of_a(db, devices: dict[str, Device], speed: str, hours: int
     async with db() as s:
         old = await s.get(Device, devices["old"].id)
         await put(s, old, "get_interface_status", [
-            port("GE1/0/1", speed), port("GE1/0/2"), port("BAGG120", "20G"),
+            port("GE1/0/1", speed), port("GE1/0/2"), port("GE1/0/20", "20G"),
         ], T0 + timedelta(hours=hours))
         await s.commit()
     await assemble()

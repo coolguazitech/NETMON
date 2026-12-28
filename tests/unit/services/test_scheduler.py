@@ -183,3 +183,24 @@ async def test_auto_collect_uses_client_scope_and_waits(
         ("start", "A", {"trigger": "hourly", "scope": "client"}),
         ("wait", "A"),
     ]
+
+
+async def test_the_scheduler_cannot_be_switched_off_and_reports_its_last_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import Settings
+    from app.services import scheduler as module
+
+    # 舊部署檔留下來的開關不再有作用
+    monkeypatch.setenv("ENABLE_SCHEDULER", "false")
+    assert not hasattr(Settings(), "enable_scheduler")
+
+    service = SchedulerService()
+    assert service.idle_seconds() is None
+
+    async def nothing() -> list[str]:
+        return []
+
+    monkeypatch.setattr(module, "get_active_maintenance_ids", nothing)
+    await service._run_client_ping()
+    assert service.idle_seconds() == 0
