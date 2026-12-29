@@ -1,4 +1,4 @@
-"""模擬模式自己產生 Client：MAC 表、閘道的 ARP、Ping 的結果彼此對得起來。"""
+"""模擬模式自己產生 Client：MAC 表、Router 的 ARP、Ping 的結果彼此對得起來。"""
 from __future__ import annotations
 
 import pytest
@@ -156,7 +156,7 @@ def test_port_state_speed_and_duplex_do_not_flicker(monkeypatch: pytest.MonkeyPa
     assert first[3]  # 故障週期也看得到 Client
 
 
-# ── Uplink：標了閘道之後，其他設備各有一組 Port-Channel 往上接 ──────
+# ── Uplink：標了 Router 之後，其他設備各有一組 Port-Channel 往上接 ──────
 
 
 G1, G2, E1, E2 = "10.2.0.1", "10.2.0.2", "10.2.0.11", "10.2.0.12"
@@ -175,7 +175,7 @@ def test_each_device_goes_up_to_both_gateways_and_both_ends_agree(topology) -> N
     # 兩條都是 Port-Channel 的成員
     ports = mock_data._get_interfaces(mock_data._get_vendor(E2))
     assert [local for local, _, _ in up] == [ports[-3][0], ports[-2][0]]
-    # 閘道那一端看到的是同一條線
+    # Router 那一端看到的是同一條線
     for local, _, remote in up[:1]:
         assert (remote, mock_data.mock_hostname(E2), local) in mock_data._get_uplink_neighbors(G1)
     assert len(mock_data._get_uplink_neighbors(G1)) == 2  # 兩台各一條
@@ -204,7 +204,7 @@ async def test_a_gateway_bundles_the_ports_that_really_go_down(topology) -> None
     edge = await channels(E1)
     assert len(edge) == 1 and len(next(iter(edge.values())).members) == 2
 
-    # 維修後第一台掉了往第二台閘道的那條：那台閘道的那一組整組 down
+    # 維修後第一台掉了往第二台 Router 的那條：那台 Router 的那一組整組 down
     mock_data.set_mock_phase("after")
     statuses = sorted(c.status for c in (await channels(G2)).values())
     assert statuses == ["down", "up"]
@@ -223,10 +223,10 @@ def test_the_third_device_is_wired_wrongly_on_purpose(monkeypatch: pytest.Monkey
     third = "10.9.9.30"
     monkeypatch.setattr(mock_data, "_mock_topology", lambda ip: ([G1, G2], [E1, E2, third]))
     up = mock_data._get_uplink_neighbors(third)
-    # 第一條照常接到閘道，第二條接到旁邊那台；那一台也看得到它
+    # 第一條照常接到 Router，第二條接到旁邊那台；那一台也看得到它
     assert [name for _, name, _ in up] == [mock_data.mock_hostname(G1), mock_data.mock_hostname(E2)]
     assert mock_data.mock_hostname(third) in {name for _, name, _ in mock_data._get_uplink_neighbors(E2)}
-    # 前兩台不受影響，閘道也不會多一組接到它第二條的 Port-Channel
+    # 前兩台不受影響，Router 也不會多一組接到它第二條的 Port-Channel
     assert [name for _, name, _ in mock_data._get_uplink_neighbors(E1)] == [
         mock_data.mock_hostname(G1), mock_data.mock_hostname(G2),
     ]
@@ -245,7 +245,7 @@ def test_after_the_maintenance_the_first_device_has_lost_one_uplink(topology) ->
     mock_data.set_mock_phase("after")
     assert len(mock_data._get_uplink_neighbors(E1)) == 1
     assert len(mock_data._get_uplink_neighbors(E2)) == 2
-    assert len(mock_data._get_uplink_neighbors(G2)) == 1  # 閘道那端也看不到了
+    assert len(mock_data._get_uplink_neighbors(G2)) == 1  # Router 那端也看不到了
     after = mock_data.mock_walk(E1, DOT3AD_AGG_PORT_ACTOR_OPER_STATE)
     assert after != before and after[0] == before[0]  # 第二個成員不同步了
 
@@ -264,6 +264,6 @@ def test_only_one_device_keeps_collecting_interface_errors(
     # 計數器不會自己亂跳：大多數設備隔多久都一樣
     for ip in (G1, G2, E1):
         assert counters(ip, 1000) == counters(ip, 1090)
-    # 第二台非閘道的第一個埠一直在長，其他埠不動
+    # 第二台非 Router 的第一個埠一直在長，其他埠不動
     before, after = counters(E2, 1000), counters(E2, 1090)
     assert after[0] - before[0] == 90 and after[1:] == before[1:]

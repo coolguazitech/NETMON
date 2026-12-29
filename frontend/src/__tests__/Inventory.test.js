@@ -91,24 +91,6 @@ afterEach(() => {
 })
 
 describe('empty maintenance', () => {
-  it('refuses an IP that is filled in as both a two-uplink and a four-uplink device', async () => {
-    server.inventory.tenant_group = null
-    api.post.mockResolvedValue({ data: { added: ['10.0.0.1', '10.0.0.9'], already_present: [], duplicates: [], invalid: [], run_id: 1 } })
-    const wrapper = await mountPage()
-    await wrapper.find('[data-test="fab-select"]').setValue('F12')
-    await wrapper.find('[data-test="ip-text"]').setValue('10.0.0.1 10.0.0.2')
-    await wrapper.find('[data-test="four-text"]').setValue('10.0.0.2 10.0.0.9')
-
-    expect(wrapper.find('[data-test="four-clash"]').text()).toContain('10.0.0.2')
-    expect(wrapper.find('[data-test="add-submit"]').attributes('disabled')).toBeDefined()
-
-    await wrapper.find('[data-test="four-text"]').setValue('10.0.0.9')
-    expect(wrapper.find('[data-test="four-clash"]').exists()).toBe(false)
-    await wrapper.find('form').trigger('submit')
-    await flushPromises()
-    expect(api.post.mock.calls[0][1].four_uplink_ips).toBe('10.0.0.9')
-  })
-
   it('lets the user start with just a fab and an IP list', async () => {
     server.inventory.tenant_group = null
     api.post.mockResolvedValue({
@@ -126,7 +108,7 @@ describe('empty maintenance', () => {
     await flushPromises()
 
     expect(api.post).toHaveBeenCalledWith(`/inventory/${MID}/devices`, {
-      ips: '10.0.0.1\n10.0.0.2 x', gateway_ips: '10.0.0.254', four_uplink_ips: '',
+      ips: '10.0.0.1\n10.0.0.2 x', gateway_ips: '10.0.0.254',
       tenant_group: 'F12', discover: true,
     })
     // 格式不正確的要告訴使用者是哪些
@@ -482,7 +464,7 @@ describe('one device, everything laid out', () => {
     const text = showConfirm.mock.calls.at(-1)[0]
     expect(text).toContain('撈到的資料會一起刪掉')
     expect(text).toContain('4 個客戶端')
-    expect(text).toContain('唯一的閘道')
+    expect(text).toContain('唯一的 Router')
     expect(text).toContain('2 台設備的上游是它')
     expect(text).toContain('SW-B')
     expect(api.delete).not.toHaveBeenCalled()
@@ -532,13 +514,13 @@ describe('version standard', () => {
 
     expect(wrapper.find('[data-test="verdict-10.0.0.1"] .ico').classes()).toContain('ok')
     expect(wrapper.find('[data-test="verdict-10.0.0.2"] .ico').classes()).toContain('bad')
-    // 先講結論和標準，設備回報的原始字串排在後面
-    const said = wrapper.find('[data-test="verdict-text-10.0.0.2"]').text()
-    expect(said).toContain('不符合標準')
-    expect(said).toContain('標準 ')
+    // 只講結論，一行；標準和設備回報的原始字串滑鼠停上去才看得到
+    const said = wrapper.find('[data-test="verdict-text-10.0.0.2"]')
+    expect(said.text()).toBe('不符合標準')
+    expect(said.attributes('title')).toContain('標準 ')
+    expect(said.attributes('title')).toContain('設備 ')
+    expect(wrapper.find('[data-test="version-10.0.0.2"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="verdict-10.0.0.3"] .ico').classes()).toContain('warn')
-    expect(wrapper.find('[data-test="version-10.0.0.2"]').classes()).toContain('text-red-300')
-    expect(wrapper.find('[data-test="version-10.0.0.3"]').classes()).toContain('text-amber-300')
     // 符合的不算「需要注意」
     expect(wrapper.find('[data-test="filter-attention"]').text()).toContain('2')
   })
@@ -640,7 +622,7 @@ describe('version standard', () => {
     expect(api.put).toHaveBeenCalledWith(
       `/inventory/${MID}/gateways`, { device_ids: [1], is_gateway: true },
     )
-    expect(wrapper.find('[data-test="gateway-10.0.0.1"]').text()).toBe('閘道')
+    expect(wrapper.find('[data-test="gateway-10.0.0.1"]').text()).toBe('Router')
     expect(wrapper.find('[data-test="gateway-10.0.0.2"]').exists()).toBe(false)
   })
 

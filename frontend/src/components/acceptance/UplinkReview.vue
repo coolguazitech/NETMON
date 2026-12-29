@@ -2,20 +2,21 @@
   <!-- UPLINK 核對：系統推測上游對、依可疑程度排序每台設備的 UPLINK，使用者判定通過或不通過 -->
   <div data-test="uplink-review">
     <p class="flex items-center gap-2 mb-3 text-xs text-slate-400">
-      被標出來的再看
+      兩條在用、沒被標成可疑的自動通過；其餘等你核對
       <button type="button" class="btn-mini" :aria-expanded="showHelp" data-test="uplink-help" @click="showHelp = !showHelp">{{ showHelp ? '收起說明 ▴' : '說明 ▾' }}</button>
     </p>
     <ul v-if="showHelp" class="mb-3 list-disc pl-5 text-xs text-slate-400 leading-relaxed" data-test="uplink-help-text">
-      <li>系統把每台設備往上游的連線照實列出來，依可疑程度排好。正常的系統自動通過，被標出來的再看。</li>
+      <li>系統把每台設備往上游的連線照實列出來，依可疑程度排好。有兩條在用、也沒被標成可疑的自動通過（Port-Channel 綁了四條、只有兩條在用也算）；在用的不到兩條、或被標成可疑的才等你核對。</li>
+      <li>系統怎麼判的都可以改：自動通過的可以按「不通過」，判了不通過的可以按「通過」。</li>
       <li>有問題的那一格會直接上色（紅＝可疑、黃＝留意），滑鼠移到標籤上看完整說明。</li>
       <li><span class="text-red-300">可疑</span>：接到兩個不同的上游對、Port-Channel 裡有成員接到不是上游的設備、對面沒有回報這條連線。</li>
       <li><span class="text-amber-300">留意</span>：上游不在任何上游對裡（含串接）、上游不在設備清單裡、只有一條、成員的埠是 Down、沒綁 Port-Channel、跟同角色的設備不一樣。</li>
-      <li><span class="text-emerald-300">正常</span>：兩條以上都接在同一個上游對上，沒有上面任何一項。</li>
+      <li><span class="text-emerald-300">正常</span>：沒有上面任何一項。「留意」只是提醒，不擋自動通過。</li>
       <li>哪兩台是一對上游由系統依連線推測，不用先確認；推測得不對，在「上游對」那一行按「查看 / 修改」自己選兩台。你確認過的優先。</li>
       <li>按「不通過」時要選每一組應該接到哪一台；還沒看到正確的那一台就選「目前都沒看到正確的鄰居」。之後它出現了，這台會回到待確認。</li>
       <li>等級是固定規則算的，通過或不通過由你決定；「不通過」會算進 UPLINK 驗收的不通過。AI 只寫說明，不影響等級。</li>
-      <li>「追蹤」會把設備固定在最上面，直到你取消。</li>
-      <li>通過之後，只要撈到的內容和當時不一樣，會退回來請你再看一次；少掉的標紅色刪除線（−N），多出來的標綠色（＋N）。</li>
+      <li>按星號「關注」會把設備固定在最上面，直到你取消。</li>
+      <li>你按通過之後線路變了：還有兩條在用、也沒被標成可疑就照樣通過；否則退回來請你再看一次，少掉的標紅色刪除線（−N），多出來的標綠色（＋N）。</li>
       <li>最上層的設備沒有上游，不會列在這裡。本來就沒有上游的設備可以勾選後按「略過所選」。</li>
     </ul>
 
@@ -28,8 +29,8 @@
         class="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
         data-test="gateway-pair"
       >
-        {{ unmarkedGateways.join('、') }} 和現有的閘道是一對（同一組 Port-Channel 同時接到它們），請到「設備」把它也加進「閘道 IP 清單」。
-        客戶端的 IP 要兩台閘道都有才撈得齊。
+        {{ unmarkedGateways.join('、') }} 和現有的 Router 是一對（同一組 Port-Channel 同時接到它們），請到「設備」把它也加進「Router IP 清單」。
+        客戶端的 IP 要兩台 Router 都有才撈得齊。
       </p>
 
       <div v-if="pairs.length" class="mb-3 rounded-lg border border-slate-600 bg-slate-900/40" data-test="pairs">
@@ -120,24 +121,6 @@
         </div>
       </div>
 
-      <div v-if="levels.some((l) => l.count) || level || (canWrite && aiEnabled && unexplained)" class="flex flex-wrap items-center gap-2 mb-2 text-xs" data-test="levels">
-        <span class="text-slate-500">待確認的：</span>
-        <button
-          v-for="l in levels"
-          :key="l.key"
-          class="px-2 py-0.5 rounded-full border transition"
-          :class="[level === l.key ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-600 bg-slate-800/40', l.tone]"
-          :data-test="'level-filter-' + l.key"
-          @click="level = level === l.key ? '' : l.key"
-        >{{ l.label }} <span class="tabular-nums">{{ l.count }}</span></button>
-        <button
-          v-if="canWrite && aiEnabled && unexplained"
-          class="ml-auto px-2.5 py-1 rounded-md border border-slate-600 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-          :disabled="explaining"
-          data-test="explain"
-          @click="explain"
-        >{{ explaining ? 'AI 說明中…' : `請 AI 說明可疑的 ${unexplained} 台` }}</button>
-      </div>
       <p v-if="explainNote" class="mb-2 text-xs text-slate-400" data-test="explain-note">{{ explainNote }}</p>
 
       <div class="flex flex-wrap items-center gap-2 mb-3">
@@ -168,6 +151,25 @@
         >列出的 {{ passable.length }} 台{{ passWord }}的都通過</button>
       </div>
 
+      <div v-if="levels.some((l) => l.count) || level || (canWrite && aiEnabled && unexplained)" class="flex flex-wrap items-center gap-2 mb-3 text-xs" data-test="levels">
+        <span class="text-slate-500" title="這一頁的設備照系統判斷的可疑程度分；點一個只看那一種，再點一次取消">可疑程度：</span>
+        <button
+          v-for="l in levels"
+          :key="l.key"
+          class="px-2 py-0.5 rounded-full border transition"
+          :class="[level === l.key ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-600 bg-slate-800/40', l.tone]"
+          :data-test="'level-filter-' + l.key"
+          @click="level = level === l.key ? '' : l.key"
+        >{{ l.label }} <span class="tabular-nums">{{ l.count }}</span></button>
+        <button
+          v-if="canWrite && aiEnabled && unexplained"
+          class="ml-auto px-2.5 py-1 rounded-md border border-slate-600 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+          :disabled="explaining"
+          data-test="explain"
+          @click="explain"
+        >{{ explaining ? 'AI 說明中…' : `請 AI 說明可疑的 ${unexplained} 台` }}</button>
+      </div>
+
       <p v-if="saveError" class="mb-2 text-xs text-red-300" data-test="uplinks-save-error">{{ saveError }}</p>
       <p v-if="!shown.length" class="py-6 text-center text-xs text-slate-500" data-test="uplinks-empty">{{ emptyText }}</p>
 
@@ -179,7 +181,7 @@
             data-test="pick-all"
             @change="pickAll($event.target.checked)"
           />
-          <span>{{ pickedDevices.length ? `已選 ${pickedDevices.length} 台` : '全選' }}</span>
+          <span :title="`列出的 ${shown.length} 台全部選起來（不只這一頁）`">{{ pickedDevices.length ? `已選 ${pickedDevices.length} 台` : `全選 ${shown.length} 台` }}</span>
         </label>
         <template v-if="pickedDevices.length">
           <button v-if="pickedDevices.some((d) => !d.ignored)" class="btn-quiet" title="本來就沒有上游的設備：UPLINK 不驗收，算通過，不再提醒" :disabled="saving" data-test="skip-picked" @click="setPickedSkipped(true)">略過所選</button>
@@ -190,7 +192,7 @@
 
       <div class="space-y-3">
         <div
-          v-for="d in shown"
+          v-for="d in paged"
           :key="d.device_id"
           class="rounded-lg border border-slate-600 bg-slate-900/40"
           :class="d.ignored ? 'opacity-60' : ''"
@@ -217,7 +219,7 @@
               :class="countTone(d)"
               :title="countTitle(d)"
               :data-test="'count-' + d.device_id"
-            >UPLINK {{ d.required > 2 ? `${d.working} / ${d.required}` : d.uplink_count }} 條</span>
+            >UPLINK {{ workingOf(d) === d.uplink_count ? d.uplink_count : `${workingOf(d)} / ${d.uplink_count}` }} 條</span>
             <span
               v-if="d.uplink_count && headFindings(d).length"
               class="flex flex-wrap items-center gap-1"
@@ -276,8 +278,8 @@
                 class="px-2 py-1 text-xs rounded-lg bg-slate-700/60 hover:bg-slate-600/70 disabled:opacity-50"
                 :class="d.tracked ? 'text-amber-300' : 'text-slate-300'"
                 :disabled="saving"
-                :title="d.tracked ? '追蹤中，固定在最上面；點一下取消' : '追蹤：固定在最上面'"
-                :aria-label="d.tracked ? '取消追蹤' : '追蹤'"
+                :title="d.tracked ? '關注中，固定在最上面；點一下取消' : '關注：固定在最上面'"
+                :aria-label="d.tracked ? '取消關注' : '關注'"
                 :data-test="'track-' + d.device_id"
                 @click="track(d)"
               >{{ d.tracked ? '★' : '☆' }}</button>
@@ -387,7 +389,7 @@
                         :data-test="`spot-${d.device_id}-${m.local}-remote`"
                       >{{ m.remote }}</span>
                     </template>
-                    <span v-else-if="d.working >= (d.required || 2)" class="text-slate-500" title="這個埠沒有收到對面設備的 LLDP / CDP；UPLINK 條數已經夠了，不算問題" :data-test="`spare-${d.device_id}-${m.local}`">沒在用</span>
+                    <span v-else-if="workingOf(d) >= (d.required || 2)" class="text-slate-500" title="這個埠沒有收到對面設備的 LLDP / CDP；UPLINK 條數已經夠了，不算問題" :data-test="`spare-${d.device_id}-${m.local}`">沒在用</span>
                     <span v-else class="spot warn" title="這個埠沒有收到對面設備的 LLDP / CDP" :data-test="`spot-${d.device_id}-${m.local}-peer`">沒看到鄰居</span>
                   </td>
                   <td class="px-3 py-1 text-right leading-6">
@@ -424,6 +426,27 @@
             這台沒有撈到 Port-Channel 資料，看不出有沒有綁。
           </p>
         </div>
+      </div>
+
+      <div v-if="shown.length > 0" class="flex items-center justify-end gap-2 mt-3 text-xs text-slate-400" data-test="uplink-pager">
+        <span>共 {{ shown.length }} 台</span>
+        <select :value="limit" class="pager-field" title="一頁顯示幾台" aria-label="一頁顯示幾台" data-test="uplink-page-size" @change="limit = Number($event.target.value); page = 1">
+          <option v-for="n in PAGE_SIZES" :key="n" :value="n">每頁 {{ n }}</option>
+        </select>
+        <button class="btn-quiet" :disabled="page <= 1" title="第一頁" aria-label="第一頁" data-test="uplink-page-first" @click="page = 1">«</button>
+        <button class="btn-quiet" :disabled="page <= 1" data-test="uplink-page-prev" @click="page -= 1">上一頁</button>
+        <input
+          :value="page"
+          type="number" min="1" :max="pages"
+          class="pager-field w-14 text-center tabular-nums"
+          title="輸入頁數後按 Enter" aria-label="跳到第幾頁"
+          data-test="uplink-page-jump"
+          @change="page = Math.min(Math.max(1, Math.round(Number($event.target.value)) || 1), pages); $event.target.value = page"
+          @keyup.enter="$event.target.blur()"
+        />
+        <span class="tabular-nums" data-test="uplink-page">/ {{ pages }}</span>
+        <button class="btn-quiet" :disabled="page >= pages" data-test="uplink-page-next" @click="page += 1">下一頁</button>
+        <button class="btn-quiet" :disabled="page >= pages" title="最後一頁" aria-label="最後一頁" data-test="uplink-page-last" @click="page = pages">»</button>
       </div>
     </template>
   </div>
@@ -489,14 +512,13 @@ const FINDING = {
   not_upstream: '不是上游', unseen_back: '對面沒回報', other_port: '對面埠不同',
   single: '只有一條', member_down: '埠 Down', no_neighbor: '沒看到鄰居',
   no_channel: '沒綁 Port-Channel', unlike_peers: '和同角色不同', no_uplink: '沒有 UPLINK',
-  too_few: '條數不夠',
 }
 // 這個成員被哪些判定點名
 function marksOf(d, m) {
   const found = (d.findings || []).filter((f) => (f.ports || []).includes(m.local))
   // 舊資料沒有帶位置時，照成員本身的狀態補上
   // 條數夠了：多綁、沒在用的成員不是問題
-  const spare = d.working >= (d.required || 2)
+  const spare = workingOf(d) >= (d.required || 2)
   if (!m.up && !spare && !found.some((f) => f.code === 'member_down')) {
     found.push({ code: 'member_down', level: 'watch', text: '成員沒有連上', where: 'local' })
   }
@@ -522,25 +544,40 @@ function rowTone(d, m) {
   return tone === 'bad' ? 'row-bad' : tone === 'warn' ? 'row-warn' : ''
 }
 // 條數本身的問題直接標在條數上
-const COUNT_CODES = ['single', 'no_uplink', 'too_few']
+const COUNT_CODES = ['single', 'no_uplink']
 // 標不到某一格的判定才放在設備那一行
 // （沒綁 Port-Channel 已經標在那一組的格子上）
 const headFindings = (d) => (d.findings || []).filter(
   (f) => !(f.ports || []).length && !COUNT_CODES.includes(f.code) && f.code !== 'no_channel',
 )
 const countFindings = (d) => (d.findings || []).filter((f) => COUNT_CODES.includes(f.code))
+// 在用的不到兩條：條數那一格標起來
+// 真的在用的條數（有連上、也看得到上游）；Port-Channel 多綁、沒在用的不算
+const workingOf = (d) => d.working ?? d.uplink_count
+const tooFew = (d) => d.collected && d.uplink_count > 0 && workingOf(d) < (d.required || 2)
 const countTone = (d) => (
-  d.collected && countFindings(d).length
+  d.collected && (countFindings(d).length || tooFew(d))
     ? (countFindings(d).some((f) => f.level === 'suspect') ? 'spot bad' : 'spot warn')
     : 'text-slate-400'
 )
-const countTitle = (d) => countFindings(d).map((f) => f.text).join('；')
+const countTitle = (d) => [
+  ...countFindings(d).map((f) => f.text),
+  ...(tooFew(d) || workingOf(d) !== d.uplink_count ? [`在用的 ${workingOf(d)} 條，要有 ${d.required || 2} 條`] : []),
+].join('；')
 
 const levelLabel = (key) => LEVELS[key]?.label || ''
 const levelTone = (key) => LEVELS[key]?.badge || ''
+function inTab(d) {
+  if (tab.value === 'todo') return isTodo(d)
+  if (tab.value === 'failed') return isFailed(d)
+  if (tab.value === 'passed') return d.state === 'pass' && !d.ignored
+  if (tab.value === 'skipped') return !!d.ignored
+  return true
+}
 const levels = computed(() => Object.entries(LEVELS).map(([key, l]) => ({
   key, label: l.label, tone: l.tone,
-  count: devices.value.filter((d) => isTodo(d) && d.collected && d.level === key).length,
+  // 數的是現在這一頁（分頁）裡的，和下面列出來的對得上
+  count: devices.value.filter((d) => inTab(d) && d.collected && d.level === key).length,
 })))
 
 const confirmedPairs = computed(() => pairs.value.filter((p) => p.confirmed))
@@ -574,15 +611,20 @@ const shown = computed(() => {
   return devices.value.filter((d) => {
     // 剛按過通過 / 不通過 / 略過的那一台先留在原地：按錯了可以馬上取消
     const kept = recent.value.has(d.device_id)
-    if (tab.value === 'todo' && !isTodo(d) && !kept) return false
-    if (tab.value === 'failed' && !isFailed(d) && !kept) return false
-    // 等級只篩「待確認」，別的分頁不受影響
-    if (tab.value === 'todo' && level.value && !kept && !(d.collected && d.level === level.value)) return false
-    if (tab.value === 'passed' && (d.state !== 'pass' || d.ignored)) return false
-    if (tab.value === 'skipped' && !d.ignored) return false
+    if (!inTab(d) && !kept) return false
+    // 可疑程度：哪一頁都可以篩
+    if (level.value && !kept && !(d.collected && d.level === level.value)) return false
     return !keyword || d.device.toLowerCase().includes(keyword) || d.ip.includes(keyword)
   })
 })
+// 一頁一頁看：幾百台不會一次全畫出來
+const PAGE_SIZES = [20, 50, 100]
+const limit = ref(PAGE_SIZES[0])
+const page = ref(1)
+const pages = computed(() => Math.max(1, Math.ceil(shown.value.length / limit.value)))
+const paged = computed(() => shown.value.slice((page.value - 1) * limit.value, page.value * limit.value))
+watch(pages, (n) => { if (page.value > n) page.value = n })
+watch([tab, level, search], () => { page.value = 1 })
 // 整批通過預設只收「正常」的；使用者自己篩了等級（例如只看「留意」）就照篩出來的
 const passable = computed(() => shown.value.filter(
   (d) => d.confirmable && isTodo(d) && (level.value ? d.level === level.value : d.level === 'ok'),
@@ -625,14 +667,13 @@ function rowsOf(d) {
 
 function labelOf(d) {
   if (d.ignored) return '已略過，不驗收'
-  if (d.state === 'pass' && d.auto) return '通過（系統自動：看不出問題）'
+  if (d.state === 'pass' && d.auto) return '通過（系統自動）'
   if (d.state === 'pass') return `通過（${d.confirmed?.by || ''} ${when(d.confirmed?.at)}）`.replace('（ ）', '')
-  if (d.short) return '不通過'
   if (d.state === 'fail') return `不通過（${d.confirmed?.by || ''} ${when(d.confirmed?.at)}）`.replace('（ ）', '')
   if (d.changes.length) return '內容變了，請重新核對'
   if (!d.collected) return d.reason
   if (!d.uplink_count) return '沒有看到 UPLINK'
-  return '等你核對'
+  return d.reason || '等你核對'
 }
 
 function toneOf(d) {
@@ -789,10 +830,11 @@ async function setPickedSkipped(skipped) {
     if (skipped && !window.confirm(
       `所選 ${targets.length} 台設備的 UPLINK 都略過？略過後算通過，不再提醒。`,
     )) return
-    for (const d of targets) {
-      remember(d.device_id)
-      await api.put(`/dashboard/maintenance/${props.maintenanceId}/device/${d.device_id}/toggle-ignore/uplink`)
-    }
+    targets.forEach((d) => remember(d.device_id))
+    // 一次送出：幾百台也只有一個請求
+    await api.put(`/dashboard/maintenance/${props.maintenanceId}/indicator/uplink/ignore`, {
+      ignored: skipped, units: targets.map((d) => ({ device_id: d.device_id, part: '' })),
+    })
     // 略過後選取先留著：按錯了旁邊的「取消略過」馬上改得回來
     if (!skipped) picked.value = new Set()
     saveError.value = ''

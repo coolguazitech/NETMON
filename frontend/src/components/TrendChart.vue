@@ -8,7 +8,7 @@
       <span class="key text-red-300"><i class="chip bad"></i>不通過</span>
       <span class="key text-slate-500"><i class="chip none"></i>沒有資料</span>
       <button v-if="zoom" class="btn-mini ml-auto" title="回到整段時間" data-test="trend-reset" @click="zoom = null">
-        {{ full(shown[0].at) }} – {{ full(shown[shown.length - 1].at) }}　✕ 還原
+        {{ full(shown[0].at) }} – {{ full(shown[shown.length - 1].at) }}　✕ 取消放大
       </button>
       <div class="seg" :class="{ 'ml-auto': !zoom }" role="group" aria-label="時間範圍" data-test="trend-range">
         <button

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import io
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -27,11 +28,39 @@ from app.services import client_timeline
 router = APIRouter(prefix="/clients", tags=["Clients"])
 
 
+class ColumnFilters:
+    """各欄位自己的篩選條件（清單、匯出、「選取全部符合的」共用）。"""
+
+    def __init__(
+        self,
+        mac: str = Query("", max_length=64, description="MAC 包含"),
+        ip: str = Query("", max_length=64, description="IP 包含"),
+        has_ip: str = Query("", description="yes / no"),
+        switch: str = Query("", max_length=255, description="交換器名稱包含"),
+        interface: str = Query("", max_length=128, description="介面包含"),
+        ping: str = Query("", description="ok / fail / none"),
+        changed: str = Query("", description="any / link / speed / duplex / vlan / acl"),
+        place: str = Query("", description="moved / uncertain / suspect / outside / missing"),
+        talk: str = Query("", description="watched / noted"),
+        skipped_by: str = Query("", description="system / user"),
+        blank: str = Query("", description="any：基準和現在都沒有值的指標"),
+    ) -> None:
+        try:
+            self.values = client_timeline.clean_filters({
+                "mac": mac, "ip": ip, "has_ip": has_ip, "switch": switch,
+                "interface": interface, "ping": ping, "changed": changed, "place": place,
+                "talk": talk, "skipped_by": skipped_by, "blank": blank,
+            })
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.get("/{maintenance_id}")
 async def list_clients(
     maintenance_id: str,
     user: Annotated[dict[str, Any], Depends(get_current_user)],
-    search: str = Query("", description="搜尋 MAC、IP 或說明"),
+    column: Annotated[ColumnFilters, Depends()],
+    search: str = Query("", description="全部欄位一起搜；空白隔開的每個字都要有"),
     status: str = Query(
         "", description="fail / pending / ok / ignored",
     ),
@@ -46,14 +75,35 @@ async def list_clients(
     return await client_timeline.list_clients(
         session, maintenance_id,
         search=search, status=status, page=page, limit=limit, columns=columns,
-        watcher_key=_watcher(user)[0],
+        watcher_key=_watcher(user)[0], filters=column.values,
     )
+
+
+@router.get("/{maintenance_id}/ids")
+async def list_client_ids(
+    maintenance_id: str,
+    user: Annotated[dict[str, Any], Depends(get_current_user)],
+    column: Annotated[ColumnFilters, Depends()],
+    search: str = Query(""),
+    status: str = Query(""),
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, list[int]]:
+    """符合條件的每一個客戶端（不只這一頁）：整批通過、略過時用。"""
+    check_maintenance_access(user, maintenance_id)
+    if status and status not in client_timeline.FILTERS:
+        raise HTTPException(status_code=400, detail="不認得的狀態")
+    return {
+        "client_ids": await client_timeline.matching_ids(
+            session, maintenance_id, search=search, status=status, filters=column.values,
+        ),
+    }
 
 
 @router.get("/{maintenance_id}/export-csv")
 async def export_csv(
     maintenance_id: str,
     user: Annotated[dict[str, Any], Depends(get_current_user)],
+    column: Annotated[ColumnFilters, Depends()],
     search: str = Query(""),
     status: str = Query(""),
     history: bool = Query(False, description="True = 每次快照各一列"),
@@ -65,6 +115,7 @@ async def export_csv(
         raise HTTPException(status_code=400, detail="不認得的狀態")
     table = await client_timeline.export_table(
         session, maintenance_id, search=search, status=status, history=history,
+        filters=column.values,
     )
     output = io.StringIO()
     csv.writer(output).writerows(table)
@@ -103,7 +154,7 @@ class WatchIn(BaseModel):
 
 
 class IgnoreManyIn(BaseModel):
-    client_ids: list[int] = Field(min_length=1, max_length=5000)
+    client_ids: list[int] = Field(min_length=1, max_length=20000)
     ignored: bool
 
 
@@ -158,22 +209,7 @@ async def put_watch(
 
 
 
-def _set_ignored(case: Case, ignored: bool) -> bool:
-    """改一個案件的略過狀態；回傳有沒有真的改到。"""
-    if ignored:
-        if case.status == CaseStatus.IGNORED:
-            return False
-        case.status_before_ignore = case.status.value
-        case.status = CaseStatus.IGNORED
-        return True
-    if case.status != CaseStatus.IGNORED:
-        return False
-    try:
-        case.status = CaseStatus(case.status_before_ignore or "")
-    except ValueError:
-        case.status = CaseStatus.ASSIGNED if case.assignee else CaseStatus.UNASSIGNED
-    case.status_before_ignore = None
-    return True
+_set_ignored = client_timeline.set_ignored
 
 
 @router.put("/{maintenance_id}/ignore")
@@ -207,86 +243,84 @@ async def put_ignore_many(
     return {"changed": changed}
 
 
-class RemoveIn(BaseModel):
-    client_ids: list[int] = Field(min_length=1, max_length=5000)
+class BaselineIn(BaseModel):
+    client_ids: list[int] = Field(min_length=1, max_length=20000)
+    # 哪一張快照（清單回傳的 times 裡的時間）；不給 = 最新的那張
+    at: datetime | None = None
+    # True：不選了，回到系統自己抓的那一版
+    auto: bool = False
 
 
-@router.post("/{maintenance_id}/remove")
-async def remove_many(
+@router.put("/{maintenance_id}/baseline")
+async def put_baseline(
     maintenance_id: str,
-    body: RemoveIn,
+    body: BaselineIn,
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, int]:
-    """從清單移除客戶端，紀錄、備註、關注一起刪掉。
+    """負責人替幾個客戶端選一張快照當基準：之後拿它和現在比。
 
-    還接在清單裡的設備上的，下一輪撈取會被重新發現、當成新的客戶端；
-    不想再看到它請改用「略過」。
-    """
-    from app.services import inventory
-    from app.services.system_log import audit
-
-    check_maintenance_access(user, maintenance_id)
-    from app.services import client_assembly
-
-    # 和背景的客戶端拼裝錯開：它正在替這些客戶端寫紀錄時不能同時刪
-    async with client_assembly.lock_for(maintenance_id):
-        removed = await inventory.remove_clients(session, maintenance_id, body.client_ids)
-        await session.commit()
-    await audit(
-        user, f"從清單移除 {removed} 個客戶端",
-        maintenance_id=maintenance_id, module="clients", level="WARNING",
-    )
-    return {"removed": removed}
-
-
-class AcceptIn(BaseModel):
-    client_ids: list[int] = Field(min_length=1, max_length=5000)
-    accepted: bool
-
-
-@router.put("/{maintenance_id}/accept")
-async def put_accept(
-    maintenance_id: str,
-    body: AcceptIn,
-    user: Annotated[dict[str, Any], Depends(require_write())],
-    session: AsyncSession = Depends(get_async_session),
-) -> dict[str, int]:
-    """負責人把幾個客戶端現在的樣子記成通過（或復原成系統自己的判定）。
-
-    接受的是當下的狀態：之後再變要再確認一次。復原時連略過一起取消。
+    選「最新的那張」就等於「現在這個樣子是對的」。之後可以再改，或回到系統抓的。
     按幾次、幾個人同時按，結果都一樣。
     """
-    from app.services import client_accept
+    from app.services import client_accept, client_assembly
     from app.services.system_log import audit
 
     check_maintenance_access(user, maintenance_id)
     ids = sorted(set(body.client_ids))
-    if body.accepted:
-        changed = await client_accept.accept(session, maintenance_id, ids, user.get("username"))
-        await audit(
-            user, f"把 {changed} 個客戶端現在的狀態記成通過",
-            maintenance_id=maintenance_id, module="clients",
-        )
-        return {"changed": changed}
-    changed = await client_accept.restore(session, maintenance_id, ids)
-    unskipped = 0
-    for start in range(0, len(ids), 500):
-        cases = (
-            await session.execute(
-                select(Case).where(
-                    Case.maintenance_id == maintenance_id,
-                    Case.client_id.in_(ids[start:start + 500]),
-                )
+    # 和背景的客戶端拼裝錯開：它也會寫基準
+    async with client_assembly.lock_for(maintenance_id):
+        if body.auto:
+            changed = await client_accept.restore(session, maintenance_id, ids)
+            await audit(
+                user, f"{changed} 個客戶端的基準改回系統自己抓的",
+                maintenance_id=maintenance_id, module="clients",
             )
-        ).scalars().all()
-        unskipped += sum(_set_ignored(case, False) for case in cases)
-    await session.commit()
+            return {"changed": changed, "skipped": 0}
+        try:
+            changed, skipped = await client_accept.choose(
+                session, maintenance_id, ids, user.get("username"), body.at,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+    when = body.at.strftime("%m/%d %H:%M") + " 的快照" if body.at else "最新的快照"
     await audit(
-        user, f"復原客戶端：取消 {changed} 個人工通過、{unskipped} 個略過",
+        user, f"把 {changed} 個客戶端的基準改成{when}"
+        + (f"（{skipped} 個不在那張快照裡，沒改）" if skipped else ""),
         maintenance_id=maintenance_id, module="clients",
     )
-    return {"changed": changed + unskipped}
+    return {"changed": changed, "skipped": skipped}
+
+
+class LivePingOut(BaseModel):
+    ip: str | None
+    # ok / fail / none（沒有 IP、或 Ping 服務沒回答）
+    ping: str
+
+
+@router.post("/{maintenance_id}/{client_id}/ping")
+async def ping_now(
+    maintenance_id: str,
+    client_id: int,
+    user: Annotated[dict[str, Any], Depends(get_current_user)],
+    session: AsyncSession = Depends(get_async_session),
+) -> LivePingOut:
+    """現在 Ping 這一個客戶端一次（明細裡的即時 Ping 用）。不存、不影響判定。"""
+    from app.core.enums import TenantGroup
+    from app.db.models import MaintenanceMacList
+    from app.services.ping_service import ping_addresses
+
+    check_maintenance_access(user, maintenance_id)
+    client = await session.get(MaintenanceMacList, client_id)
+    if client is None or client.maintenance_id != maintenance_id:
+        raise HTTPException(status_code=404, detail="客戶端不存在")
+    ip = (client.ip_address or "").strip()
+    if not ip:
+        return LivePingOut(ip=None, ping="none")
+    group = client.tenant_group or TenantGroup.F18
+    await session.close()  # 等 Ping 回應時不佔用資料庫連線
+    results = await ping_addresses(group, [ip])
+    return LivePingOut(ip=ip, ping={True: "ok", False: "fail"}.get(results.get(ip), "none"))
 
 
 @router.put("/{maintenance_id}/{client_id}/ignore")
@@ -297,7 +331,7 @@ async def put_ignore(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, bool]:
-    """略過一個 Client：只是排到最後面，照常監控、照常驗收。可以再取消。"""
+    """略過一個 Client：排到最後面，照常監控，不算在驗收裡。可以再取消。"""
     check_maintenance_access(user, maintenance_id)
     case = (
         await session.execute(

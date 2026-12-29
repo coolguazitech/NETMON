@@ -31,7 +31,7 @@
         data-test="replaced"
       >
         <p class="text-xs text-cyan-100/90 mb-2">
-          這些設備 Ping 不通，而且原本接在上面的客戶端已經出現在別台設備（閘道則是原本接它的設備都改接到別台閘道）— 看起來是被換掉了。要移出設備驗收嗎？（真的是故障就不用理會）
+          這些設備 Ping 不通，而且原本接在上面的客戶端已經出現在別台設備（Router 則是原本接它的設備都改接到別台 Router）— 看起來是被換掉了。要移出設備驗收嗎？（真的是故障就不用理會）
         </p>
         <div class="space-y-1.5">
           <div
@@ -69,7 +69,7 @@
             <h2 class="panel-title">客戶端<HelpTip class="ml-2.5" data-test="client-help">以 MAC 為準。Ping 得到：連線狀態、速率、雙工、VLAN、ACL 和第一次 Ping 通時一樣是通過，不一樣是待確認。Ping 不到：以前通過是不通過，從來沒通是待確認。位置只標示，不算。</HelpTip></h2>
             <router-link to="/clients" class="btn-mini">看全部 →</router-link>
           </div>
-          <template v-if="clients.total">
+          <template v-if="clients.total || clients.ignored">
             <div class="flex items-center gap-6">
               <StatusRing
                 :segments="[
@@ -77,7 +77,7 @@
                   { key: 'fail', value: clients.fail, color: RING.bad },
                   { key: 'pending', value: clients.pending || 0, color: RING.warn },
                 ]"
-                :text="clients.pass_rate + '%'"
+                :text="clients.total ? clients.pass_rate + '%' : '—'"
                 :text-color="RING_TEXT[clients.fail ? 'error' : clients.pending ? 'pending' : 'success']"
                 :size="136"
                 label="客戶端通過率"
@@ -85,8 +85,10 @@
               />
               <div class="legend">
                 <span :class="clients.fail ? 'text-red-300' : 'text-slate-500'"><i class="ico bad"></i><b>{{ clients.fail }}</b> 不通過</span>
-                <span v-if="clients.pending" class="text-amber-300" title="Ping 得到但指標和基準不一樣，或從來沒有 Ping 通過：到「客戶端」看過後按通過" data-test="client-pending"><i class="ico warn"></i><b>{{ clients.pending }}</b> 待確認</span>
+                <span v-if="clients.pending" class="text-amber-300" title="從沒有到有（基準沒有值的現在有了、基準時 Ping 不到現在通了）、這次有指標撈取失敗、或位置可疑：到「客戶端」看原因" data-test="client-pending"><i class="ico warn"></i><b>{{ clients.pending }}</b> 待確認</span>
                 <span class="text-emerald-300"><i class="ico ok"></i><b>{{ clients.ok + clients.moved }}</b> 通過<span v-if="clients.moved" class="text-slate-500" title="換了交換器或介面，不影響驗收">（其中 {{ clients.moved }} 個換了位置）</span></span>
+                <span v-if="clients.ignored" class="text-slate-500" title="略過的客戶端：照常監控，不計入通過率" data-test="client-ignored"><i class="ico"></i><b>{{ clients.ignored }}</b> 略過</span>
+                <span v-if="clients.blank" class="text-slate-400" title="通過，但有指標從基準到現在都沒有值（例如一直沒有 ACL）。可能是一直沒撈到：到「客戶端」按「缺指標」看是哪些" data-test="client-blank"><i class="ico"></i><b>{{ clients.blank }}</b> 通過但缺指標</span>
               </div>
               <div class="side">
                 <p class="side-head">通過率走勢</p>
@@ -97,10 +99,10 @@
             <p v-if="clients.outside || clients.uncertain || clients.no_ip" class="mt-3 text-xs text-slate-400" data-test="client-notes">
               <span v-if="clients.outside" class="mr-3" title="只在往上層的介面看得到：它接的設備不在這批設備裡。位置不影響驗收"><b class="tabular-nums">{{ clients.outside }}</b> 個不在這批設備底下</span>
               <span v-if="clients.uncertain" class="mr-3 text-amber-300/90" title="同一個 MAC 同時出現在兩個以上不是 Port-Channel 的介面，通常是有交換器互連沒有綁 Port-Channel"><b class="tabular-nums">{{ clients.uncertain }}</b> 個位置不確定</span>
-              <span v-if="clients.no_ip" title="閘道的 ARP 表裡查不到，沒辦法 Ping，所以算待確認"><b class="tabular-nums">{{ clients.no_ip }}</b> 個沒有 IP</span>
+              <span v-if="clients.no_ip" title="Router 的 ARP 表裡查不到，沒辦法 Ping，所以算待確認"><b class="tabular-nums">{{ clients.no_ip }}</b> 個沒有 IP</span>
             </p>
           </template>
-          <p v-else class="text-sm text-slate-500" data-test="clients-empty">還沒有客戶端資料。撈取設備後，系統會從 MAC 表和閘道的 ARP 表自動找出客戶端。</p>
+          <p v-else class="text-sm text-slate-500" data-test="clients-empty">還沒有客戶端資料。撈取設備後，系統會從 MAC 表和 Router 的 ARP 表自動找出客戶端。</p>
         </section>
 
         <!-- 設備驗收 -->
@@ -197,13 +199,13 @@
             @click="rebaseErrors(null)"
           >全部重新起算</button>
           <button
-            v-if="selected === 'version' && canWrite && versionUnsure.length > 1"
+            v-if="selected === 'version' && canWrite && (details?.tabs?.pending || 0) > 1"
             class="dash-btn bg-slate-900 border border-slate-600 hover:bg-slate-800 text-slate-200"
             title="「待確認」的這幾台都算符合標準（同型號、同版本的一起適用）"
             :disabled="batching"
             data-test="version-match-all"
-            @click="judgeVersions(versionUnsure, 'match')"
-          >待確認的 {{ versionUnsure.length }} 台都算符合</button>
+            @click="matchAllUnsure"
+          >待確認的都算符合</button>
         </div>
 
         <!-- UPLINK：直接在這裡核對，不用另外開視窗 -->
@@ -218,7 +220,7 @@
           @loaded="holdHeight = 0"
         />
         <p v-else-if="!details" class="text-xs text-slate-500">載入中…</p>
-        <p v-else-if="!allItems.length" class="text-sm text-emerald-300" data-test="all-pass">
+        <p v-else-if="!details.tabs.all && !detailSearch" class="text-sm text-emerald-300" data-test="all-pass">
           {{ selectedCheck.total_count ? '全部通過。' : emptyHint(selected) }}
         </p>
         <template v-else>
@@ -232,21 +234,30 @@
               ? 'bg-slate-800 text-slate-50 border-slate-500'
               : 'text-slate-400 border-slate-700 hover:text-slate-200'"
             :data-test="'tab-' + t.key"
-            @click="detailTab = t.key"
+            @click="setTab(t.key)"
           >{{ t.label }} <span class="tabular-nums opacity-70">{{ t.count }}</span></button>
           <input
             v-model="detailSearch"
             type="text"
-            placeholder="搜尋設備"
-            class="ml-auto w-40 px-2.5 py-1 text-xs rounded-lg bg-slate-900/60 border border-slate-600 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/50"
+            :placeholder="hasParts ? '搜尋設備 / IP / 介面 / 原因' : '搜尋設備 / IP / 原因'"
+            class="ml-auto w-56 px-2.5 py-1 text-xs rounded-lg bg-slate-900/60 border border-slate-600 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/50"
+            title="在這個項目的全部細項裡搜（不只這一頁、不只這個頁籤）：頁籤上的數字會跟著變成符合的數量"
             data-test="detail-search"
+            @input="onDetailSearch"
           />
         </div>
-        <div v-if="pickedItems.length" class="picked-bar" data-test="picked-bar">
-          <span>已選 {{ pickedItems.length }} 台</span>
-          <button v-if="pickedItems.some((i) => !i.ignored)" class="btn-quiet" title="這個項目不驗收：算通過，不再提醒" :disabled="batching" data-test="skip-picked" @click="setPickedIgnored(true)">略過所選</button>
-          <button v-if="pickedItems.some((i) => i.ignored)" class="btn-quiet" title="重新列入這個項目的驗收" :disabled="batching" data-test="unskip-picked" @click="setPickedIgnored(false)">取消略過</button>
-          <button class="btn-quiet ml-auto" data-test="clear-picked" @click="picked = new Set()">取消選取</button>
+        <div v-if="pickedCount" class="picked-bar" data-test="picked-bar">
+          <span data-test="picked-count">已選 {{ pickedCount }} 項</span>
+          <!-- 這一頁都勾了、後面還有：一次選到全部符合的，不用一頁一頁勾 -->
+          <button
+            v-if="!pickedAll && pageAllPicked && details.total > rows.length"
+            class="btn-mini"
+            data-test="pick-everything"
+            @click="pickedAll = true"
+          >選取符合條件的全部 {{ details.total }} 項</button>
+          <button v-if="shownTab !== 'skipped' && shownTab !== 'passed'" class="btn-quiet" title="這幾項不驗收：算通過，不再提醒。只略過勾選的那幾項，同一台的其他項照常驗收" :disabled="batching" data-test="skip-picked" @click="setPickedIgnored(true)">略過所選</button>
+          <button v-if="shownTab === 'skipped' || pickedRows.some((i) => i.ignored)" class="btn-quiet" title="重新列入這個項目的驗收" :disabled="batching" data-test="unskip-picked" @click="setPickedIgnored(false)">取消略過</button>
+          <button class="btn-quiet ml-auto" data-test="clear-picked" @click="clearPicked">取消選取</button>
         </div>
         <table class="tbl min-w-full text-xs">
           <thead>
@@ -254,32 +265,34 @@
               <th v-if="showPick" class="py-2 pl-3 pr-0 w-8">
                 <input
                   type="checkbox"
-                  title="選取全部"
-                  :checked="pickable.length > 0 && pickable.every((i) => picked.has(i.device_id))"
+                  title="選取這一頁全部"
+                  :checked="pageAllPicked"
                   data-test="pick-all"
                   @change="pickAll($event.target.checked)"
                 />
               </th>
               <th class="py-2 px-3 w-24">狀態</th>
               <th class="py-2 px-3">設備</th>
+              <th v-if="hasParts" class="py-2 px-3">{{ PART_LABEL[selected] }}</th>
               <th class="py-2 px-3">原因</th>
+              <th v-if="showActions" class="py-2 px-3 w-px"></th>
             </tr>
           </thead>
           <tbody>
-            <tr v-if="!rows.length" class="flat"><td :colspan="showPick ? 4 : 3" class="py-3 px-3 text-slate-500" data-test="tab-empty">這一頁沒有設備。</td></tr>
-            <template v-for="item in rows" :key="item.device + item.reason">
+            <tr v-if="!rows.length" class="flat"><td :colspan="columnCount" class="py-3 px-3 text-slate-500" data-test="tab-empty">沒有符合的項目。</td></tr>
+            <template v-for="item in rows" :key="item.key">
             <tr
               :class="[item.ignored ? 'opacity-50' : '', RAW_ITEM[selected] ? 'cursor-pointer' : 'flat']"
               :title="RAW_ITEM[selected] ? '點一下看這台撈到的資料' : ''"
-              :data-test="'item-' + item.device"
+              :data-test="'item-' + rowName(item)"
               @click="toggleRaw(item)"
             >
               <td v-if="showPick" class="py-2 pl-3 pr-0" @click.stop>
                 <input
                   v-if="item.state !== 'pass'"
                   type="checkbox"
-                  :checked="picked.has(item.device_id)"
-                  :data-test="'pick-' + item.device"
+                  :checked="pickedAll || picked.has(item.key)"
+                  :data-test="'pick-' + rowName(item)"
                   @change="pick(item, $event.target.checked)"
                 />
               </td>
@@ -290,11 +303,12 @@
                 <span v-else class="tag plain warn"><i class="ico warn mr-1"></i>待確認</span>
               </td>
               <td class="py-2 px-3 text-slate-100 whitespace-nowrap">
-                <DeviceName :name="item.device" :max="40" link />
+                <DeviceName :name="item.device" :max="200" link />
                 <span v-if="item.ip && item.ip !== item.device" class="text-slate-500 ml-1">{{ item.ip }}</span>
-                <span v-if="RAW_ITEM[selected]" class="btn-mini ml-2" :data-test="'raw-toggle-' + item.device">資料 {{ openItem === item.device_id ? '▴' : '▾' }}</span>
+                <span v-if="RAW_ITEM[selected]" class="btn-mini ml-2" :data-test="'raw-toggle-' + rowName(item)">資料 {{ openItem === item.key ? '▴' : '▾' }}</span>
               </td>
-              <td class="py-2 px-3 text-slate-300" :data-test="'reason-' + item.device">
+              <td v-if="hasParts" class="py-2 px-3 font-mono whitespace-nowrap" :class="item.ignored || item.state === 'pass' ? 'text-slate-400' : 'text-slate-50'" :data-test="'part-' + rowName(item)">{{ item.part || '—' }}</td>
+              <td class="py-2 px-3 text-slate-300" :data-test="'reason-' + rowName(item)">
                 <span v-if="why(item).lead" class="mr-1 text-[12px] text-slate-500">{{ why(item).lead }}</span>
                 <span
                   v-for="(part, i) in why(item).pieces"
@@ -307,8 +321,8 @@
                 <button
                   v-if="selected === 'error_count' && canWrite && item.state === 'fail'"
                   class="btn-mini ml-2"
-                  title="以這台現在的計數為新基準，之後再增加才算不通過"
-                  :data-test="'rebase-' + item.device"
+                  title="以這台現在的計數為新基準（整台的介面一起），之後再增加才算不通過"
+                  :data-test="'rebase-' + rowName(item)"
                   @click.stop="rebaseErrors([item.device_id])"
                 >重新起算</button>
                 <template v-if="selected === 'version' && canWrite && !item.ignored && isVersionVerdict(item)">
@@ -338,13 +352,31 @@
                   v-if="item.ai"
                   :kind="item.ai === 'AI 判定' ? 'judged' : 'parsed'"
                   class="ml-1"
-                  :data-test="'item-ai-' + item.device"
+                  :data-test="'item-ai-' + rowName(item)"
                 />
               </td>
+              <!-- 這一項自己的略過開關和關注：都是按一下開、再按一下關 -->
+              <td v-if="showActions" class="py-2 px-3 whitespace-nowrap text-right" @click.stop>
+                <button
+                  v-if="item.ignored || item.state !== 'pass'"
+                  class="btn-mini" :class="item.ignored ? '!text-cyan-200 !border-cyan-500/50' : ''"
+                  :disabled="batching" :aria-pressed="item.ignored"
+                  :title="item.ignored ? '已略過：這一項不驗收、算通過。點一下取消略過' : '略過：這一項不驗收、算通過，不再提醒。同一台的其他項照常驗收'"
+                  :data-test="'skip-toggle-' + rowName(item)"
+                  @click="setIgnoredFor([item], !item.ignored)"
+                >{{ item.ignored ? '取消略過' : '略過' }}</button>
+                <button
+                  class="ml-1 px-2 py-1 text-xs rounded-lg bg-slate-700/60 hover:bg-slate-600/70 disabled:opacity-50" :class="item.tracked ? 'text-amber-300' : 'text-slate-300'" :disabled="batching"
+                  :title="item.tracked ? '關注中，固定在最上面；點一下取消' : '關注：固定在最上面'"
+                  :aria-label="item.tracked ? '取消關注' : '關注'" :aria-pressed="item.tracked"
+                  :data-test="'track-' + rowName(item)"
+                  @click="setTracked(item, !item.tracked)"
+                >{{ item.tracked ? '★' : '☆' }}</button>
+              </td>
             </tr>
-            <!-- 展開：這台設備這個項目撈到的原始資料 -->
-            <tr v-if="openItem === item.device_id && RAW_ITEM[selected]" class="flat" :data-test="'raw-' + item.device">
-              <td :colspan="showPick ? 4 : 3" class="px-3 py-2 bg-slate-900/50">
+            <!-- 展開：這台設備這個項目撈到的原始資料（有細項的只列那一個） -->
+            <tr v-if="openItem === item.key && RAW_ITEM[selected]" class="flat" :data-test="'raw-' + rowName(item)">
+              <td :colspan="columnCount" class="px-3 py-2 bg-slate-900/50">
                 <p v-if="!raw" class="text-slate-500">載入中…</p>
                 <p v-else-if="raw.error" class="text-red-300">{{ raw.error }}</p>
                 <template v-else>
@@ -370,6 +402,26 @@
             </template>
           </tbody>
         </table>
+        <div v-if="details.total > 0" class="flex items-center justify-end gap-2 mt-3 pr-20 text-xs text-slate-400" data-test="detail-pager">
+          <span>共 {{ details.total }} 項</span>
+          <select :value="detailLimit" class="pager-field" title="一頁顯示幾項" aria-label="一頁顯示幾項" data-test="detail-page-size" @change="resizeDetails($event.target.value)">
+            <option v-for="n in PAGE_SIZES" :key="n" :value="n">每頁 {{ n }}</option>
+          </select>
+          <button class="btn-quiet" :disabled="details.page <= 1" title="第一頁" aria-label="第一頁" data-test="detail-page-first" @click="goDetails(1)">«</button>
+          <button class="btn-quiet" :disabled="details.page <= 1" data-test="detail-page-prev" @click="goDetails(details.page - 1)">上一頁</button>
+          <input
+            :value="details.page"
+            type="number" min="1" :max="detailPages"
+            class="pager-field w-14 text-center tabular-nums"
+            title="輸入頁數後按 Enter" aria-label="跳到第幾頁"
+            data-test="detail-page-jump"
+            @change="goDetails(Math.round(Number($event.target.value)) || 1)"
+            @keyup.enter="$event.target.blur()"
+          />
+          <span>/ {{ detailPages }}</span>
+          <button class="btn-quiet" :disabled="details.page >= detailPages" data-test="detail-page-next" @click="goDetails(details.page + 1)">下一頁</button>
+          <button class="btn-quiet" :disabled="details.page >= detailPages" title="最後一頁" aria-label="最後一頁" data-test="detail-page-last" @click="goDetails(detailPages)">»</button>
+        </div>
         </template>
       </section>
     </template>
@@ -517,12 +569,19 @@ async function fetchDetails() {
   // 中途換了項目或換了專案：這個回應不要了
   const current = () => key === selected.value && id === maintenanceId.value
   try {
+    const asked = { tab: detailTab.value, q: detailSearch.value.trim(), page: detailPage.value, limit: detailLimit.value }
     const { data } = await api.get(
-      `/dashboard/maintenance/${id}/indicator/${key}/details`,
+      `/dashboard/maintenance/${id}/indicator/${key}/details`, { params: asked },
     )
-    if (current()) {
-      details.value = data.failures ? data : null
-      if (details.value) seenDetails.set(`${id}/${key}`, details.value)
+    // 中途又換了分頁、搜尋字或頁數：這個回應不要了
+    const same = asked.tab === detailTab.value && asked.q === detailSearch.value.trim()
+      && asked.page === detailPage.value && asked.limit === detailLimit.value
+    if (current() && same) {
+      details.value = data.items && data.tabs ? data : null
+      if (details.value) {
+        detailPage.value = data.page
+        if (!asked.q && asked.page === 1) seenDetails.set(`${id}/${key}`, details.value)
+      }
       // UPLINK 的內容是它自己載的：等它載完才放開高度
       if (key !== 'uplink') holdHeight.value = 0
     }
@@ -564,6 +623,7 @@ async function fetchSummary() {
       openItem.value = null
       uplinkShow.value = route.query.show ? { tab: route.query.show } : null
       detailTab.value = route.query.show || ''
+      detailPage.value = 1
       router?.replace?.({ query: {} })
       // 明細那一塊要等選好項目才畫出來
       nextTick(() => detailsPanel.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }))
@@ -602,18 +662,21 @@ function formatWhen(value) {
 async function toggleRaw(item) {
   const apiName = RAW_ITEM[selected.value]
   if (!apiName) return
-  if (openItem.value === item.device_id) {
+  if (openItem.value === item.key) {
     openItem.value = null
     return
   }
-  openItem.value = item.device_id
+  openItem.value = item.key
   raw.value = null
   const check = selected.value
   try {
     const { data } = await api.get(`/inventory/${maintenanceId.value}/devices/${item.device_id}/data`)
-    if (openItem.value !== item.device_id || selected.value !== check) return
+    if (openItem.value !== item.key || selected.value !== check) return
     const entry = data.data?.[apiName] || {}
-    const rows = entry.rows || []
+    // 這一列是某個介面（某顆電源）：只列它自己的資料
+    const mine = (entry.rows || []).filter((r) => item.part
+      && [r.interface_name, r.ps_id, r.fan_id].some((v) => v != null && String(v) === item.part))
+    const rows = mine.length ? mine : entry.rows || []
     raw.value = {
       collected_at: entry.collected_at || null,
       failure: entry.error || '',
@@ -631,7 +694,9 @@ watch(() => route?.query?.check, (key) => {
   open(key)
   uplinkShow.value = route.query.show ? { tab: route.query.show } : null
   detailTab.value = route.query.show || ''
+  detailPage.value = 1
   router?.replace?.({ query: {} })
+  fetchDetails()
 })
 
 function select(key) {
@@ -644,6 +709,9 @@ function select(key) {
   openItem.value = null
   uplinkShow.value = null
   detailTab.value = ''
+  detailSearch.value = ''
+  detailPage.value = 1
+  clearPicked()
   fetchDetails()
 }
 
@@ -689,9 +757,20 @@ function why(item) {
 
 // 版本這一項裡，原因是「和標準比對的結果」的列（不是沒撈到資料的）
 const isVersionVerdict = (item) => /標準 /.test(item.reason || item.detail || '')
-const versionUnsure = computed(() => (details.value?.failures || []).filter(
-  (item) => !item.ignored && (item.reason || '').startsWith('待確認'),
-))
+
+/** 「待確認」的版本都算符合：畫面上只有一頁，先把全部的待確認拿回來。 */
+async function matchAllUnsure() {
+  try {
+    const { data } = await api.get(
+      `/dashboard/maintenance/${maintenanceId.value}/indicator/version/details`,
+      { params: { tab: 'pending', limit: 2000 } },
+    )
+    const unsure = (data.items || []).filter((item) => (item.reason || '').startsWith('待確認'))
+    if (unsure.length) await judgeVersions(unsure, 'match')
+  } catch (e) {
+    actionError.value = e.response?.data?.detail || '沒有存成功'
+  }
+}
 
 /** 人工判定版本：同型號、同版本的設備一起適用，所以一題只送一次也可以，逐台送最單純。 */
 async function judgeVersions(items, verdict) {
@@ -714,88 +793,107 @@ async function judgeVersions(items, verdict) {
 }
 
 
-const picked = ref(new Set())
-const pickedItems = computed(
-  () => (details.value?.failures || []).filter((item) => picked.value.has(item.device_id)),
-)
-// 明細的分頁：不通過 / 待確認 / 已通過 / 已略過 / 全部
-const detailTab = ref('')
-const allItems = computed(() => [...(details.value?.failures || []), ...(details.value?.passed || [])])
-const inTab = {
-  pending: (i) => !i.ignored && i.state !== 'fail' && i.state !== 'pass',
-  fail: (i) => !i.ignored && i.state === 'fail',
-  passed: (i) => i.state === 'pass',
-  skipped: (i) => !!i.ignored,
-  all: () => true,
-}
-const detailTabs = computed(() => {
-  const count = (key) => allItems.value.filter(inTab[key]).length
-  return [
-    { key: 'pending', label: '待確認', count: count('pending') },
-    // 沒有的時候不佔位置；正在看那一頁時留著
-    ...(count('fail') || detailTab.value === 'fail' ? [{ key: 'fail', label: '不通過', count: count('fail') }] : []),
-    { key: 'passed', label: '已通過', count: count('passed') },
-    ...(count('skipped') || detailTab.value === 'skipped' ? [{ key: 'skipped', label: '已略過', count: count('skipped') }] : []),
-    { key: 'all', label: '全部', count: allItems.value.length },
-  ]
-})
-// 沒有特別選：先看不通過，沒有就看待確認，都沒有才是已通過
-const shownTab = computed(() => {
-  const has = (key) => detailTabs.value.some((t) => t.key === key && t.count)
-  if (detailTab.value && detailTabs.value.some((t) => t.key === detailTab.value)) return detailTab.value
-  return has('fail') ? 'fail' : has('pending') ? 'pending' : 'passed'
-})
-// 每個項目的明細都能搜設備（名稱或 IP），和 UPLINK 那一頁一樣
+// ── 明細：一列一個驗收單位，伺服器分頁 ──
+// 有細項的項目：一個介面（一顆零件）一列
+const PART_LABEL = { transceiver: '介面', error_count: '介面', power: '電源', fan: '風扇' }
+const hasParts = computed(() => !!PART_LABEL[selected.value])
+const PAGE_SIZES = [50, 100, 200]
+const detailTab = ref('')       // 空的 = 讓伺服器挑（先不通過，再待確認）
 const detailSearch = ref('')
-const rows = computed(() => {
-  const term = detailSearch.value.trim().toLowerCase()
-  return allItems.value.filter(inTab[shownTab.value]).filter((item) => !term
-    || [item.device, item.ip].some((text) => (text || '').toLowerCase().includes(term)))
+const detailPage = ref(1)
+const detailLimit = ref(PAGE_SIZES[0])
+const rows = computed(() => details.value?.items || [])
+const shownTab = computed(() => details.value?.tab || '')
+const detailPages = computed(() => Math.max(1, Math.ceil((details.value?.total || 0) / detailLimit.value)))
+const TAB_LABEL = { fail: '不通過', pending: '待確認', passed: '已通過', skipped: '已略過', all: '全部' }
+const detailTabs = computed(() => {
+  const counts = details.value?.tabs || {}
+  return ['pending', 'fail', 'passed', 'skipped', 'all']
+    // 沒有的時候不佔位置；正在看那一頁時留著
+    .filter((key) => !['fail', 'skipped'].includes(key) || counts[key] || shownTab.value === key)
+    .map((key) => ({ key, label: TAB_LABEL[key], count: counts[key] || 0 }))
 })
+// 同一台設備有好幾列：用「設備 細項」認每一列
+const rowName = (item) => (item.part ? `${item.device} ${item.part}` : item.device)
+const showActions = computed(() => canWrite.value && rows.value.length > 0)
+const columnCount = computed(() => 3 + (showPick.value ? 1 : 0) + (hasParts.value ? 1 : 0) + (showActions.value ? 1 : 0))
+
+function setTab(key) {
+  detailTab.value = key
+  detailPage.value = 1
+  openItem.value = null
+  clearPicked()
+  fetchDetails()
+}
+function goDetails(n) {
+  detailPage.value = Math.min(Math.max(1, n), detailPages.value)
+  openItem.value = null
+  fetchDetails()
+}
+function resizeDetails(value) {
+  detailLimit.value = PAGE_SIZES.includes(Number(value)) ? Number(value) : PAGE_SIZES[0]
+  goDetails(1)
+}
+let searchTimer = null
+function onDetailSearch() {
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    detailPage.value = 1
+    clearPicked()
+    fetchDetails()
+  }, 300)
+}
+
+// 勾選：跨頁留著；pickedAll = 符合目前分頁和搜尋的全部（不只畫面上這一頁）
+const picked = ref(new Map())
+const pickedAll = ref(false)
+const pickedCount = computed(() => (pickedAll.value ? details.value?.total || 0 : picked.value.size))
+const pickedRows = computed(() => rows.value.filter((i) => pickedAll.value || picked.value.has(i.key)))
 // 略過只對沒通過的有意義
 const pickable = computed(() => rows.value.filter((i) => i.state !== 'pass'))
 // 這一頁沒有可以略過的（例如都是通過的）：整欄勾選框不出現
 const showPick = computed(() => canWrite.value && pickable.value.length > 0)
+const pageAllPicked = computed(() => pickable.value.length > 0
+  && pickable.value.every((i) => pickedAll.value || picked.value.has(i.key)))
+function clearPicked() {
+  picked.value = new Map()
+  pickedAll.value = false
+}
 function pick(item, on) {
-  const next = new Set(picked.value)
-  if (on) next.add(item.device_id)
-  else next.delete(item.device_id)
+  const next = new Map(pickedAll.value ? pickable.value.map((i) => [i.key, i]) : picked.value)
+  pickedAll.value = false
+  if (on) next.set(item.key, item)
+  else next.delete(item.key)
   picked.value = next
 }
 function pickAll(on) {
-  picked.value = new Set(on ? pickable.value.map((item) => item.device_id) : [])
-}
-watch([selected, maintenanceId, detailTab], () => { picked.value = new Set() })
-watch([selected, maintenanceId], () => { detailSearch.value = '' })
-
-/** 勾選的設備一起略過 / 取消略過：只問一次。 */
-async function setPickedIgnored(ignored) {
-  if (batching.value) return
-  batching.value = true  // 先擋住：連點兩下會送兩輪，第二輪把剛改的又切回來
-  const key = selected.value
-  // 留在這一頁：這一頁清空了也不自動跳走，選取才留得住
-  const keep = new Set(picked.value)
-  if (!detailTab.value) {
-    detailTab.value = shownTab.value
-    await nextTick()
+  const next = new Map(pickedAll.value ? [] : picked.value)
+  pickedAll.value = false
+  for (const item of pickable.value) {
+    if (on) next.set(item.key, item)
+    else next.delete(item.key)
   }
+  picked.value = next
+}
+watch(maintenanceId, clearPicked)
+
+/** 勾選的項目一起略過 / 取消略過：只問一次、只送一次。 */
+async function setPickedIgnored(ignored) {
+  if (batching.value || !pickedCount.value) return
+  const key = selected.value
+  const title = selectedCheck.value?.title || ''
+  if (ignored && !window.confirm(
+    `所選 ${pickedCount.value} 項的「${title}」都略過？略過後算通過，不再提醒。`,
+  )) return
+  batching.value = true  // 先擋住：連點兩下會送兩輪
+  // 留在這一頁：這一頁清空了也不自動跳走
+  if (!detailTab.value) detailTab.value = shownTab.value
   try {
-    picked.value = keep
-    // 用最新的清單：別人剛改過的那幾台不要被這次切回去
-    await fetchDetails()
-    const items = pickedItems.value.filter((item) => !!item.ignored !== ignored)
-    if (!items.length) return
-    const title = selectedCheck.value?.title || ''
-    if (ignored && !window.confirm(
-      `所選 ${items.length} 台設備的「${title}」都略過？略過後算通過，不再提醒。`,
-    )) return
-    for (const item of items) {
-      await api.put(
-        `/dashboard/maintenance/${maintenanceId.value}/device/${item.device_id}/toggle-ignore/${key}`,
-      )
-    }
+    await api.put(`/dashboard/maintenance/${maintenanceId.value}/indicator/${key}/ignore`, pickedAll.value
+      ? { ignored, tab: shownTab.value, q: detailSearch.value.trim() }
+      : { ignored, units: [...picked.value.values()].map((i) => ({ device_id: i.device_id, part: i.part || '' })) })
     // 略過後選取先留著：按錯了旁邊的「取消略過」馬上改得回來
-    if (!ignored) picked.value = new Set()
+    if (!ignored || pickedAll.value) clearPicked()
     actionError.value = ''
   } catch (e) {
     actionError.value = e.response?.data?.detail || '無法變更'
@@ -803,6 +901,47 @@ async function setPickedIgnored(ignored) {
     batching.value = false
   }
   await fetchSummary()
+}
+
+const unitRefs = (items) => items.map((i) => ({ device_id: i.device_id, part: i.part || '' }))
+
+/** 一個（或幾個）細項自己略過 / 取消略過：不問，按錯了同一顆就能取消。 */
+async function setIgnoredFor(items, ignored) {
+  if (batching.value) return
+  batching.value = true
+  if (!detailTab.value) detailTab.value = shownTab.value
+  try {
+    await api.put(
+      `/dashboard/maintenance/${maintenanceId.value}/indicator/${selected.value}/ignore`,
+      { ignored, units: unitRefs(items) },
+    )
+    actionError.value = ''
+    await fetchDetails()
+  } catch (e) {
+    actionError.value = e.response?.data?.detail || '無法變更'
+  } finally {
+    batching.value = false
+  }
+  await fetchSummary()
+}
+
+/** 關注：固定在最上面，不影響判定。 */
+async function setTracked(item, tracked) {
+  if (batching.value) return
+  batching.value = true
+  if (!detailTab.value) detailTab.value = shownTab.value
+  try {
+    await api.put(
+      `/dashboard/maintenance/${maintenanceId.value}/indicator/${selected.value}/track`,
+      { tracked, units: unitRefs([item]) },
+    )
+    actionError.value = ''
+    await fetchDetails()
+  } catch (e) {
+    actionError.value = e.response?.data?.detail || '無法變更'
+  } finally {
+    batching.value = false
+  }
 }
 
 function closeDialogs() {
@@ -888,6 +1027,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   alive = false
+  clearTimeout(searchTimer)
   clearInterval(pollTimer)
   document.removeEventListener('click', closeExportMenu)
 })

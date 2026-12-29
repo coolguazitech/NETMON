@@ -140,7 +140,7 @@ LIST_CHANGED_KEY = "list_changed_at"
 
 
 async def mark_list_changed(session: AsyncSession, maintenance_id: str) -> None:
-    """設備清單動過（加入、移除、改閘道）：記下時間，不馬上重撈（呼叫的人負責 commit）。
+    """設備清單動過（加入、移除、改 Router）：記下時間，不馬上重撈（呼叫的人負責 commit）。
 
     連續調整清單時每改一次就全部重撈，會把設備、API 和 AI 打爆；
     改成提醒使用者，調整完再自己按一次，或等下一次自動撈取。

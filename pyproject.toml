@@ -1,6 +1,6 @@
 [project]
 name = "network-dashboard"
-version = "0.2.3"
+version = "0.2.4"
 description = "Network Device Indicator Dashboard for Maintenance"
 requires-python = ">=3.9"
 dependencies = [
@@ -21,6 +21,7 @@ dependencies = [
     "bcrypt>=4.1.0",
     "PyJWT>=2.8.0",
     "pysnmp-lextudio>=6.1.0",
+    "netmiko>=4.6.0",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +30,7 @@ dev = [
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=4.1.0",
     "aiosqlite>=0.19.0",
+    "asyncssh>=2.14.0",  # 測試用的假交換器（SSH 伺服器）
     "black>=24.1.0",
     "isort>=5.13.0",
     "flake8>=7.0.0",

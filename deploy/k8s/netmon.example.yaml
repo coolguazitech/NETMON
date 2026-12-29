@@ -14,7 +14,7 @@
 #   1. app 只能跑 1 份、用 Recreate 更新。排程（Ping、定時撈取）在 app 的行程裡，
 #      跑兩份就會每件事做兩次；滾動更新時新舊兩份會同時存在，也是一樣的問題。
 #   2. 資料庫結構升級在 app 啟動時自動執行，所以 startupProbe 要給足時間。
-#   3. app 的 Pod 要連得到：設備的 UDP 161（SNMP）、設備 API、Ping 服務、AI 服務。
+#   3. app 的 Pod 要連得到：設備的 UDP 161（SNMP）和 TCP 22（SSH）、Ping 服務、AI 服務。
 #      有 NetworkPolicy 或防火牆的話這四個方向都要開。
 # =============================================================================
 apiVersion: v1
@@ -35,10 +35,9 @@ data:
 
   SNMP_MOCK: "false"
 
-  # 設備 API：只用在版本、ACL、光模組。TIMEOUT 設得比它自己等設備的上限略長。
-  FETCHER_SOURCE__FAPI__BASE_URL: "http://<設備 API 位址>"
-  FETCHER_SOURCE__FAPI__TIMEOUT: "<秒>"
-  COLLECTION_API_CONCURRENCY: "10"
+  # SSH 登入設備：版本、ACL、光模組由系統自己登入設備下指令（帳密在 Secret）。
+  # 同時最多登入幾台設備；資源用量見部署文件 3.7
+  SSH__MAX_SESSIONS: "50"
 
   # Ping 服務：每個區域一行
   NMSPING__BASE_URLS__<區域代碼>: "http://<ping 服務位址>"
@@ -62,7 +61,9 @@ stringData:
   DB_ROOT_PASSWORD: "<強密碼>"
   JWT_SECRET: "<至少 32 字元的隨機字串：openssl rand -hex 32>"
   SNMP_COMMUNITIES: "<community，多組用逗號分隔>"
-  FETCHER_SOURCE__FAPI__TOKEN: "<token>"
+  # 平常 SSH 登入設備的帳密（TACACS 帳號也一樣）：版本、ACL、光模組靠它撈
+  SSH__USERNAME: "<唯讀帳號>"
+  SSH__PASSWORD: "<密碼>"
   NMSPING__TOKEN: "<token>"
   AI__API_KEY: "<金鑰；不需要就留空字串>"
 ---
@@ -200,7 +201,7 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 3
           resources:
-            requests: { cpu: 500m, memory: 512Mi }
+            requests: { cpu: 1, memory: 1Gi }
             limits: { memory: 2Gi }
           securityContext:
             allowPrivilegeEscalation: false

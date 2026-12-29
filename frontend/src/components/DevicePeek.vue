@@ -73,7 +73,7 @@ const basics = computed(() => {
     { label: '廠牌', value: d.vendor || '—' },
     { label: '序號', value: d.serial_number || '—', mono: true },
     { label: '連線', value: status.value.label, tone: tone(status.value.tone) },
-    { label: '閘道', value: d.is_gateway ? '是' : '否' },
+    { label: 'Router', value: d.is_gateway ? '是' : '否' },
     { label: '驗收', value: d.in_acceptance === false ? '不列入' : '列入' },
     { label: '資料更新', value: formatTime(s.last_collected_at) || '—' },
   ]

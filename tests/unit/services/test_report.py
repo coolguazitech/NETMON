@@ -40,7 +40,7 @@ async def client(
 
 
 async def a_maintenance(s) -> dict[str, str]:
-    """兩台列入（一台風扇壞、一台風扇壞但被略過）、一台不列入；七個客戶端。"""
+    """兩台列入（一台風扇壞、一台風扇壞但被略過）、一台不列入；八個客戶端。"""
     s.add(MaintenanceConfig(
         maintenance_id=MID, name="<b>年度專案</b>", tenant_group=TenantGroup.F18,
     ))
@@ -61,6 +61,8 @@ async def a_maintenance(s) -> dict[str, str]:
         "fail": await client(s, 6, {"_ever_ok": True}, ping=False),
         # 從來沒通過，而且被略過
         "never": await client(s, 7, {}, CaseStatus.IGNORED, ping=False),
+        # 這次 ACL 沒撈到：沒得比，待確認
+        "unread": await client(s, 8, {"_not_collected": ["acl"], "_ever_ok": True}),
     }
     await s.commit()
     return macs
@@ -140,31 +142,35 @@ async def test_clients_are_part_of_the_report_but_only_the_ones_to_look_at(db):
     failing = section(html, "clients-fail")
     pending = section(html, "clients-pending")
     ignored = section(html, "clients-ignored")
-    # 不通過只有「以前 Ping 得到、現在不通」的
-    assert macs["fail"] in failing and "不通過 1" in failing
-    assert not any(macs[k] in failing for k in ("changed", "never", "unseen", "ignored"))
-    # 指標變了的、從來沒通過的：待確認。略過的照常驗收，也列在這裡
-    assert macs["changed"] in pending and macs["never"] in pending and "待確認 2" in pending
-    assert macs["fail"] not in pending
+    # 不通過：以前 Ping 得到現在不通的、指標和基準不一樣的
+    assert macs["fail"] in failing and macs["changed"] in failing and "不通過 2" in failing
+    assert not any(macs[k] in failing for k in ("unread", "never", "unseen", "ignored"))
+    # 沒得比的：待確認。略過的不算在驗收裡，只列在「已略過」
+    assert macs["unread"] in pending and macs["never"] not in pending and "待確認 1" in pending
+    assert macs["fail"] not in pending and macs["changed"] not in pending
     assert macs["never"] in ignored and macs["ignored"] in ignored and "已略過 2" in ignored
     # 這次沒看到 / 消失只標出來：Ping 得到就是通過，不列在要看的裡面
     assert macs["unseen"] not in html
     assert macs["ignored"] not in failing and macs["ignored"] not in pending
     assert macs["ok"] not in html and macs["moved"] not in html
-    assert "客戶端 7 個：通過 4（其中換位置 1）、不通過 1、待確認 2" in section(html, "summary")
+    assert (
+        "客戶端 6 個：通過 3（其中換位置 1）、不通過 2、待確認 1；另外略過 2 個不計"
+        in section(html, "summary")
+    )
 
 
-async def test_the_report_lists_every_pending_client_skipped_or_not(db):
+async def test_the_report_keeps_skipped_clients_out_of_the_verdict_lists(db):
     async with db() as s:
         macs = await a_maintenance(s)
         data = await report_service.build(s, MID)
 
-    assert [r["mac_address"] for r in data["clients_fail"]] == [macs["fail"]]
-    assert {r["mac_address"] for r in data["clients_pending"]} == {macs["changed"], macs["never"]}
+    assert {r["mac_address"] for r in data["clients_fail"]} == {macs["fail"], macs["changed"]}
+    assert {r["mac_address"] for r in data["clients_pending"]} == {macs["unread"]}
     assert all(r["verdict"] == "pending" for r in data["clients_pending"])
     assert {r["mac_address"] for r in data["clients_ignored"]} == {macs["never"], macs["ignored"]}
     clients = data["report"]["clients"]
-    assert (clients["fail"], clients["pending"], clients["ok"], clients["moved"]) == (1, 2, 3, 1)
+    assert (clients["fail"], clients["pending"], clients["ok"], clients["moved"]) == (2, 1, 2, 1)
+    assert (clients["total"], clients["ignored"]) == (6, 2)
 
 
 async def test_the_device_list_shows_who_was_accepted_and_who_was_left_out(db):
@@ -173,7 +179,7 @@ async def test_the_device_list_shows_who_was_accepted_and_who_was_left_out(db):
         html = await report_service.html_report(s, MID)
 
     accepted = section(html, "devices")
-    assert all(name in accepted for name in ("sw-bad", "sw-skipped", "sw-good（閘道）"))
+    assert all(name in accepted for name in ("sw-bad", "sw-skipped", "sw-good（Router）"))
     assert "sw-old" not in accepted and "sw-old" in section(html, "devices-excluded")
     row = accepted[accepted.index("sw-skipped"):accepted.index("</tr>", accepted.index("sw-skipped"))]
     assert ">略過<" in row

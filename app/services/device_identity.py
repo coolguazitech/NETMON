@@ -214,7 +214,11 @@ async def apply_observation(
         _fill_details(identity, observed, seen_at)
         # 針對舊機身硬體按的「略過」不沿用到新機身（例如舊的那台本來就壞一顆風扇）；
         # UPLINK 的略過看的是位置不是機身，留著。
-        kept = [c for c in (device.ignored_checks or []) if c not in _HARDWARE_CHECKS]
+        # 細項的略過寫成「項目:細項」、關注前面多「track@」，一樣跟著舊的那一台走
+        kept = [
+            c for c in (device.ignored_checks or [])
+            if str(c).split("@", 1)[-1].split(":", 1)[0] not in _HARDWARE_CHECKS
+        ]
         if kept != (device.ignored_checks or []):
             device.ignored_checks = kept or None
 

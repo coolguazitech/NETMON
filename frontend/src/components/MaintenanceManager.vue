@@ -43,7 +43,7 @@
         <p v-else-if="idProblem" class="mt-2 text-xs text-amber-300" data-test="new-id-problem">{{ idProblem }}</p>
         <p v-else class="mt-2 text-xs text-slate-500">ID 只能用英文、數字和 - _ .，建立後不能改。</p>
         <p v-if="created" class="mt-2 text-xs text-emerald-300" data-test="created-hint">
-          已建立並選取「{{ created }}」。下一步：到「設備」頁加入設備 IP，並做第一次快照（維修前的基準）；之後系統才會自動撈取。
+          已建立並選取「{{ created }}」。下一步：到「設備」頁加入設備 IP，並做第一次快照（之後拿來比的基準）；之後系統才會自動撈取。
         </p>
       </div>
 

@@ -60,6 +60,7 @@ let server
 function wire() {
   api.get.mockImplementation(async (url) => {
     if (url === `/clients/${MID}`) return { data: structuredClone(server.listing) }
+    if (url === `/clients/${MID}/ids`) return { data: { client_ids: structuredClone(server.ids || []) } }
     if (url === `/clients/${MID}/3`) return { data: structuredClone(server.detail) }
     if (url.endsWith('/notes')) return { data: { notes: structuredClone(server.notes) } }
     throw new Error(`unexpected GET ${url}`)
@@ -134,20 +135,21 @@ describe('client snapshots', () => {
     )
   })
 
-  it('says in words how ping went from the first snapshot to now', async () => {
+  it('shows the last few ping lights oldest to newest, ending with the result now', async () => {
     const wrapper = await mountPage()
-    expect(wrapper.find('[data-test="ping-AA:00:00:00:00:01"]').text().replace(/\s+/g, ' ')).toBe('通 → 不通')
+    const ping = wrapper.find('[data-test="ping-AA:00:00:00:00:01"]')
+    expect(ping.text()).toBe('不通')
+    const lights = (el) => el.findAll('.dot').map((d) => d.classes().find((c) => ['ok', 'fail', 'none', 'absent'].includes(c)))
+    // 一眼看得出變化：最後一顆是現在
+    expect(lights(ping).length).toBeGreaterThan(1)
+    expect(lights(ping).at(-1)).toBe('fail')
+    expect(ping.attributes('title')).toBe('第一次有結果：通 → 現在：不通')
     // 最後一次快照之後 Ping 又變了：以目前的結果為準，不和狀態欄打架
     server.listing.items[0].pings = ['ok', 'ok', 'ok']
     const again = await mountPage()
-    expect(again.find('[data-test="ping-AA:00:00:00:00:01"]').text().replace(/\s+/g, ' ')).toBe('通 → 不通')
-  })
-
-  it('shows one ping light per snapshot', async () => {
-    const wrapper = await mountPage()
-    const dots = wrapper.find('[data-test="row-AA:00:00:00:00:01"]').findAll('.strip .dot')
-    expect(dots.every((d) => d.classes().includes('ping-light'))).toBe(true)
-    expect(dots.map((d) => d.classes().find((c) => ['ok', 'fail', 'none'].includes(c)))).toEqual(['ok', 'ok', 'fail'])
+    expect(again.find('[data-test="ping-AA:00:00:00:00:01"]').text()).toBe('不通')
+    expect(lights(again.find('[data-test="ping-AA:00:00:00:00:01"]'))).toEqual(['ok', 'ok', 'fail'])
+    expect(wrapper.find('[data-test="row-AA:00:00:00:00:01"]').find('.strip').exists()).toBe(false)
   })
 
   it('filters by status through the server', async () => {
@@ -190,8 +192,8 @@ describe('client snapshots', () => {
     server.listing.counts.ignored = 1
     const skipped = await mountPage()
     expect(skipped.find('[data-test="filter-ignored"]').text().replace(/\s+/g, ' ')).toBe('略過 1')
-    // 略過的照常算在全部裡，不另外加
-    expect(skipped.find('[data-test="filter-all"]').text()).toContain('4')
+    // 略過的自己一類，不在通過 / 不通過裡；「全部」把它加進來
+    expect(skipped.find('[data-test="filter-all"]').text()).toContain('5')
     await skipped.find('[data-test="filter-ignored"]').trigger('click')
     await flushPromises()
     expect(api.get).toHaveBeenLastCalledWith(`/clients/${MID}`, {
@@ -256,7 +258,17 @@ describe('client snapshots', () => {
     expect(events.some((e) => e.includes('速率1G→100M'))).toBe(true)
     expect(events.some((e) => e.includes('ACL3001→最新無資料'))).toBe(true)
 
-    // 每一次快照的整張表收在下面，要看再打開
+    // 每一次快照的整張表直接攤在下面（要在裡面選基準），可以收起來
+    expect(wrapper.find('[data-test="grid-speed"]').exists()).toBe(true)
+    // 變化紀錄的時間是連結：跳到變化的那一次快照，整欄標起來
+    expect(wrapper.findAll('table.snaps .jumped')).toHaveLength(0)
+    await wrapper.find('[data-test="event-jump-0"]').trigger('click')
+    await flushPromises()
+    const marked = wrapper.findAll('table.snaps thead th.jumped')
+    expect(marked).toHaveLength(1)
+    expect(marked[0].attributes('data-test')).toBe('snap-col-2')
+    expect(wrapper.findAll('table.snaps tbody td.jumped').length).toBeGreaterThan(1)
+    await wrapper.find('[data-test="all-snaps-toggle"]').trigger('click')
     expect(wrapper.find('[data-test="grid-speed"]').exists()).toBe(false)
     await wrapper.find('[data-test="all-snaps-toggle"]').trigger('click')
     const speed = wrapper.find('[data-test="grid-speed"]').findAll('td')
@@ -453,7 +465,9 @@ describe('client snapshots', () => {
       expect(wrapper.find('[data-test="status-AA:00:00:00:00:03"]').text()).toBe('通過')
       expect(wrapper.find('[data-test="detail"] .note-line.bad').exists()).toBe(false)
       expect(wrapper.find('[data-test="detail"] .note-line.warn').exists()).toBe(false)
-      return wrapper.findAll('[data-test="detail"] .note-line.quiet').map((n) => n.text())
+      // 基準快照那一行一直都在，不是在說這個客戶端有什麼事
+      return wrapper.findAll('[data-test="detail"] .note-line.quiet')
+        .filter((n) => n.attributes('data-test') !== 'baseline-note').map((n) => n.text())
     }
     expect(await notes({ missing: true })).toEqual([
       '連續兩次撈取都沒有任何設備看到這個 MAC（以前看得到）。位置不影響驗收。',
@@ -477,12 +491,12 @@ describe('client snapshots', () => {
     expect(never.find('small').exists()).toBe(false)
     expect(never.attributes('title')).toBe('從來沒有 Ping 通過')
     expect(wrapper.find('[data-test="row-AA:00:00:00:00:04"]').classes()).toContain('pending')
-    // 以前通、現在不通的：不通過
+    // 基準時通、現在不通的：不通過
     const was = wrapper.find('[data-test="status-AA:00:00:00:00:01"]')
     expect(was.text()).toBe('不通過')
     expect(was.classes()).toEqual(expect.arrayContaining(['status', 'fail']))
     expect(was.find('small').exists()).toBe(false)
-    expect(was.attributes('title')).toBe('以前 Ping 得到，現在 Ping 不到')
+    expect(was.attributes('title')).toBe('基準時 Ping 得到，現在 Ping 不到。現在這樣才是對的話，把基準換成最新的快照')
     expect(wrapper.find('[data-test="row-AA:00:00:00:00:01"]').classes()).toContain('fail')
     expect(wrapper.find('[data-test="filter-pending"]').text()).toContain('3')
     expect(wrapper.find('[data-test="filter-never"]').exists()).toBe(false)
@@ -492,29 +506,62 @@ describe('client snapshots', () => {
     }
 
     // 第一次快照還沒 Ping 過時，基準是第一次有結果的那次
-    expect(wrapper.find('[data-test="ping-AA:00:00:00:00:04"]').text().replace(/\s+/g, ' ')).toBe('不通 → 不通')
+    expect(wrapper.find('[data-test="ping-AA:00:00:00:00:04"]').attributes('title')).toBe('第一次有結果：不通 → 現在：不通')
   })
 
-  it('says on the status why a client is waiting to be confirmed', async () => {
+  it('says on the status why a client fails or is waiting, always against the baseline', async () => {
     server.listing.items[0] = row(1, 'AA:00:00:00:00:01', 'pending', {
-      ip_address: null, ping: 'none', pings: ['none', 'none', 'none'],
+      ip_address: null, ping: 'none', pings: ['none', 'none', 'none'], base_ping: 'none',
     })
-    server.listing.items[3] = row(4, 'AA:00:00:00:00:04', 'pending', { not_collected: ['連線狀態', '速率', '雙工'] })
+    // 和基準不一樣是不通過，不是待確認
+    server.listing.items[1] = { ...server.listing.items[1], status: 'fail', base_ping: 'ok' }
+    server.listing.items[2] = { ...server.listing.items[2], status: 'fail', base_ping: 'ok' }
+    server.listing.items[3] = row(4, 'AA:00:00:00:00:04', 'pending', {
+      not_collected: ['連線狀態', '速率', '雙工'], base_ping: 'ok',
+    })
     const wrapper = await mountPage()
     const status = (mac) => wrapper.find(`[data-test="status-${mac}"]`)
     // 沒有 IP：沒辦法 Ping，待確認
     expect(status('AA:00:00:00:00:01').text()).toBe('待確認')
     expect(status('AA:00:00:00:00:01').attributes('title')).toBe('沒有 IP，沒辦法 Ping')
     expect(wrapper.find('[data-test="ip-AA:00:00:00:00:01"]').text()).toBe('沒有 IP')
-    // Ping 得到但指標不一樣：說是哪幾個
-    expect(status('AA:00:00:00:00:02').attributes('title')).toBe('Ping 得到，但以前有、現在沒有值：ACL')
-    expect(status('AA:00:00:00:00:03').attributes('title')).toBe('Ping 得到，但和基準不一樣：速率')
-    expect(status('AA:00:00:00:00:04').attributes('title')).toBe('Ping 得到，但這次沒撈到：連線狀態、速率、雙工')
-    expect(wrapper.find('[data-test="ind-AA:00:00:00:00:04-速率"]').classes()).toContain('pending')
-    for (const mac of ['AA:00:00:00:00:01', 'AA:00:00:00:00:02', 'AA:00:00:00:00:03', 'AA:00:00:00:00:04']) {
-      expect(status(mac).classes()).toContain('pending')
-      expect(status(mac).classes()).not.toContain('fail')
-    }
+    // 指標和基準不一樣：不通過，說是哪幾個，並說怎麼辦
+    expect(status('AA:00:00:00:00:02').classes()).toContain('fail')
+    expect(status('AA:00:00:00:00:02').attributes('title')).toBe('基準有、現在沒有值：ACL。現在這樣才是對的話，把基準換成最新的快照')
+    expect(status('AA:00:00:00:00:03').classes()).toContain('fail')
+    expect(status('AA:00:00:00:00:03').attributes('title')).toBe('和基準不一樣：速率。現在這樣才是對的話，把基準換成最新的快照')
+    // 系統知道這次撈取失敗：沒得比，待確認，原因寫哪些沒撈到
+    expect(status('AA:00:00:00:00:04').classes()).toContain('pending')
+    expect(status('AA:00:00:00:00:04').attributes('title')).toBe('這次撈取失敗：連線狀態、速率、雙工，沒得比')
+    expect(wrapper.find('[data-test="ind-AA:00:00:00:00:04-速率"]').classes()).toContain('unread')
+  })
+
+  it('marks a passing client whose indicators were never there, even one seen nowhere', async () => {
+    // 一直沒有 ACL：通過，但那一格標出來
+    server.listing.items[0] = row(1, 'AA:00:00:00:00:01', 'ok', { blank: ['ACL'] })
+    // 看不到接在哪裡、基準和現在什麼指標都沒有：合成一格「全部指標」
+    server.listing.items[1] = row(2, 'AA:00:00:00:00:02', 'ok', {
+      missing: true, switch_hostname: null, interface_name: null,
+      blank: ['連線狀態', '速率', '雙工', 'VLAN', 'ACL'],
+    })
+    const wrapper = await mountPage()
+    const acl = wrapper.find('[data-test="ind-AA:00:00:00:00:01-ACL"]')
+    expect(acl.classes()).toContain('blank')
+    expect(acl.attributes('title')).toContain('基準和現在都沒有值')
+    const all = wrapper.find('[data-test="ind-AA:00:00:00:00:02-全部指標"]')
+    expect(all.classes()).toContain('blank')
+    expect(wrapper.findAll('[data-test^="ind-AA:00:00:00:00:02-"]')).toHaveLength(1)
+  })
+
+  it('compares the ping with the baseline too: down then and now passes, down then and up now waits', async () => {
+    server.listing.items[2] = row(3, 'AA:00:00:00:00:03', 'ok', { ping: 'fail', pings: ['fail', 'fail', 'fail'], base_ping: 'fail' })
+    server.listing.items[3] = row(4, 'AA:00:00:00:00:04', 'pending', { ping: 'ok', pings: ['fail', 'fail', 'ok'], base_ping: 'fail' })
+    const wrapper = await mountPage()
+    const status = (mac) => wrapper.find(`[data-test="status-${mac}"]`)
+    expect(status('AA:00:00:00:00:03').text()).toBe('通過')
+    expect(status('AA:00:00:00:00:03').attributes('title')).toBe('基準時就 Ping 不到，現在也一樣：和基準一樣，通過')
+    expect(status('AA:00:00:00:00:04').text()).toBe('待確認')
+    expect(status('AA:00:00:00:00:04').attributes('title')).toBe('基準時 Ping 不到，現在通了：把基準換成一張正常的快照')
   })
 
   it('says when a client is no longer under these devices', async () => {
@@ -572,7 +619,7 @@ describe('client snapshots', () => {
   })
 
   it('shows a skipped client with its real status plus a separate tag', async () => {
-    server.listing.counts.ignored = 2
+    server.listing.counts = { fail: 0, pending: 2, ok: 0, ignored: 2 }
     server.listing.items[0].ignored = true
     server.listing.items[3].ignored = true
     const wrapper = await mountPage()
@@ -584,28 +631,30 @@ describe('client snapshots', () => {
     expect(wrapper.find('[data-test="skipped-AA:00:00:00:00:04"]').text()).toBe('略過')
     expect(wrapper.find('[data-test="skipped-AA:00:00:00:00:02"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('已略過')
-    // 照常算在裡面
     expect(wrapper.find('[data-test="filter-all"]').text()).toContain('4')
-    expect(wrapper.find('[data-test="filter-fail"]').text()).toContain('1')
+    expect(wrapper.find('[data-test="filter-fail"]').text()).toContain('0')
     expect(wrapper.find('[data-test="filter-pending"]').text()).toContain('2')
   })
 
-  it('marks a client someone passed by hand', async () => {
+  it('marks a client whose baseline snapshot someone picked', async () => {
     server.listing.items[2] = row(3, 'AA:00:00:00:00:03', 'ok', {
-      changed: ['速率'], accepted: { by: 'pm', at: '2026-01-01T02:00:00' },
+      accepted: { by: 'pm', at: '2026-01-01T02:00:00', snapshot: T[2] },
     })
     const wrapper = await mountPage()
     const status = wrapper.find('[data-test="status-AA:00:00:00:00:03"]')
-    expect(status.text()).toBe('通過人工')
-    expect(status.find('small').text()).toBe('人工')
-    expect(status.attributes('title')).toContain('pm 按了通過')
-    expect(status.attributes('title')).toContain('之後再變要再確認一次')
-    expect(status.attributes('title')).not.toContain('不通過')
+    expect(status.text()).toBe('通過自選基準')
+    expect(status.find('small').text()).toBe('自選基準')
+    expect(status.attributes('title')).toBe('pm 選了基準快照；和它一樣，通過')
     expect(wrapper.find('[data-test="row-AA:00:00:00:00:03"]').classes()).toContain('ok')
-    // 系統自己判通過的不多寫
+    // 系統自己抓的基準不多寫
     const plain = wrapper.find('[data-test="status-AA:00:00:00:00:04"]')
     expect(plain.text()).toBe('通過')
     expect(plain.find('small').exists()).toBe(false)
+
+    // 舊版留下的人工通過（沒有記是哪一張快照）照舊標「人工」
+    server.listing.items[2] = row(3, 'AA:00:00:00:00:03', 'ok', { accepted: { by: 'pm', at: '2026-01-01T02:00:00' } })
+    const old = await mountPage()
+    expect(old.find('[data-test="status-AA:00:00:00:00:03"] small').text()).toBe('人工')
   })
 
   it('skips every ticked client in one go', async () => {
@@ -624,7 +673,7 @@ describe('client snapshots', () => {
     expect(window.confirm.mock.calls[0][0]).toContain('2 個客戶端')
     expect(api.put).toHaveBeenCalledTimes(1)
     expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/ignore`, { client_ids: [1, 3], ignored: true })
-    // 選取留著：按錯了旁邊的「復原」馬上改得回來
+    // 選取留著：按錯了旁邊的「取消略過」馬上改得回來
     expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 2 個')
 
     // 按了取消就什麼都不做
@@ -638,46 +687,72 @@ describe('client snapshots', () => {
     expect(wrapper.find('[data-test="picked-bar"]').exists()).toBe(false)
   })
 
-  it('passes every ticked client in one go, asking only once', async () => {
-    api.put.mockResolvedValue({ data: { changed: 2 } })
+  it('re-bases every ticked client on one snapshot, asking only once', async () => {
+    api.put.mockResolvedValue({ data: { changed: 2, skipped: 0 } })
     window.confirm = vi.fn(() => false)
     const wrapper = await mountPage()
     await wrapper.find('[data-test="pick-AA:00:00:00:00:01"]').setValue(true)
     await wrapper.find('[data-test="pick-AA:00:00:00:00:03"]').setValue(true)
-    expect(wrapper.find('[data-test="accept-picked"]').text()).toBe('通過')
+    // 沒有「通過」按鈕了：選一張快照當基準
+    expect(wrapper.find('[data-test="accept-picked"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="unaccept-picked"]').exists()).toBe(false)
+    const select = () => wrapper.find('[data-test="baseline-picked"]')
+    // 最新的那張一項，其餘舊的快照新 → 舊；沒有人選過基準就沒有「改回系統抓的」
+    expect(select().findAll('option').map((o) => o.attributes('value'))).toEqual(['', 'latest', T[1], T[0]])
 
     // 按了取消就什麼都不做
-    await wrapper.find('[data-test="accept-picked"]').trigger('click')
+    await select().setValue('latest')
     await flushPromises()
     expect(window.confirm).toHaveBeenCalledTimes(1)
     expect(api.put).not.toHaveBeenCalled()
+    expect(select().element.value).toBe('') // 下拉選單當按鈕用：選完回到原位
 
     window.confirm = vi.fn(() => true)
     const before = api.get.mock.calls.length
-    await wrapper.find('[data-test="accept-picked"]').trigger('click')
+    await select().setValue('latest')
     await flushPromises()
     expect(window.confirm).toHaveBeenCalledTimes(1) // 整批只問一次
     expect(window.confirm.mock.calls[0][0]).toContain('2 個客戶端')
-    expect(window.confirm.mock.calls[0][0]).toContain('之後再變要再確認一次')
-    expect(window.confirm.mock.calls[0][0]).not.toContain('會變回不通過')
+    expect(window.confirm.mock.calls[0][0]).toContain('最新的快照')
     expect(api.put).toHaveBeenCalledTimes(1)
-    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/accept`, { client_ids: [1, 3], accepted: true })
+    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/baseline`, { client_ids: [1, 3] })
     expect(api.get.mock.calls.length).toBeGreaterThan(before) // 改完重新撈清單
+
+    // 也可以選比較早的那一張
+    await select().setValue(T[0])
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(`/clients/${MID}/baseline`, { client_ids: [1, 3], at: T[0] })
+    expect(select().element.value).toBe('')
+    expect(api.put.mock.calls.every(([url]) => !url.endsWith('/accept'))).toBe(true)
   })
 
-  it('restores every ticked client without asking', async () => {
-    api.put.mockResolvedValue({ data: { changed: 2 } })
+  it('puts ticked clients back on the system baseline, and takes a skip back, each named for what it does', async () => {
+    api.put.mockResolvedValue({ data: { changed: 2, skipped: 0 } })
     window.confirm = vi.fn(() => true)
+    server.listing.items[1].accepted = { by: 'pm', at: '2026-01-01T00:00:00Z', snapshot: T[1] }
+    server.listing.items[3].ignored = true
     const wrapper = await mountPage()
     await wrapper.find('[data-test="pick-AA:00:00:00:00:02"]').setValue(true)
     await wrapper.find('[data-test="pick-AA:00:00:00:00:04"]').setValue(true)
-    expect(wrapper.find('[data-test="restore-picked"]').text()).toBe('復原')
+    // 不寫「復原」：直接說做的是什麼；也沒有「移除」
+    const auto = wrapper.find('[data-test="baseline-picked"] option[value="auto"]')
+    expect(auto.text()).toBe('改回系統抓的基準')
+    expect(wrapper.find('[data-test="unskip-picked"]').text()).toBe('取消略過')
+    expect(wrapper.find('[data-test="remove-picked"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="picked-bar"]').text()).not.toContain('復原')
 
-    await wrapper.find('[data-test="restore-picked"]').trigger('click')
+    await wrapper.find('[data-test="baseline-picked"]').setValue('auto')
+    await flushPromises()
+    expect(window.confirm).toHaveBeenCalledTimes(1)
+    expect(window.confirm.mock.calls[0][0]).toContain('改回系統抓的')
+    expect(api.put).toHaveBeenCalledTimes(1)
+    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/baseline`, { client_ids: [2, 4], auto: true })
+
+    window.confirm.mockClear()
+    await wrapper.find('[data-test="unskip-picked"]').trigger('click')
     await flushPromises()
     expect(window.confirm).not.toHaveBeenCalled()
-    expect(api.put).toHaveBeenCalledTimes(1)
-    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/accept`, { client_ids: [2, 4], accepted: false })
+    expect(api.put).toHaveBeenLastCalledWith(`/clients/${MID}/ignore`, { client_ids: [2, 4], ignored: false })
   })
 
   it('reports a batch change the server refused', async () => {
@@ -685,14 +760,24 @@ describe('client snapshots', () => {
     window.confirm = vi.fn(() => true)
     const wrapper = await mountPage()
     await wrapper.find('[data-test="pick-AA:00:00:00:00:01"]').setValue(true)
-    await wrapper.find('[data-test="accept-picked"]').trigger('click')
+    await wrapper.find('[data-test="baseline-picked"]').setValue('latest')
     await flushPromises()
     expect(wrapper.find('[data-test="error"]').text()).toBe('沒有權限')
-    // 失敗後按鈕要能再按
-    expect(wrapper.find('[data-test="accept-picked"]').attributes('disabled')).toBeUndefined()
+    // 失敗後要能再選
+    expect(wrapper.find('[data-test="baseline-picked"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('skips a client only after asking, and can take it back', async () => {
+  it('says how many clients were not in the chosen snapshot and kept their baseline', async () => {
+    window.confirm = vi.fn(() => true)
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="pick-AA:00:00:00:00:01"]').setValue(true)
+    api.put.mockResolvedValue({ data: { changed: 0, skipped: 1 } })
+    await wrapper.find('[data-test="baseline-picked"]').setValue(T[0])
+    await flushPromises()
+    expect(wrapper.find('[data-test="error"]').text()).toBe('1 個不在那張快照裡，基準沒有改')
+  })
+
+  it('skips a client with one toggle that is always there: asks before skipping, not before taking it back', async () => {
     api.put.mockResolvedValue({ data: { ignored: true } })
     const ask = vi.fn(() => false)
     window.confirm = ask
@@ -700,111 +785,113 @@ describe('client snapshots', () => {
     await wrapper.find('[data-test="row-AA:00:00:00:00:03"]').trigger('click')
     await flushPromises()
 
-    const skip = () => wrapper.find('[data-test="skip-AA:00:00:00:00:03"]')
-    const restore = () => wrapper.find('[data-test="restore-AA:00:00:00:00:03"]')
-    expect(skip().text()).toBe('略過')
-    expect(restore().exists()).toBe(false) // 沒略過、沒人工通過：沒有東西可以復原
+    const toggle = () => wrapper.find('[data-test="skip-toggle-AA:00:00:00:00:03"]')
+    // 舊的兩顆（略過 / 取消略過）合成一顆開關
+    expect(wrapper.find('[data-test="skip-AA:00:00:00:00:03"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="unskip-AA:00:00:00:00:03"]').exists()).toBe(false)
+    expect(toggle().text()).toBe('略過')
+    expect(toggle().attributes('aria-pressed')).not.toBe('true')
     expect(wrapper.find('[data-test="ignored-note"]').exists()).toBe(false)
-    await skip().trigger('click')
+    await toggle().trigger('click')
     expect(ask).toHaveBeenCalledTimes(1)
     expect(ask.mock.calls[0][0]).toContain('AA:00:00:00:00:03')
     expect(api.put).not.toHaveBeenCalled() // 按了取消就什麼都不做
 
     ask.mockReturnValue(true)
-    server.listing.counts = { ...server.listing.counts, ignored: 1 }
+    server.listing.counts = { ...server.listing.counts, pending: 1, ignored: 1 }
     server.listing.items[2].ignored = true
     server.detail.ignored = true
-    await skip().trigger('click')
+    await toggle().trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/3/ignore`, { ignored: true })
     // 狀態照舊，只多一個「略過」的小標
     expect(wrapper.find('[data-test="status-AA:00:00:00:00:03"]').text()).toBe('待確認')
     expect(wrapper.find('[data-test="skipped-AA:00:00:00:00:03"]').text()).toBe('略過')
     expect(wrapper.find('[data-test="filter-ignored"]').text()).toContain('1')
-    expect(wrapper.find('[data-test="filter-all"]').text()).toContain('4') // 略過的還是算在全部裡
-    expect(wrapper.find('[data-test="filter-pending"]').text()).toContain('2') // 也照常算待確認
-    expect(wrapper.find('[data-test="ignored-note"]').text()).toBe('已略過：只是排到最後面，照常監控、照常驗收。')
-    expect(skip().exists()).toBe(false)
-    expect(restore().text()).toBe('復原')
+    expect(wrapper.find('[data-test="filter-all"]').text()).toContain('4') // 略過的還是在全部裡
+    expect(wrapper.find('[data-test="filter-pending"]').text()).toContain('1') // 不再算待確認
+    expect(wrapper.find('[data-test="ignored-note"]').text()).toBe('已略過：排到最後面，照常監控、不計入通過率。你略過的系統不會自己取消，要按「取消略過」。')
+    expect(toggle().text()).toBe('取消略過')
+    expect(toggle().attributes('aria-pressed')).toBe('true')
+    expect(toggle().classes()).toContain('on')
 
-    // 復原不用再問一次
+    // 取消不用再問一次
     ask.mockClear()
     server.listing.counts = { ...server.listing.counts, ignored: 0 }
     server.listing.items[2].ignored = false
     server.detail.ignored = false
-    await restore().trigger('click')
+    await toggle().trigger('click')
     await flushPromises()
-    expect(api.put).toHaveBeenLastCalledWith(`/clients/${MID}/accept`, { client_ids: [3], accepted: false })
+    expect(api.put).toHaveBeenLastCalledWith(`/clients/${MID}/3/ignore`, { ignored: false })
     expect(ask).not.toHaveBeenCalled()
-    expect(skip().text()).toBe('略過')
-    expect(restore().exists()).toBe(false)
+    expect(toggle().text()).toBe('略過')
     expect(wrapper.find('[data-test="ignored-note"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="skipped-AA:00:00:00:00:03"]').exists()).toBe(false)
   })
 
-  it('passes a pending client by hand only after asking, and can take it back', async () => {
-    api.put.mockResolvedValue({ data: { changed: 1 } })
-    const ask = vi.fn(() => false)
+  it('picks the baseline snapshot of one client in its detail, and can go back to the system one', async () => {
+    api.put.mockResolvedValue({ data: { changed: 1, skipped: 0 } })
+    const ask = vi.fn(() => true)
     window.confirm = ask
+    server.listing.items[2] = { ...server.listing.items[2], status: 'fail', base_ping: 'ok' }
+    Object.assign(server.detail, { status: 'fail', base_ping: 'ok' })
     const wrapper = await mountPage()
     await wrapper.find('[data-test="row-AA:00:00:00:00:03"]').trigger('click')
     await flushPromises()
 
-    const accept = () => wrapper.find('[data-test="accept-AA:00:00:00:00:03"]')
-    const restore = () => wrapper.find('[data-test="restore-AA:00:00:00:00:03"]')
-    expect(accept().text()).toBe('通過')
-    expect(accept().attributes('title')).toContain('之後再變要再確認一次')
-    expect(restore().exists()).toBe(false)
+    // 沒有人工通過：通過的方法是把「現在這張」選成基準
+    expect(wrapper.find('[data-test="accept-AA:00:00:00:00:03"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="unaccept-AA:00:00:00:00:03"]').exists()).toBe(false)
+    // 不用下拉選單：每一次快照的表格直接攤開，在看得到內容的那一張上面選
+    expect(wrapper.find('[data-test="baseline-select"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="grid-speed"]').exists()).toBe(true)
+    const pick = (i) => wrapper.find(`[data-test="set-baseline-${i}"]`)
+    expect([0, 1, 2].map((i) => pick(i).exists())).toEqual([true, true, true])
+    expect(pick(2).text()).toBe('設為基準')
+    expect(wrapper.find('[data-test="baseline-time"]').text()).toBe('還沒有')
     expect(wrapper.find('[data-test="accepted-note"]').exists()).toBe(false)
-    // 待確認的原因寫在明細最上面，是提醒不是警告
+    expect(wrapper.find('[data-test="baseline-auto"]').exists()).toBe(false)
+    // 為什麼不通過寫在明細最上面，紅色
     const why = wrapper.find('[data-test="status-note"]')
-    expect(why.text()).toBe('Ping 得到，但和基準不一樣：速率。')
-    expect(why.classes()).toContain('warn')
-    expect(why.classes()).not.toContain('bad')
-    await accept().trigger('click')
-    expect(ask).toHaveBeenCalledTimes(1)
-    expect(ask.mock.calls[0][0]).toContain('之後再變要再確認一次')
-    expect(ask.mock.calls[0][0]).not.toContain('會變回不通過')
-    expect(api.put).not.toHaveBeenCalled() // 按了取消就什麼都不做
+    expect(why.text()).toBe('和基準不一樣：速率。現在這樣才是對的話，把基準換成最新的快照。')
+    expect(why.classes()).toContain('bad')
 
-    ask.mockClear()
-    ask.mockReturnValue(true)
-    const accepted = { by: 'pm', at: '2026-01-01T02:00:00' }
+    const accepted = { by: 'pm', at: '2026-01-01T02:00:00', snapshot: T[2] }
     server.listing.counts = { fail: 1, pending: 1, ok: 2, ignored: 0 }
-    server.listing.items[2] = row(3, 'AA:00:00:00:00:03', 'ok', { accepted })
-    Object.assign(server.detail, { status: 'ok', changed: [], accepted })
-    await accept().trigger('click')
+    server.listing.items[2] = row(3, 'AA:00:00:00:00:03', 'ok', { accepted, base_ping: 'ok' })
+    Object.assign(server.detail, { status: 'ok', changed: [], accepted, base_ping: 'ok' })
+    server.detail.columns[2].baseline = true
+    await pick(2).trigger('click')
     await flushPromises()
-    expect(ask).toHaveBeenCalledTimes(1)
-    expect(ask.mock.calls[0][0]).toContain('1 個客戶端')
+    expect(ask).not.toHaveBeenCalled() // 只改一個不用問
     expect(api.put).toHaveBeenCalledTimes(1)
-    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/accept`, { client_ids: [3], accepted: true })
+    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/baseline`, { client_ids: [3], at: T[2] })
     // 清單和明細都換成新的
-    expect(wrapper.find('[data-test="status-AA:00:00:00:00:03"]').text()).toBe('通過人工')
-    expect(wrapper.find('[data-test="accepted-note"]').text()).toContain('pm 按了通過')
-    expect(wrapper.find('[data-test="accepted-note"]').text()).toContain('之後再變要再確認一次')
-    expect(wrapper.find('[data-test="accepted-note"]').text()).not.toContain('不通過')
+    expect(wrapper.find('[data-test="status-AA:00:00:00:00:03"]').text()).toBe('通過自選基準')
+    expect(wrapper.find('[data-test="baseline-time"]').text()).not.toBe('還沒有')
+    expect(wrapper.find('[data-test="accepted-note"]').text()).toBe('pm 選的')
     expect(wrapper.find('[data-test="status-note"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="filter-pending"]').text()).toContain('1')
-    expect(accept().exists()).toBe(false)   // 已經通過了，沒有東西可以再按通過
-    expect(restore().text()).toBe('復原')
-    expect(wrapper.find('[data-test="skip-AA:00:00:00:00:03"]').exists()).toBe(true)
+    // 選的那一張標出來，它上面沒有「設為基準」；別張還可以選
+    expect(wrapper.find('[data-test="baseline-col-2"]').text()).toBe('基準')
+    expect(wrapper.find('[data-test="baseline-col-0"]').exists()).toBe(false)
+    expect([0, 1, 2].map((i) => pick(i).exists())).toEqual([true, true, false])
+    // 對照表的左邊就是基準那一張
+    expect(wrapper.find('[data-test="compare"] thead').text()).toContain('基準快照')
+    expect(wrapper.find('[data-test="compare"] thead').text()).not.toContain('維修前')
 
-    // 復原不用再問一次：回到系統自己的判定
-    ask.mockClear()
+    // 改回系統抓的
     server.listing = listing()
     server.detail = detail()
-    await restore().trigger('click')
+    await wrapper.find('[data-test="baseline-auto"]').trigger('click')
     await flushPromises()
     expect(ask).not.toHaveBeenCalled()
-    expect(api.put).toHaveBeenLastCalledWith(`/clients/${MID}/accept`, { client_ids: [3], accepted: false })
+    expect(api.put).toHaveBeenLastCalledWith(`/clients/${MID}/baseline`, { client_ids: [3], auto: true })
     expect(wrapper.find('[data-test="status-AA:00:00:00:00:03"]').text()).toBe('待確認')
     expect(wrapper.find('[data-test="accepted-note"]').exists()).toBe(false)
-    expect(accept().exists()).toBe(true)
-    expect(restore().exists()).toBe(false)
+    expect(api.put.mock.calls.every(([url]) => !url.endsWith('/accept'))).toBe(true)
   })
 
-  it('offers the pass button for anything that is not passing, failed or pending', async () => {
+  it('keeps the skip toggle and the baseline choice there whatever the status', async () => {
     const open = async (status, extra = {}) => {
       server.listing.items[2] = row(3, 'AA:00:00:00:00:03', status, extra)
       server.detail = { ...detail(), status, changed: [], ...extra }
@@ -813,38 +900,59 @@ describe('client snapshots', () => {
       await flushPromises()
       return wrapper
     }
-    const accept = (wrapper) => wrapper.find('[data-test="accept-AA:00:00:00:00:03"]')
+    const always = (wrapper) => {
+      expect(wrapper.find('[data-test="skip-toggle-AA:00:00:00:00:03"]').text()).toBe('略過')
+      expect(wrapper.find('[data-test="set-baseline-2"]').exists()).toBe(true)
+      expect(wrapper.find('[data-test="accept-AA:00:00:00:00:03"]').exists()).toBe(false)
+    }
 
-    // 不通過：紅色的狀態、紅色的說明，一樣可以按通過
-    const failed = await open('fail', { ping: 'fail' })
+    // 不通過：紅色的狀態、紅色的說明
+    const failed = await open('fail', { ping: 'fail', base_ping: 'ok' })
     expect(failed.find('[data-test="status-AA:00:00:00:00:03"]').classes()).toEqual(
       expect.arrayContaining(['tag', 'status', 'fail']),
     )
     expect(failed.find('[data-test="drawer"] header .status').classes()).toContain('fail')
     expect(failed.find('[data-test="drawer"] header .status').text()).toBe('不通過')
-    expect(accept(failed).exists()).toBe(true)
-    expect(failed.find('[data-test="status-note"]').text()).toBe('以前 Ping 得到，現在 Ping 不到。')
+    expect(failed.find('[data-test="status-note"]').text()).toBe('基準時 Ping 得到，現在 Ping 不到。現在這樣才是對的話，把基準換成最新的快照。')
     expect(failed.find('[data-test="status-note"]').classes()).toContain('bad')
-    api.put.mockResolvedValue({ data: { changed: 1 } })
-    window.confirm = vi.fn(() => true)
-    await accept(failed).trigger('click')
-    await flushPromises()
-    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/accept`, { client_ids: [3], accepted: true })
+    always(failed)
 
     // 待確認（從來沒通過）
-    const waiting = await open('pending', { ping: 'fail' })
+    const waiting = await open('pending', { ping: 'fail', base_ping: 'none' })
     expect(waiting.find('[data-test="drawer"] header .status').classes()).toContain('pending')
     expect(waiting.find('[data-test="drawer"] header .status').text()).toBe('待確認')
-    expect(accept(waiting).exists()).toBe(true)
     expect(waiting.find('[data-test="status-note"]').text()).toBe('從來沒有 Ping 通過。')
     expect(waiting.find('[data-test="status-note"]').classes()).toContain('warn')
+    always(waiting)
 
-    // 通過：沒有東西可以按
+    // 通過：一樣可以略過、可以換基準
     const fine = await open('ok')
     expect(fine.find('[data-test="drawer"] header .status').classes()).toContain('ok')
-    expect(accept(fine).exists()).toBe(false)
     expect(fine.find('[data-test="status-note"]').exists()).toBe(false)
-    expect(fine.find('[data-test="skip-AA:00:00:00:00:03"]').exists()).toBe(true)
+    always(fine)
+  })
+
+  it('offers a live ping in the detail of a client that has an IP', async () => {
+    api.post.mockResolvedValue({ data: { ip: '10.1.1.3', ping: 'ok' } })
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="row-AA:00:00:00:00:03"]').trigger('click')
+    await flushPromises()
+    expect(api.post).not.toHaveBeenCalled() // 打開明細不會自己開始 Ping
+    await wrapper.find('[data-test="live-ping-toggle"]').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith(`/clients/${MID}/3/ping`)
+    expect(wrapper.find('[data-test="live-ping-lights"] .dot').classes()).toContain('ok')
+    // 點一次只 Ping 一次，不會自己一直打
+    vi.advanceTimersByTime(60000)
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledTimes(1)
+
+    // 沒有 IP 的沒得 Ping：沒有這顆
+    server.listing.items[2] = row(3, 'AA:00:00:00:00:03', 'pending', { ip_address: null, ping: 'none' })
+    const bare = await mountPage()
+    await bare.find('[data-test="row-AA:00:00:00:00:03"]').trigger('click')
+    await flushPromises()
+    expect(bare.find('[data-test="live-ping-toggle"]').exists()).toBe(false)
   })
 
   it('offers no drawer actions for a client that has no case yet', async () => {
@@ -854,7 +962,7 @@ describe('client snapshots', () => {
     await wrapper.find('[data-test="row-AA:00:00:00:00:03"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="detail"]').exists()).toBe(true)
-    for (const name of ['accept', 'skip', 'restore']) {
+    for (const name of ['accept', 'skip', 'skip-toggle', 'restore']) {
       expect(wrapper.find(`[data-test="${name}-AA:00:00:00:00:03"]`).exists()).toBe(false)
     }
   })
@@ -872,23 +980,27 @@ describe('client snapshots', () => {
     expect(wrapper.find('[data-test="row-AA:00:00:00:00:04"]').classes()).toContain('ok')
   })
 
-  it('removes every ticked client after one confirm', async () => {
-    api.post.mockResolvedValue({ data: { removed: 2 } })
-    window.confirm = vi.fn(() => false)
+  it('says so when the system skipped a client by itself', async () => {
+    server.listing.counts = { ...server.listing.counts, pending: 1, ignored: 1 }
+    server.listing.items[2].ignored = true
+    server.listing.items[2].ignored_by = 'system'
+    server.listing.items[2].ignored_reason = 'no_ip'
+    server.detail.ignored = true
+    server.detail.ignored_by = 'system'
     const wrapper = await mountPage()
-    await wrapper.find('[data-test="pick-AA:00:00:00:00:01"]').setValue(true)
-    await wrapper.find('[data-test="pick-AA:00:00:00:00:03"]').setValue(true)
 
-    await wrapper.find('[data-test="remove-picked"]').trigger('click')
+    const tag = wrapper.find('[data-test="skipped-AA:00:00:00:00:03"]')
+    expect(tag.text()).toBe('自動略過：沒有 IP')
+    expect(tag.attributes('title')).toContain('沒有 IP')
+    await wrapper.find('[data-test="row-AA:00:00:00:00:03"]').trigger('click')
     await flushPromises()
-    expect(api.post).not.toHaveBeenCalledWith(`/clients/${MID}/remove`, expect.anything())
+    expect(wrapper.find('[data-test="ignored-note"]').text()).toContain('系統自動略過')
+    expect(wrapper.find('[data-test="skip-toggle-AA:00:00:00:00:03"]').text()).toBe('取消略過')
 
-    window.confirm = vi.fn(() => true)
-    await wrapper.find('[data-test="remove-picked"]').trigger('click')
-    await flushPromises()
-    expect(window.confirm.mock.calls[0][0]).toContain('2 個客戶端')
-    expect(api.post).toHaveBeenCalledWith(`/clients/${MID}/remove`, { client_ids: [1, 3] })
-    expect(wrapper.find('[data-test="picked-bar"]').exists()).toBe(false)
+    // 只在 Port-Channel 上看得到的：原因寫在標籤上
+    server.listing.items[2].ignored_reason = 'port_channel'
+    const other = await mountPage()
+    expect(other.find('[data-test="skipped-AA:00:00:00:00:03"]').text()).toBe('自動略過：Port-Channel')
   })
 
   it('jumps to a page, to either end, and changes how many a page shows', async () => {
@@ -929,5 +1041,55 @@ describe('client snapshots', () => {
     expect(where.classes()).toEqual(expect.arrayContaining(['spot', 'warn']))
     expect(where.attributes('title')).toContain('Port-Channel')
     expect(wrapper.find('[data-test="where-AA:00:00:00:00:01"]').classes()).not.toContain('spot')
+  })
+
+  it('searches every column from one box, adds conditions as chips, and picks everything that matches', async () => {
+    api.put.mockResolvedValue({ data: { changed: 3 } })
+    server.listing.total = 2400
+    server.listing.items[0].switch_hostname = 'F1-B2-C3-D4-E5-TOR-0123456789-LONG-NAME'
+    server.ids = [1, 2, 3, 4, 5, 6]
+    server.listing.facets = { 'has_ip:no': 7, 'place:outside': 3, 'ping:fail': 0 }
+    const wrapper = await mountPage()
+    // 交換器名稱寫全名，不省略
+    expect(wrapper.find('[data-test="where-AA:00:00:00:00:01"]').text()).toBe('F1-B2-C3-D4-E5-TOR-0123456789-LONG-NAME')
+    expect(wrapper.find('[data-test="clear-filters"]').exists()).toBe(false)
+    // 沒有每一欄各自的輸入框：一個搜尋框搜全部欄位
+    expect(wrapper.find('[data-test="column-filters"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="search"]').attributes('title')).toContain('每一欄都搜得到')
+    // 條件藥丸：有這種客戶端的才出現，帶數量
+    expect(wrapper.find('[data-test="cond-has_ip-no"]').text().replace(/\s+/g, ' ')).toBe('沒有 IP 7')
+    expect(wrapper.find('[data-test="cond-ping-fail"]').exists()).toBe(false)
+
+    // 打字停一下才送；按藥丸馬上送。條件一起帶
+    await wrapper.find('[data-test="search"]').setValue(' TOR vlan ')
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+    await wrapper.find('[data-test="cond-has_ip-no"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="cond-place-outside"]').trigger('click')
+    await flushPromises()
+    const wanted = { search: 'TOR vlan', status: '', has_ip: 'no', place: 'outside' }
+    expect(wrapper.find('[data-test="cond-has_ip-no"]').classes()).toContain('on')
+    expect(api.get).toHaveBeenLastCalledWith(`/clients/${MID}`, { params: { ...wanted, page: 1, limit: 50 } })
+
+    // 這一頁全勾 → 可以一次選到符合條件的全部，再整批略過
+    window.confirm = vi.fn(() => true)
+    await wrapper.find('[data-test="pick-all"]').setValue(true)
+    await wrapper.find('[data-test="pick-everything"]').trigger('click')
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith(`/clients/${MID}/ids`, { params: wanted })
+    expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 6 個')
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith(`/clients/${MID}/ignore`, { client_ids: [1, 2, 3, 4, 5, 6], ignored: true })
+
+    await wrapper.find('[data-test="clear-filters"]').trigger('click')
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith(`/clients/${MID}`, { params: { search: 'TOR vlan', status: '', page: 1, limit: 50 } })
+    // 再按一次同一顆就取消
+    await wrapper.find('[data-test="cond-has_ip-no"]').trigger('click')
+    await wrapper.find('[data-test="cond-has_ip-no"]').trigger('click')
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith(`/clients/${MID}`, { params: { search: 'TOR vlan', status: '', page: 1, limit: 50 } })
   })
 })

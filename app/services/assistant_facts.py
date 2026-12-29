@@ -52,6 +52,7 @@ def device_lines(report: dict[str, Any], text: str) -> list[str]:
 
     problems = [
         f"- {item['device']}（{item['ip']}）{check['title']} "
+        + (f"{item['part']} " if item.get("part") else "")
         + _with_reason(_STATE[item["state"]], item.get("reason"))
         for check in checks.values()
         for item in check["items"]
@@ -83,8 +84,8 @@ def _named_devices(
     addresses = set(_IPV4.findall(text))
     found: dict[int, tuple[str, list[str]]] = {}
     for check in checks.values():
-        # items 只有不通過和待確認的；通過的另外放在 passed
-        for item in [*check["items"], *check.get("passed", [])]:
+        # 一台設備一個結果：細項（介面、電源…）有問題的才寫進原因
+        for item in acceptance.by_device({"passed": [], **check}).values():
             name, ip = str(item["device"]), str(item["ip"])
             mentioned = (
                 ip in addresses

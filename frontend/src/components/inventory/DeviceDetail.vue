@@ -6,6 +6,7 @@
     <template v-else-if="detail">
       <!-- 這個 IP 上出現過的設備 -->
       <div class="flex flex-wrap items-center gap-2 mb-3">
+        <LivePing :url="`/inventory/${encodeURIComponent(maintenanceId)}/devices/${device.id}/ping`" />
         <template v-if="detail.identities.length > 1">
           <span class="text-xs text-slate-400">這個 IP 換過機：</span>
           <button
@@ -189,6 +190,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import api from '@/utils/api'
 import AiBadge from '@/components/AiBadge.vue'
 import DeviceName from '@/components/DeviceName.vue'
+import LivePing from '@/components/LivePing.vue'
 import {
   COLUMN_LABEL,
   ITEMS,

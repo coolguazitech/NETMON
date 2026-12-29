@@ -262,10 +262,29 @@ class TestGetIndicatorDetails:
         assert data["pass_count"] == 7
         assert data["fail_count"] == 2
         assert data["pending_count"] == 1
-        assert [f["state"] for f in data["failures"]] == ["fail", "fail", "pending"]
-        assert "items" not in data
-        # 通過的也列出來：不同意判定時才有地方改
-        assert [p["device"] for p in data["passed"]] == ["SW04", "sw05"]
+        # 沒指定分頁：有不通過就先看不通過；每個分頁各有幾項一起給
+        assert data["tab"] == "fail" and data["total"] == 2
+        assert data["tabs"] == {"fail": 2, "pending": 1, "passed": 2, "skipped": 0, "all": 5}
+        assert [f["key"] for f in data["items"]] == ["1:", "2:"]
+
+    @pytest.mark.anyio
+    async def test_details_are_searched_and_paged(self, root_user):
+        app = _create_app(user_override=root_user, session_override=_mock_session())
+        with patch(
+            "app.api.endpoints.dashboard.acceptance.evaluate",
+            AsyncMock(return_value=self._report()),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                base = "/maintenance/MAINT-001/indicator/transceiver/details"
+                paged = (await client.get(base, params={"tab": "all", "limit": 2, "page": 3})).json()
+                found = (await client.get(base, params={"tab": "all", "q": "溫度"})).json()
+
+        assert (paged["total"], paged["page"], len(paged["items"])) == (5, 3, 1)
+        # 搜尋也找原因；分頁的數量跟著搜尋結果
+        assert [i["device"] for i in found["items"]] == ["SW02"]
+        assert found["tabs"]["all"] == 1 and found["tabs"]["fail"] == 1
 
     @pytest.mark.anyio
     async def test_unknown_indicator_returns_error(self, root_user):

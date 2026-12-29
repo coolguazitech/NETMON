@@ -374,6 +374,8 @@ async def inventory_summary(
             "interfaces": None, "transceivers": None, "neighbors": None,
             "mac_count": None, "error_interfaces": None,
             "transceiver_alarms": None, "transceiver_problems": [], "transceiver_unjudged": 0,
+            # 細項：{介面: 問題清單（[] = 正常，None = 判不出來）}、[(編號, 狀態)]
+            "transceiver_units": {}, "power_units": [], "fan_units": [],
             "last_collected_at": None, "failed_items": [],
             # 目前的資料裡由 AI 解析出來的項目（一般解析器讀不出來）
             "ai_items": [],
@@ -451,6 +453,28 @@ async def inventory_summary(
             if (status or "").lower() in good:
                 entry[key]["ok"] += count
 
+    # 電源 / 風扇一個一個列出來：驗收以每一個為單位
+    for key, api_name, id_column in (
+        ("fan_units", "get_fan", "fan_id"), ("power_units", "get_power", "ps_id"),
+    ):
+        model = TYPED_REPO_MAP[api_name].model
+        for device_id, part, status in (
+            await session.execute(
+                select(
+                    LatestCollectionBatch.device_id, getattr(model, id_column), model.status,
+                )
+                .join(model, model.batch_id == LatestCollectionBatch.batch_id)
+                .where(
+                    LatestCollectionBatch.maintenance_id == maintenance_id,
+                    LatestCollectionBatch.collection_type == api_name,
+                    LatestCollectionBatch.device_id.is_not(None),
+                )
+                .order_by(model.id)
+            )
+        ).all():
+            if device_id in summary:
+                summary[device_id][key].append((str(part or ""), status or ""))
+
     # 單純計數的項目
     for key, api_name in (
         ("mac_count", "get_mac_table"),
@@ -499,6 +523,14 @@ async def inventory_summary(
         interfaces.setdefault(device_id, set()).add(record.interface_name)
         link_up = _interface_key(record.interface_name) not in down.get(device_id, ())
         issues = transceiver_issues(record, link_up)
+        if device_id in summary:
+            # 一個介面有好幾個通道：有一個判得出來就算判得出來，問題合在一起
+            units = summary[device_id]["transceiver_units"]
+            before = units.get(record.interface_name, None)
+            if record.interface_name not in units or before is None:
+                units[record.interface_name] = None if issues is None else list(issues)
+            elif issues:
+                before.extend(i for i in issues if i not in before)
         if issues is None:
             unjudged.setdefault(device_id, set()).add(record.interface_name)
         if issues is not None:

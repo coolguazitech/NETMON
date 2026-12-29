@@ -147,11 +147,11 @@ class Device(Base):
     in_acceptance: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=text("1"),
     )
-    # 這台是 Client 的閘道：只有閘道會被撈 ARP 表，用來把 MAC 配上 IP。
+    # 這台是 Client 的 Router：只有 Router 會被撈 ARP 表，用來把 MAC 配上 IP。
     is_gateway: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("0"),
     )
-    # 這台的 UPLINK 要有四條才算過（沒標的只要兩條）。
+    # 已經不用了（每台都是兩條在用就夠）；欄位留著，舊資料庫不用再動一次。
     four_uplinks: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("0"),
     )
@@ -548,7 +548,7 @@ class MacTableRecord(Base):
 
 
 class ArpRecord(Base):
-    """閘道設備的 ARP 表：IP 對應的 MAC。"""
+    """Router 設備的 ARP 表：IP 對應的 MAC。"""
 
     __tablename__ = "arp_records"
 

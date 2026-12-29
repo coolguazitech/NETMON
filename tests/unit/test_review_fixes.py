@@ -210,14 +210,14 @@ def test_a_ping_reply_without_a_result_table_is_not_a_crash() -> None:
     assert parse_ping_response('{"result": null}') == []
 
 
-def test_one_lost_ping_at_the_start_does_not_excuse_a_client_forever():
-    """基準記成不通的，之後看過它通就改回通：第一次剛好掉封包不算「本來就不通」。"""
+def test_a_baseline_that_did_not_answer_is_not_quietly_turned_into_one_that_did():
+    """基準記成不通的就是不通：之後通了算和基準不一樣，由人換基準，系統不自己改。"""
     import inspect
 
     from app.services.case_service import CaseService
 
     source = inspect.getsource(CaseService.record_first_pings)
-    assert "first_ping_reachable.is_(False)" in source and "last_ping_reachable.is_(True)" in source
+    assert "first_ping_reachable=True" not in source
 
 
 def test_only_port_names_reach_the_ai_from_neighbour_reports():

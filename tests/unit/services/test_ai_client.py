@@ -149,7 +149,7 @@ async def test_requests_are_spaced_out():
     assert all(gap >= 0.045 for gap in gaps), gaps
 
 
-# ── 閘道只回文字、或說太頻繁 ─────────────────────────────────────
+# ── Router 只回文字、或說太頻繁 ─────────────────────────────────────
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,404 @@
+"""直接 SSH 到交換器下指令（取代設備 API）。
+
+設備 API 很慢，所以改成自己登入交換器。重點是「不要把交換器打掛」：
+
+- 一台交換器同時只開一條連線，指令一個一個下。同一輪要撈好幾個項目時共用同一條
+  連線（登入一次），閒置幾秒沒人用就登出關掉，不留 session 在交換器上。
+- 全部加起來同時開著的連線有上限（SSH__MAX_SESSIONS）。
+- 帳號密碼錯的時候不能一台一台試下去（會把帳號鎖住）：連續幾台都登入失敗就整個
+  停一陣子。單一台連不上或逾時，也先讓它休息一下再問。
+
+指令照廠牌寫在 COMMANDS。登入、等提示字元、關分頁、登出用 Netmiko 各廠牌的驅動
+（它是同步的，所以每條連線在自己的執行緒裡跑）。回來的畫面交給原本解析設備 API 畫面的解析器（內容是同一種
+CLI 畫面）。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.core.config import settings
+from app.core.enums import DeviceType
+from app.fetchers.base import BaseFetcher, FetchContext, FetchResult
+from app.fetchers.clean import clean
+
+logger = logging.getLogger(__name__)
+
+# 項目 → 廠牌 → 要下的指令（照順序，畫面接在一起）
+COMMANDS: dict[str, dict[DeviceType, list[str]]] = {
+    "get_static_acl": {
+        DeviceType.HPE: ["display current-configuration | include interface|filter|#"],
+        DeviceType.CISCO_NXOS: ["show running-config | include interface|access-group|!"],
+        DeviceType.CISCO_IOS: ["show running-config | include interface|access-group|!"],
+    },
+    "get_dynamic_acl": {
+        DeviceType.HPE: ["display mac-authentication connection"],
+        DeviceType.CISCO_NXOS: ["show dot1x all det"],
+        DeviceType.CISCO_IOS: ["show authentication sessions method mab details"],
+    },
+    "get_gbic_details": {
+        DeviceType.HPE: ["display transceiver diagnosis interface"],
+        DeviceType.CISCO_NXOS: ["show interface transceiver details"],
+        DeviceType.CISCO_IOS: ["show interfaces transceiver detail"],
+    },
+    "get_version": {
+        DeviceType.HPE: ["display install active"],
+        DeviceType.CISCO_NXOS: ["show install active"],
+        DeviceType.CISCO_IOS: ["show install active"],
+    },
+}
+
+# 各廠牌的登入、提示字元、關分頁、登出都交給 Netmiko 的驅動
+_PLATFORM: dict[DeviceType, str] = {
+    DeviceType.HPE: "hp_comware",
+    DeviceType.CISCO_NXOS: "cisco_nxos",
+    DeviceType.CISCO_IOS: "cisco_ios",
+}
+# 設備說這個指令不能下
+_REFUSED = re.compile(
+    r"% ?(?:Invalid|Incomplete|Ambiguous|Unrecognized|Unknown|Too many|Wrong parameter)"
+    r"|Invalid command|Syntax error", re.I,
+)
+
+
+class SshError(Exception):
+    """SSH 撈取失敗。unresponsive：這台短時間內再問也一樣。refused：設備不讓這個帳號登入。"""
+
+    def __init__(self, message: str, unresponsive: bool = False, refused: bool = False) -> None:
+        super().__init__(message)
+        self.unresponsive = unresponsive
+        self.refused = refused
+
+
+_drivers: dict[str, Any] = {}
+
+
+def _driver(platform: str) -> Any:
+    """Netmiko 這個廠牌的驅動，改兩個登入時的行為。"""
+    if platform in _drivers:
+        return _drivers[platform]
+    import paramiko
+    from netmiko.ssh_dispatcher import ssh_dispatcher
+
+    class Client(paramiko.SSHClient):
+        def _auth(self, username: str, password: str, *args: Any, **kwargs: Any) -> None:
+            if not settings.ssh.keyboard_interactive:
+                # 先試密碼；設備只收問答式的話 Paramiko 會自己改用問答式再試一次
+                return super()._auth(username, password, *args, **kwargs)
+            # 一開始就用問答式：設備問什麼都回密碼（帳號已經給了）
+            self._transport.auth_interactive(
+                username, lambda title, instructions, prompts: [password for _ in prompts],
+            )
+
+    class Driver(ssh_dispatcher(platform)):  # type: ignore[misc]
+        def _get_ssh_client_instance(self) -> Any:
+            return Client()
+
+        def _try_session_preparation(self, force_data: bool = True) -> None:
+            # 登入後沒等到提示字元（例如設備要求先改密碼）：直接掛斷。
+            # Netmiko 原本會先送登出指令，那等於對著一個不認得的問題亂回答
+            try:
+                if force_data:
+                    self.write_channel(self.RETURN)
+                    time.sleep(0.1)
+                self.session_preparation()
+            except Exception:
+                self.paramiko_cleanup()
+                raise
+
+    _drivers[platform] = Driver
+    return Driver
+
+
+def _login(ip: str, vendor: DeviceType) -> Any:
+    """登入一台交換器（會卡住，要在執行緒裡跑）：等提示字元、關分頁。"""
+    from netmiko.exceptions import NetmikoAuthenticationException
+    from paramiko.ssh_exception import AuthenticationException
+
+    cfg = settings.ssh
+    platform = _PLATFORM[vendor]
+    try:
+        conn = _driver(platform)(
+            device_type=platform, host=ip, port=cfg.port,
+            username=cfg.username, password=cfg.password, secret=cfg.enable_password,
+            use_keys=False, allow_agent=False, ssh_strict=False, system_host_keys=False,
+            conn_timeout=cfg.connect_timeout, auth_timeout=cfg.connect_timeout,
+            banner_timeout=cfg.connect_timeout, keepalive=0,
+        )
+    except (NetmikoAuthenticationException, AuthenticationException) as e:
+        raise SshError("SSH 登入被拒絕：帳號或密碼不對", refused=True) from e
+    except Exception as e:
+        # 訊息只留第一行：Netmiko 的說明很長
+        reason = (str(e).strip().split("\n")[0] or type(e).__name__)[:160]
+        raise SshError(f"SSH 連不上或登入後沒有拿到提示字元：{reason}", unresponsive=True) from e
+    try:
+        if cfg.enable_password and not conn.check_enable_mode():
+            conn.enable()
+    except Exception as e:
+        _logout(conn)
+        raise SshError("進不了特權模式（SSH__ENABLE_PASSWORD）") from e
+    return conn
+
+
+def _ask(conn: Any, command: str, timeout: float) -> str:
+    from netmiko.exceptions import ReadTimeout
+
+    try:
+        screen = conn.send_command(command, read_timeout=timeout, strip_prompt=True, strip_command=True)
+    except ReadTimeout as e:
+        raise SshError(f"等了 {timeout:g} 秒，設備沒有回到提示字元", unresponsive=True) from e
+    except Exception as e:
+        reason = (str(e).strip().split("\n")[0] or type(e).__name__)[:160]
+        raise SshError(f"連線中斷：{reason}", unresponsive=True) from e
+    screen = str(screen or "")
+    if _REFUSED.search(screen[:300]):
+        raise SshError(f"設備不接受這個指令：{command}（{screen.strip()[:120]}）")
+    return screen
+
+
+def _logout(conn: Any) -> None:
+    """登出再關連線：不留 session 在交換器上。"""
+    try:
+        conn.cleanup()      # 送出登出指令
+        # 給設備一點時間自己把 session 收掉，再關連線
+        channel = conn.remote_conn
+        until = time.monotonic() + 1.5
+        while (
+            channel is not None and not channel.closed
+            and not channel.exit_status_ready() and time.monotonic() < until
+        ):
+            time.sleep(0.05)
+    except Exception:
+        pass
+    try:
+        conn.paramiko_cleanup()
+    except Exception:
+        try:
+            conn.remote_conn_pre.close()
+        except Exception:
+            pass
+
+
+@dataclass
+class _Session:
+    """一台交換器上的一條連線（登入之後）。"""
+
+    conn: Any
+    last_used: float = field(default_factory=time.monotonic)
+
+
+_AUTH_PAUSED = "好幾台設備都拒絕登入，先暫停 SSH，免得把帳號鎖住；請確認帳號密碼"
+# 多久內登入成功過，才算「帳密是對的」
+_AUTH_PROVEN_SECONDS = 900.0
+
+
+class SshPool:
+    """所有交換器的 SSH 連線：一台一條、總數有上限、閒置就關。"""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, _Session] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._slots: asyncio.Semaphore | None = None
+        self._closers: dict[str, asyncio.Task[None]] = {}
+        # 這台什麼時候之前先不要再問（連不上、逾時）
+        self._resting: dict[str, tuple[float, str]] = {}
+        # 連續幾台登入失敗；到上限就整個停到這個時間
+        self._auth_failures = 0
+        self._auth_blocked_until = 0.0
+        self._pool: ThreadPoolExecutor | None = None
+        self._auth_trips = 0
+        # 上一次登入成功的時間：近期成功過才放心同時登入很多台
+        self._auth_ok_at = float("-inf")
+        self._canary = asyncio.Lock()
+
+    def _slot(self) -> asyncio.Semaphore:
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(max(1, settings.ssh.max_sessions))
+        return self._slots
+
+    def _threads(self) -> ThreadPoolExecutor:
+        # Netmiko 是同步的：一條連線佔一條執行緒，另外留幾條給登出
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(
+                max_workers=max(1, settings.ssh.max_sessions) + 4, thread_name_prefix="ssh",
+            )
+        return self._pool
+
+    async def _in_thread(self, func: Any, *args: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(self._threads(), func, *args)
+
+    async def _login_cancel_safe(self, ip: str, vendor: DeviceType) -> Any:
+        """登入。等的人中途放棄（整台設備逾時被取消）的話，登入成功後馬上登出，
+        不把一條沒人管的 session 留在交換器上。"""
+        work = self._threads().submit(_login, ip, vendor)
+        try:
+            return await asyncio.wrap_future(work)
+        except asyncio.CancelledError:
+            def hang_up(done: Any) -> None:
+                if not done.cancelled() and done.exception() is None:
+                    self._threads().submit(_logout, done.result())
+            work.add_done_callback(hang_up)
+            raise
+
+    def _auth_proven(self) -> bool:
+        return time.monotonic() - self._auth_ok_at < _AUTH_PROVEN_SECONDS
+
+    async def _open(self, ip: str, vendor: DeviceType) -> _Session:
+        cfg = settings.ssh
+        if not cfg.username or not cfg.password:
+            raise SshError("沒有設定 SSH 帳號密碼（SSH__USERNAME / SSH__PASSWORD）")
+        if cfg.auth_failure_limit <= 0 or self._auth_proven():
+            return await self._open_once(ip, vendor)
+        # 還不知道帳密對不對（剛啟動、剛被拒絕過、很久沒登入）：一次只試一台。
+        # 不然帳密錯的時候，同時送出去的幾十個登入會一起失敗，直接把帳號鎖住
+        async with self._canary:
+            if time.monotonic() < self._auth_blocked_until:
+                raise SshError(_AUTH_PAUSED)
+            return await self._open_once(ip, vendor)
+
+    async def _open_once(self, ip: str, vendor: DeviceType) -> _Session:
+        cfg = settings.ssh
+        try:
+            conn = await self._login_cancel_safe(ip, vendor)
+        except SshError as e:
+            if e.refused:
+                self._auth_ok_at = float("-inf")
+                self._auth_failures += 1
+                # 這一台先放一下（和沒回應的一樣久），下一輪照常再試：
+                # 換設備的空窗期登不進去是正常的，不能久久不試
+                self._resting[ip] = (time.monotonic() + cfg.rest_seconds, "這台拒絕登入")
+                if 0 < cfg.auth_failure_limit <= self._auth_failures:
+                    # 每暫停一次就加倍，最長一小時；之後每次暫停結束只再試一台
+                    pause = min(3600.0, cfg.auth_cooldown_seconds * 2 ** self._auth_trips)
+                    self._auth_trips += 1
+                    self._auth_blocked_until = time.monotonic() + pause
+                    logger.error(
+                        "SSH login refused by %d devices in a row; pausing all SSH logins for %ds "
+                        "so the account is not locked out",
+                        self._auth_failures, pause,
+                    )
+            raise
+        self._auth_failures = 0
+        self._auth_trips = 0
+        self._auth_ok_at = time.monotonic()
+        return _Session(conn=conn)
+
+    async def _close(self, ip: str) -> None:
+        session = self._sessions.pop(ip, None)
+        if session is not None:
+            try:
+                await self._in_thread(_logout, session.conn)
+            finally:
+                self._slot().release()
+
+    async def _close_when_idle(self, ip: str) -> None:
+        idle = max(0.0, settings.ssh.idle_seconds)
+        while True:
+            await asyncio.sleep(idle or 0.01)
+            session = self._sessions.get(ip)
+            if session is None:
+                return
+            lock = self._locks[ip]
+            if lock.locked() or time.monotonic() - session.last_used < idle:
+                continue
+            async with lock:
+                await self._close(ip)
+            return
+
+    async def run(self, ip: str, vendor: DeviceType, commands: list[str]) -> str:
+        """在這台交換器上照順序下這幾個指令，回傳接在一起的畫面。"""
+        cfg = settings.ssh
+        now = time.monotonic()
+        if now < self._auth_blocked_until:
+            raise SshError(_AUTH_PAUSED)
+        resting = self._resting.get(ip)
+        if resting and now < resting[0]:
+            raise SshError(f"這台先不再問（{resting[1]}）", unresponsive=True)
+
+        lock = self._locks.setdefault(ip, asyncio.Lock())
+        async with lock:
+            session = self._sessions.get(ip)
+            try:
+                if session is None:
+                    await self._slot().acquire()
+                    try:
+                        session = await self._open(ip, vendor)
+                    except BaseException:
+                        self._slot().release()
+                        raise
+                    self._sessions[ip] = session
+                screens = []
+                for command in commands:
+                    screens.append(await self._in_thread(_ask, session.conn, command, cfg.command_timeout))
+                    session.last_used = time.monotonic()
+            except SshError as e:
+                if e.unresponsive:
+                    self._resting[ip] = (time.monotonic() + cfg.rest_seconds, str(e))
+                    await self._close(ip)   # 這條連線的畫面已經對不上了，不能再用
+                raise
+            except BaseException:
+                await self._close(ip)
+                raise
+            self._resting.pop(ip, None)
+        task = self._closers.get(ip)
+        if task is None or task.done():
+            self._closers[ip] = asyncio.create_task(self._close_when_idle(ip))
+        return "\n".join(screens)
+
+    async def done_with(self, ip: str) -> None:
+        """這台這一輪問完了：馬上登出，位子讓給下一台（不等閒置時間）。"""
+        if ip not in self._sessions:
+            return
+        lock = self._locks.setdefault(ip, asyncio.Lock())
+        async with lock:
+            await self._close(ip)
+
+    async def close_all(self) -> None:
+        """全部登出（一輪撈完、或程式要關的時候）。"""
+        for task in self._closers.values():
+            task.cancel()
+        self._closers.clear()
+        for ip in list(self._sessions):
+            lock = self._locks.setdefault(ip, asyncio.Lock())
+            async with lock:
+                await self._close(ip)
+
+    @property
+    def open_sessions(self) -> int:
+        return len(self._sessions)
+
+
+ssh_pool = SshPool()
+
+
+def uses_ssh(fetch_type: str) -> bool:
+    """這個項目現在是不是走 SSH。"""
+    return settings.ssh.enabled and fetch_type in COMMANDS
+
+
+class SshFetcher(BaseFetcher):
+    """用 SSH 下指令撈一個項目。"""
+
+    def __init__(self, fetch_type: str, pool: SshPool | None = None) -> None:
+        self.fetch_type = fetch_type
+        self._pool = pool or ssh_pool
+
+    async def fetch(self, ctx: FetchContext) -> FetchResult:
+        commands = COMMANDS.get(self.fetch_type, {}).get(ctx.device_type)
+        if not commands:
+            return FetchResult(
+                raw_output="", success=False,
+                error=f"{self.fetch_type}: {ctx.device_type.value} 沒有設定 SSH 指令",
+            )
+        try:
+            screen = await self._pool.run(ctx.switch_ip, ctx.device_type, commands)
+        except SshError as e:
+            return FetchResult(
+                raw_output="", success=False, error=str(e), unresponsive=e.unresponsive,
+            )
+        return FetchResult(raw_output=clean(screen))

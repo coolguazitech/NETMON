@@ -14,7 +14,7 @@
       <span
         v-if="inventory.first_full_collect" class="text-xs text-slate-500"
         title="第一次完整撈取的結果，之後都和它比" data-test="baseline-at"
-      >· 維修前快照 {{ formatTime(inventory.first_full_collect) }}</span>
+      >· 第一次快照 {{ formatTime(inventory.first_full_collect) }}</span>
 
       <!-- 工具列：主要動作只有「撈取全部」；其他的收進選單 -->
       <div class="ml-auto flex flex-wrap items-center gap-2" v-if="devices.length">
@@ -89,7 +89,7 @@
       class="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-100"
       data-test="baseline-banner"
     >
-      <span>還沒做第一次快照。它會當成維修前的基準；做過之後，系統才會照設定的頻率自動撈取。</span>
+      <span>還沒做第一次快照。它會當成之後拿來比的基準；做過之後，系統才會照設定的頻率自動撈取。</span>
       <button v-if="canWrite" class="btn-go" data-test="baseline-start" @click="startCollect('full')">做第一次快照</button>
     </div>
 
@@ -186,7 +186,7 @@
         </div>
       </div>
 
-      <!-- 勾選後：要不要列入設備驗收、是不是閘道 -->
+      <!-- 勾選後：要不要列入設備驗收、是不是 Router -->
       <div
         v-if="picked.size"
         class="flex flex-wrap items-center gap-2 mb-2 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs"
@@ -203,19 +203,11 @@
         <span class="text-slate-500">|</span>
         <button
           class="btn-quiet"
-          title="客戶端的閘道：系統會向它撈 ARP 表，把客戶端的 MAC 配上 IP"
+          title="客戶端的 Router：系統會向它撈 ARP 表，把客戶端的 MAC 配上 IP"
           data-test="mark-gateway"
           @click="setGateway(true)"
-        >設為閘道</button>
-        <button class="btn-quiet" data-test="unmark-gateway" @click="setGateway(false)">取消閘道</button>
-        <span class="text-slate-500">|</span>
-        <button
-          class="btn-quiet"
-          title="這幾台要有四條 UPLINK 才算通過（沒標的只要兩條）"
-          data-test="mark-four"
-          @click="setFourUplinks(true)"
-        >UPLINK 四條</button>
-        <button class="btn-quiet" title="改回只要兩條 UPLINK" data-test="unmark-four" @click="setFourUplinks(false)">UPLINK 兩條</button>
+        >設為 Router</button>
+        <button class="btn-quiet" data-test="unmark-gateway" @click="setGateway(false)">取消 Router</button>
         <span class="text-slate-500">|</span>
         <button
           class="btn-quiet hover:!text-red-300"
@@ -292,22 +284,16 @@
                     <span
                       v-if="d.in_acceptance === false"
                       class="tag ml-1.5 font-sans"
-                      title="不列入設備驗收（被換掉或下線的設備）。照常 Ping、照常撈取，它身上的客戶端仍是維修前的基準。"
+                      title="不列入設備驗收（被換掉或下線的設備）。照常 Ping、照常撈取，它身上的客戶端照樣和基準快照比。"
                       :data-test="'out-' + d.ip_address"
                     >不列入驗收</span>
                     <span
                       v-if="d.is_gateway"
                       class="tag ml-1.5 font-sans"
                       :class="{ bad: d.gateway_role_wrong }"
-                      :title="d.gateway_role_wrong ? '閘道的角色必須是 RT：請取消這台的閘道' : '客戶端的閘道：系統會向它撈 ARP 表，把客戶端的 MAC 配上 IP'"
+                      :title="d.gateway_role_wrong ? 'Router 的角色必須是 RT：請取消這台的 Router' : '客戶端的 Router：系統會向它撈 ARP 表，把客戶端的 MAC 配上 IP'"
                       :data-test="'gateway-' + d.ip_address"
-                    >閘道</span>
-                    <span
-                      v-if="d.four_uplinks"
-                      class="tag ml-1.5 font-sans"
-                      title="要有四條 UPLINK 才算通過"
-                      :data-test="'four-' + d.ip_address"
-                    >4 UPLINK</span>
+                    >Router</span>
                     <span
                       v-if="d.probe_status !== 'ok'"
                       class="tag ml-1.5 font-sans"
@@ -323,18 +309,18 @@
                     >!</span>
                   </td>
                   <td class="td whitespace-nowrap" :class="d.gateway_role_wrong ? 'text-red-400 font-semibold' : d.role ? 'text-slate-300' : 'text-slate-600'"
-                      :title="d.gateway_role_wrong ? '被列為閘道，但角色不是 RT' : d.hostname && !d.role ? '名稱不符合命名規則' : ''" :data-test="'role-' + d.ip_address">{{ d.role || '—' }}</td>
+                      :title="d.gateway_role_wrong ? '被列為 Router，但角色不是 RT' : d.hostname && !d.role ? '名稱不符合命名規則' : ''" :data-test="'role-' + d.ip_address">{{ d.role || '—' }}</td>
                   <td class="td text-slate-300">
                     <span class="whitespace-nowrap">{{ d.model || '—' }}</span>
                     <span v-if="d.vendor" class="text-slate-500 whitespace-nowrap"> · {{ d.vendor }}</span>
                   </td>
                   <td class="td max-w-[11rem]">
-                    <!-- 有標準時先講結論（符不符合、標準是什麼），設備回報的原始字串放第二行 -->
-                    <!-- 標準可能很長（整串檔名）：結論一定完整顯示，標準放不下就截斷，滑鼠停上去看全文 -->
+                    <!-- 有標準時只講結論（符不符合），一行；標準和設備回報的原始字串滑鼠停上去看 -->
                     <div
                       v-if="verdictOf(d)"
-                      class="flex items-baseline gap-1 min-w-0"
+                      class="flex items-baseline gap-1 min-w-0 whitespace-nowrap"
                       :class="VERDICT_TEXT[verdictOf(d).tone]"
+                      :title="['標準 ' + summaryOf(d).version_check.standard, '設備 ' + (summaryOf(d)?.version || '—'), flagHint(d, 'version')].filter(Boolean).join('\n')"
                       :data-test="'verdict-text-' + d.ip_address"
                     >
                       <span
@@ -344,13 +330,8 @@
                         :data-test="'verdict-' + d.ip_address"
                       ><i v-if="VERDICT_ICON[verdictOf(d).tone]" class="ico" :class="VERDICT_ICON[verdictOf(d).tone]"></i><template v-else>{{ verdictOf(d).mark }}</template></span>
                       <span class="shrink-0 whitespace-nowrap">{{ verdictOf(d).label }}</span>
-                      <span
-                        class="truncate text-slate-500"
-                        :title="'標準 ' + summaryOf(d).version_check.standard"
-                        :data-test="'standard-' + d.ip_address"
-                      >· 標準 {{ summaryOf(d).version_check.standard }}</span>
                     </div>
-                    <div class="flex items-center gap-1.5" :class="verdictOf(d) ? 'text-[12px] opacity-70' : ''">
+                    <div v-else class="flex items-center gap-1.5">
                       <span
                         class="block truncate"
                         :class="flagClass(d, 'version')"
@@ -499,7 +480,7 @@
           </div>
           <div class="px-5 py-4">
             <p class="mb-3 text-xs text-amber-200/90 leading-relaxed" data-test="add-upstream-note">
-              清單要包含上游設備，一路到核心／閘道；閘道的 IP 填在下面那一格（是一對時兩台都填；閘道也要汰換時，新舊共四台都填）。
+              清單要包含上游設備，一路到核心／Router；Router 的 IP 填在下面那一格（是一對時兩台都填；Router 也要汰換時，新舊共四台都填）。
             </p>
             <AddForm
               :fab="inventory.tenant_group"
@@ -660,9 +641,7 @@ const filters = computed(() => {
   const out = devices.value.filter((d) => d.in_acceptance === false).length
   if (out) list.push({ key: 'out', label: '不列入驗收', count: out })
   const gateways = devices.value.filter((d) => d.is_gateway).length
-  if (gateways) list.push({ key: 'gateway', label: '閘道', count: gateways })
-  const four = devices.value.filter((d) => d.four_uplinks).length
-  if (four) list.push({ key: 'four', label: '4 UPLINK', count: four })
+  if (gateways) list.push({ key: 'gateway', label: 'Router', count: gateways })
   return list
 })
 
@@ -673,7 +652,6 @@ const visibleDevices = computed(() => {
     if (filter.value === 'unreachable' && d.probe_status !== 'unreachable') return false
     if (filter.value === 'out' && d.in_acceptance !== false) return false
     if (filter.value === 'gateway' && !d.is_gateway) return false
-    if (filter.value === 'four' && !d.four_uplinks) return false
     if (!term) return true
     return [d.ip_address, d.hostname, d.serial_number, d.model, d.vendor]
       .some((v) => (v || '').toLowerCase().includes(term))
@@ -762,13 +740,12 @@ async function standardsSaved() {
 }
 
 
-async function addDevices({ ips, gatewayIps, fourUplinkIps, tenantGroup }) {
+async function addDevices({ ips, gatewayIps, tenantGroup }) {
   adding.value = true
   try {
     const { data } = await api.post(`/inventory/${maintenanceId.value}/devices`, {
       ips,
       gateway_ips: gatewayIps || '',
-      four_uplink_ips: fourUplinkIps || '',
       tenant_group: tenantGroup,
       discover: true,
     })
@@ -913,27 +890,14 @@ async function setGateway(isGateway) {
   }
 }
 
-async function setFourUplinks(fourUplinks) {
-  try {
-    await api.put(`/inventory/${maintenanceId.value}/four-uplinks`, {
-      device_ids: [...picked.value],
-      four_uplinks: fourUplinks,
-    })
-    picked.value = new Set()
-    await loadInventory()
-  } catch (e) {
-    showMessage(errorText(e, '操作失敗'), 'error')
-  }
-}
-
 /** 移除前的提醒：這台撈到的資料會一起刪掉，以及會連帶變動的判定。 */
 function removalWarning(device, impact) {
   const lines = [`從清單移除 ${device.hostname || device.ip_address}？這台撈到的資料會一起刪掉。`]
   if (impact?.clients) lines.push(`・${impact.clients} 個客戶端現在接在這台上，會一起從客戶端清單移除`)
   if (impact?.is_gateway) {
     lines.push(impact.other_gateways
-      ? '・它是閘道：之後只靠其他閘道查客戶端的 IP'
-      : '・它是唯一的閘道：移除後查不到客戶端的 IP')
+      ? '・它是 Router：之後只靠其他 Router 查客戶端的 IP'
+      : '・它是唯一的 Router：移除後查不到客戶端的 IP')
   }
   if (impact?.downstream) lines.push(`・${impact.downstream} 台設備的上游是它：它們的上游會變成不在清單裡，要再看一次 UPLINK`)
   if (impact?.pair_with?.length) lines.push(`・它和 ${impact.pair_with.join('、')} 是確認過的上游對，這一對會解散`)
@@ -1063,7 +1027,7 @@ const basics = computed(() => {
     { label: '廠牌', value: d.vendor || '—' },
     { label: '序號', value: d.serial_number || '—', mono: true },
     { label: '連線', value: status.label, tone: status.tone === 'bad' ? 'bad' : status.tone === 'warn' ? 'warn' : '' },
-    { label: '閘道', value: d.is_gateway ? (d.gateway_role_wrong ? '是（角色不是 RT）' : '是') : '否', tone: d.gateway_role_wrong ? 'bad' : '' },
+    { label: 'Router', value: d.is_gateway ? (d.gateway_role_wrong ? '是（角色不是 RT）' : '是') : '否', tone: d.gateway_role_wrong ? 'bad' : '' },
     { label: '驗收', value: d.in_acceptance === false ? '不列入' : '列入' },
     { label: '資料更新', value: formatTime(s.last_collected_at) || '—' },
   ]

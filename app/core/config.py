@@ -32,6 +32,41 @@ class FetcherSourceConfig(BaseModel):
     dapi: SourceConfig = SourceConfig()
 
 
+class SshConfig(BaseModel):
+    """直接 SSH 到交換器下指令（取代設備 API）。
+
+    .env 範例::
+
+        SSH__ENABLED=true
+        SSH__USERNAME=...
+        SSH__PASSWORD=...
+        SSH__MAX_SESSIONS=20        # 全部設備加起來同時最多開幾條連線
+    """
+
+    # 版本、ACL、光模組一律由系統自己登入設備撈。關掉只給測試用（改走模擬的 HTTP 來源）
+    enabled: bool = True
+    username: str = ""
+    password: str = ""
+    # Cisco 登入後停在 > 的帳號，進特權模式用的密碼（大多數唯讀帳號不需要）
+    enable_password: str = ""
+    # 設備只收問答式（keyboard-interactive）驗證、而且先試密碼會被它斷線時才開
+    keyboard_interactive: bool = False
+    port: int = 22
+    # 連線＋登入最多等幾秒；一個指令最多等幾秒
+    connect_timeout: float = 10.0
+    command_timeout: float = 60.0
+    # 全部設備加起來同時最多幾條連線（一台設備永遠只有一條）
+    max_sessions: int = 50
+    # 連線閒置幾秒就登出：同一輪的幾個項目共用一條，用完不留 session 在設備上
+    idle_seconds: float = 3.0
+    # 連不上、逾時的設備先休息幾秒再問
+    rest_seconds: float = 60.0
+    # 預設關（0）：哪一台登不進去就跳過那一台，其他照撈。
+    # 帳號會因為登入失敗被鎖的環境才開：連續幾台登入被拒就整個暫停，暫停幾秒
+    auth_failure_limit: int = 0
+    auth_cooldown_seconds: int = 300
+
+
 class NmsPingConfig(BaseModel):
     """NMS Ping per-tenant config.
 
@@ -99,7 +134,7 @@ class FetcherEndpointConfig(BaseModel):
     get_error_count: str = "/switch/network/get_interface_error_count/{switch_ip}"
     get_static_acl: str = "/switch/network/get_static_acl/{switch_ip}"
     get_dynamic_acl: str = "/switch/network/get_dynamic_acl/{switch_ip}"
-    # ARP 表：只對閘道設備撈（SNMP 撈不到時才走這裡）
+    # ARP 表：只對 Router 設備撈（SNMP 撈不到時才走這裡）
     get_arp_table: str = "/switch/network/get_arp_table/{switch_ip}"
     # DAPI (7) — per-device-type，IP 透過 ?hosts={switch_ip} 顯式帶入
     get_mac_table: str | dict[str, str] = {
@@ -214,6 +249,9 @@ class Settings(BaseSettings):
 
     # Fetcher Endpoints (per-fetcher endpoint templates)
     fetcher_endpoint: FetcherEndpointConfig = FetcherEndpointConfig()
+
+    # 直接 SSH 到交換器（取代設備 API）
+    ssh: SshConfig = SshConfig()
 
     # NMS Ping (per-tenant base_url + 統一 endpoint)
     nmsping: NmsPingConfig = NmsPingConfig()

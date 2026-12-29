@@ -64,7 +64,7 @@ STATUS_FAIL = "fail"
 STATUS_OK = "ok"
 STATUS_PENDING = "pending"
 STATUS_ORDER = (STATUS_FAIL, STATUS_PENDING, STATUS_OK)
-FILTER_IGNORED = "ignored"   # 使用者略過的：只影響排序，照常監控、照常算
+FILTER_IGNORED = "ignored"   # 使用者略過的：照常監控，不算在通過 / 不通過裡
 FILTERS = (*STATUS_ORDER, FILTER_IGNORED)
 
 # 格子的狀態
@@ -165,6 +165,11 @@ class Analysis:
     new: bool = False          # 專案的第一次快照裡還沒有它
     # 最新一次沒撈到、所以這次沒辦法核對的指標
     not_collected: list[str] = field(default_factory=list)
+    # 基準那一張沒有值、現在有了的指標（不是壞事，但要人重選基準）
+    gained: list[str] = field(default_factory=list)
+    # 基準沒有值、現在也沒有的指標：和基準一樣所以不影響結果，但可能是一直沒撈到，
+    # 要讓人看得到
+    blank: list[str] = field(default_factory=list)
     # 這次才第一次看到值的指標（要記成基準；不進 change_flags）
     learned: dict[str, Any] = field(default_factory=dict)
     # 最新一次有值的指標和它的值（還沒定基準時、人工通過時拿來當基準；不進 change_flags）
@@ -193,6 +198,8 @@ class Analysis:
         flags["ping_reachable"] = self.ping_fail
         flags[MISSING_FLAG] = self.missing
         flags["_lost"] = list(self.lost)
+        flags["_gained"] = list(self.gained)
+        flags["_blank"] = list(self.blank)
         flags["_uncertain"] = self.uncertain
         flags[OUTSIDE_FLAG] = self.outside
         flags[SUSPECT_FLAG] = self.suspect
@@ -258,16 +265,30 @@ def analyze(
     addresses = [ip for ip in (_value(s, "ip_address") for s in snapshots) if ip]
     result.ip_changed = bool(addresses) and addresses[0] != addresses[-1]
 
+    # 基準是「一張」快照：已經記下基準的用記下的；還沒有的，用第一張位置確定的
+    # （位置可疑的不當基準）。那一張沒有值的指標，之後才有值不補進基準 —
+    # 那是「基準沒有、現在有了」，要人重選基準
+    has_base = any((baseline or {}).get(a) is not None for a in INDICATORS if a not in LOCATION)
+    base_record: Any = None
+    if not has_base:
+        base_record = next((
+            r for r in snapshots
+            if _data(r).get("location") != "suspect"
+            and any(_value(r, a) is not None for a in INDICATORS)
+        ), None)
+
     for attr in INDICATORS:
         first: Any = _from_baseline(attr, (baseline or {}).get(attr))
         known = first is not None
+        if first is None and base_record is not None and _value(base_record, attr) is not None:
+            first = base_record
         previous: Any = None   # 上一筆有值的快照
         changed: list[int] = []
         for index, record in enumerate(snapshots):
             if _value(record, attr) is None:
                 continue
-            if first is None:
-                # 位置可疑的快照不當基準：等第一筆位置確定的
+            if first is None and attr in LOCATION:
+                # 位置不算指標，只用來標「換了位置」：第一筆位置確定的就是起點
                 if _data(record).get("location") == "suspect":
                     continue
                 first = record
@@ -280,14 +301,33 @@ def analyze(
             result.learned[attr] = _to_baseline(attr, first)
         if first is not None and previous is not None and not _unchanged(attr, first, previous):
             result.differs.append(attr)
-        if first is None or _value(snapshots[-1], attr) is not None:
+        if first is None:
+            if (
+                attr not in LOCATION and _value(snapshots[-1], attr) is not None
+                and (has_base or base_record is not None)
+            ):
+                result.gained.append(attr)
+            elif attr not in LOCATION and _value(snapshots[-1], attr) is None:
+                # 看不到它接在哪裡時，位置以下的指標當然都沒有，不能怪這次沒撈到；
+                # 但基準和現在都沒有值這件事一樣要標出來
+                placed = not (result.missing or result.unseen or result.uncertain or result.outside)
+                if attr in unread and placed:
+                    # 系統知道這次沒撈到：不能當成「它就是沒有」
+                    result.not_collected.append(attr)
+                elif not (
+                    # 介面讀到了，只是設備不回報這個值
+                    attr in ("speed", "duplex") and _value(snapshots[-1], "link_status") is not None
+                ):
+                    result.blank.append(attr)
+            continue
+        if _value(snapshots[-1], attr) is not None:
             continue
         # 整個 Client 消失 / 位置不確定時，位置以下的指標當然都沒有 —
         # 那是同一件事，只報一次
         if result.missing or result.unseen or result.uncertain or result.outside:
             continue
         if attr in unread:
-            # 這次沒撈到，不是它沒有：等下一次，先不判
+            # 系統知道這次沒撈到，不是它沒有：待確認，原因寫哪些沒撈到
             result.not_collected.append(attr)
         elif attr in LOCATION:
             continue  # 位置不算指標：有沒有位置已經由「消失 / 不確定」表示
@@ -316,6 +356,104 @@ def status_of(flags: dict[str, Any] | None, ping: bool | None) -> str:
         STATUS_FAIL if verdict == VERDICT_FAIL
         else STATUS_PENDING if verdict == VERDICT_PENDING else STATUS_OK
     )
+
+
+# Case.status_before_ignore 的寫法：略過前的處理狀態，後面可以多一個記號。
+#   "~"：系統自動略過的（沒有 IP、或只在 Port-Channel / 往上層的介面看得到，而且
+#        從來沒 Ping 通過）。原因不在了就自動取消。
+#   沒有記號：人略過的。系統不會自己動它，只有人能取消。
+#   （"!" 是舊版留下的記號，現在當成人略過的。）
+# 沒被略過時是 None；"-" 表示有人取消過略過，系統不要再自動略過它。
+_IGNORED_WITH_PROBLEM = "!"
+_IGNORED_BY_SYSTEM = "~"
+_KEEP_SHOWN = "-"
+_MARKS = _IGNORED_WITH_PROBLEM + _IGNORED_BY_SYSTEM
+
+
+def ignored_by_system(case: Case | None) -> bool:
+    return (
+        case is not None and case.status == CaseStatus.IGNORED
+        and (case.status_before_ignore or "").endswith(_IGNORED_BY_SYSTEM)
+    )
+
+
+def set_ignored(case: Case, ignored: bool, *, by_system: bool = False) -> bool:
+    """改一個案件的略過狀態；回傳有沒有真的改到。"""
+    if ignored:
+        if case.status == CaseStatus.IGNORED:
+            if by_system or not ignored_by_system(case):
+                return False
+            # 系統略過的，人再按一次略過：變成人略過的，系統之後不再自己取消
+            case.status_before_ignore = case.status_before_ignore.rstrip(_MARKS)
+            return True
+        case.status_before_ignore = case.status.value + (_IGNORED_BY_SYSTEM if by_system else "")
+        case.status = CaseStatus.IGNORED
+        return True
+    if case.status != CaseStatus.IGNORED:
+        return False
+    try:
+        case.status = CaseStatus((case.status_before_ignore or "").rstrip(_MARKS))
+    except ValueError:
+        case.status = CaseStatus.ASSIGNED if case.assignee else CaseStatus.UNASSIGNED
+    # 人取消的：記著，系統不要下一輪又把它略過
+    case.status_before_ignore = None if by_system else _KEEP_SHOWN
+    return True
+
+
+HIDDEN_NO_IP = "no_ip"
+HIDDEN_PORT_CHANNEL = "port_channel"
+
+
+def hidden_reason(flags: dict[str, Any] | None, ping: bool | None, ip: str | None) -> str:
+    """系統自己會略過它的原因（空的 = 不略過）。
+
+    沒有 IP、或只在 Port-Channel / 往上層的介面看得到，而且從來沒有 Ping 通過。
+    以前 Ping 得到的不算：那是真的出了問題。負責人按過通過的也不算。
+    """
+    flags = flags or {}
+    if flags.get("_ever_ok") or flags.get("_accepted"):
+        return ""
+    if status_of(flags, ping) == STATUS_OK:
+        return ""
+    if not (ip or "").strip():
+        return HIDDEN_NO_IP
+    if flags.get(OUTSIDE_FLAG) or flags.get(SUSPECT_FLAG):
+        return HIDDEN_PORT_CHANNEL
+    return ""
+
+
+def _hidden_by_nature(flags: dict[str, Any] | None, ping: bool | None, ip: str | None) -> bool:
+    return bool(hidden_reason(flags, ping, ip))
+
+
+async def sync_ignores(session: AsyncSession, maintenance_id: str) -> tuple[int, int]:
+    """系統自己略過 / 取消略過客戶端。回傳（新略過幾個, 取消幾個）。呼叫的人負責 commit。
+
+    略過：沒有 IP、或只在 Port-Channel / 往上層的介面看得到（它接的設備不在這批
+    裡），而且從來沒 Ping 通過的。取消：系統略過的，原因不在了（拿到 IP、加入了它
+    真正接的設備）。人略過的系統不動，只有人能取消。
+    """
+    rows = (
+        await session.execute(
+            select(Case, MaintenanceMacList.ip_address)
+            .join(MaintenanceMacList, MaintenanceMacList.id == Case.client_id)
+            .where(Case.maintenance_id == maintenance_id)
+            # 旗標剛剛才用 UPDATE 改過：不要用這個連線裡記著的舊值
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    added = lifted = 0
+    for case, ip in rows:
+        hidden = _hidden_by_nature(case.change_flags, case.last_ping_reachable, ip)
+        if case.status != CaseStatus.IGNORED:
+            if hidden and case.status_before_ignore != _KEEP_SHOWN:
+                added += set_ignored(case, True, by_system=True)
+            continue
+        before = case.status_before_ignore or ""
+        if before.endswith(_IGNORED_BY_SYSTEM):
+            if not hidden:
+                lifted += set_ignored(case, False, by_system=True)
+    return added, lifted
 
 
 def cells(snapshots: list[Any | None], attr: str) -> list[dict[str, Any]]:
@@ -431,8 +569,12 @@ async def analyze_all(
     pings: dict[int, bool | None],
     first_pings: dict[int, bool | None] | None = None,
     baselines: dict[int, dict[str, Any] | None] | None = None,
+    since: dict[int, datetime] | None = None,
 ) -> dict[int, Analysis]:
-    """每個 Client 的比對結果（client_id → Analysis）。"""
+    """每個 Client 的比對結果（client_id → Analysis）。
+
+    since：選過基準快照的客戶端，只拿那張（含）之後的快照來比。
+    """
     all_times = await snapshot_times(session, maintenance_id)
     times = all_times[-ANALYSIS_RECENT:]
     by_client = await _snapshots_by_client(session, maintenance_id, times)
@@ -445,7 +587,10 @@ async def analyze_all(
         times = [*older, *times]
     return {
         client_id: analyze(
-            [records[t] for t in times if t in records],
+            [
+                records[t] for t in times
+                if t in records and t >= (since or {}).get(client_id, t)
+            ],
             pings.get(client_id),
             (first_pings or {}).get(client_id),
             new=bool(all_times) and all_times[0] not in records,
@@ -453,6 +598,13 @@ async def analyze_all(
         )
         for client_id, records in by_client.items()
     }
+
+
+def _base_ping_word(flags: dict[str, Any]) -> str:
+    base = flags["_base_ping"] if "_base_ping" in flags else (
+        True if flags.get("_ever_ok") else None
+    )
+    return "fail" if base is False else "ok" if base is True else "none"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -480,11 +632,132 @@ def _latest_ping(cell: str, current: str) -> str:
     return current
 
 
+# 各欄位的篩選：文字是「包含」，不分大小寫
+TEXT_FILTERS = ("mac", "ip", "switch", "interface")
+PING_FILTERS = ("ok", "fail", "none")
+# 位置的幾種標示
+PLACE_FILTERS = ("moved", "uncertain", "suspect", "outside", "missing")
+# 「不一樣的指標」：any = 有任何一項不一樣
+CHANGED_FILTERS: dict[str, str] = {
+    "link": "連線狀態", "speed": "速率", "duplex": "雙工", "vlan": "VLAN", "acl": "ACL",
+}
+
+
+# 畫面上那一排「條件」藥丸：每一顆是一個「條件:值」
+FACETS = (
+    "has_ip:no", "place:outside", "place:suspect", "place:uncertain", "place:moved",
+    "place:missing", "ping:fail", "ping:none", "changed:any",
+    *(f"changed:{key}" for key in CHANGED_FILTERS),
+    "talk:watched", "talk:noted", "skipped_by:system", "blank:any",
+)
+_STATUS_WORDS = {STATUS_OK: "通過", STATUS_PENDING: "待確認", STATUS_FAIL: "不通過"}
+_PING_WORDS = {"ok": "Ping 通", "fail": "Ping 不通", "none": "沒有 Ping 結果"}
+
+
+def _haystack(row: dict[str, Any]) -> str:
+    """搜尋框比對的字：畫面上這一列看得到的每一欄。"""
+    return " ".join(str(text).lower() for text in (
+        row["mac_address"], row["ip_address"] or "沒有 IP", row["description"],
+        row["switch_hostname"], row["interface_name"],
+        _STATUS_WORDS[row["status"]], _PING_WORDS[row["ping"]],
+        *row["changed"], *row["lost"], *row["flapped"],
+        "缺指標" if row["blank"] else "",
+        "撈取失敗" if row["not_collected"] else "",
+        "略過" if row["ignored"] else "",
+        "自動略過" if row["ignored_by"] == "system" else "",
+        "自選基準" if row["accepted"] else "",
+    ) if text)
+
+
+def clean_filters(raw: dict[str, Any] | None) -> dict[str, str]:
+    """只留認得、有填的條件。認不得的值丟 ValueError。"""
+    found: dict[str, str] = {}
+    for key, value in (raw or {}).items():
+        text = str(value or "").strip()
+        if not text:
+            continue
+        allowed = {
+            "has_ip": ("yes", "no"), "ping": PING_FILTERS, "place": PLACE_FILTERS,
+            "changed": ("any", *CHANGED_FILTERS),
+            "talk": ("watched", "noted"), "skipped_by": ("system", "user"),
+            "blank": ("any",),
+        }.get(key)
+        if key in TEXT_FILTERS:
+            found[key] = text.lower()
+        elif allowed is None or text not in allowed:
+            raise ValueError(f"不認得的篩選條件：{key}={text}")
+        else:
+            found[key] = text
+    return found
+
+
+def _matches(row: dict[str, Any], filters: dict[str, str]) -> bool:
+    for key, field in (
+        ("mac", "mac_address"), ("ip", "ip_address"),
+        ("switch", "switch_hostname"), ("interface", "interface_name"),
+    ):
+        if key in filters and filters[key] not in (row[field] or "").lower():
+            return False
+    if "has_ip" in filters and (filters["has_ip"] == "yes") != bool(row["ip_address"]):
+        return False
+    if "ping" in filters and row["ping"] != filters["ping"]:
+        return False
+    if "place" in filters and not row[filters["place"]]:
+        return False
+    if "talk" in filters and not row["watchers" if filters["talk"] == "watched" else "note_count"]:
+        return False
+    if "skipped_by" in filters and row["ignored_by"] != filters["skipped_by"]:
+        return False
+    if "blank" in filters and not row["blank"]:
+        return False
+    if "changed" in filters:
+        different = {*row["changed"], *row["lost"]}
+        wanted = filters["changed"]
+        if not different or (wanted != "any" and CHANGED_FILTERS[wanted] not in different):
+            return False
+    return True
+
+
+async def _latest_places(
+    session: AsyncSession, maintenance_id: str,
+) -> dict[int, tuple[str | None, str | None]]:
+    """每個 Client 最新一筆紀錄的位置：{client_id: (交換器, 介面)}。"""
+    newest = (
+        select(func.max(ClientRecord.id))
+        .where(
+            ClientRecord.maintenance_id == maintenance_id,
+            ClientRecord.client_id.is_not(None),
+        )
+        .group_by(ClientRecord.client_id)
+    )
+    return {
+        client_id: (switch, interface)
+        for client_id, switch, interface in (
+            await session.execute(
+                select(
+                    ClientRecord.client_id, ClientRecord.switch_hostname,
+                    ClientRecord.interface_name,
+                ).where(ClientRecord.id.in_(newest))
+            )
+        ).all()
+    }
+
+
 async def _ranked(
     session: AsyncSession, maintenance_id: str, search: str, status: str,
+    filters: dict[str, str] | None = None,
+    facets: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """符合條件的 Client（最嚴重的排最前）與各狀態的數量。"""
+    """符合條件的 Client（最嚴重的排最前）與各狀態的數量。
+
+    search 是全部欄位一起搜（見 _haystack），空白隔開的每個字都要有；filters 是
+    另外勾的條件（見 clean_filters）。數量是套完 search 和 filters 之後、還沒分
+    狀態的。facets 有給的話填進每個條件各有幾個（只套 search，方便挑條件）。
+    """
     from app.services.case_service import change_verdict
+
+    filters = filters or {}
+    places = await _latest_places(session, maintenance_id)
 
     clients = (
         await session.execute(
@@ -515,7 +788,7 @@ async def _ranked(
 
     rows: list[dict[str, Any]] = []
     counts = dict.fromkeys(FILTERS, 0)
-    term = search.strip().lower()
+    terms = search.lower().split()
     for client in clients:
         case = cases.get(client.id)
         flags = (case.change_flags if case else None) or {}
@@ -523,22 +796,12 @@ async def _ranked(
         row_status = status_of(flags, ping)
         ignored = case is not None and case.status == CaseStatus.IGNORED
         ip = (client.ip_address or "").strip()
-        if term and not any(
-            term in (text or "").lower()
-            for text in (client.mac_address, ip, client.description)
-        ):
-            continue
-        # 略過只影響排序：照常算在通過 / 不通過裡，另外有自己的一類方便找
-        counts[row_status] += 1
-        counts[FILTER_IGNORED] += ignored
-        if status == FILTER_IGNORED:
-            if not ignored:
-                continue
-        elif status and row_status != status:
-            continue
+        switch, interface = places.get(client.id, (None, None))
         accepted = flags.get("_accepted") if isinstance(flags.get("_accepted"), dict) else None
         rows.append({
             "client_id": client.id,
+            "switch_hostname": switch,
+            "interface_name": interface,
             "case_id": case.id if case else None,
             "mac_address": client.mac_address,
             "ip_address": ip or None,
@@ -546,11 +809,20 @@ async def _ranked(
             "status": row_status,
             "verdict": change_verdict(flags, ping),
             # 負責人按過「通過」：誰、什麼時候
-            "accepted": {"by": accepted.get("by"), "at": accepted.get("at")} if accepted else None,
+            "accepted": {
+                "by": accepted.get("by"), "at": accepted.get("at"),
+                "snapshot": accepted.get("snapshot"),
+            } if accepted else None,
             "ignored": ignored,
+            # 系統自己略過的（沒有 IP、不在這批設備底下）：原因不在了會自己取消
+            "ignored_by": ("system" if ignored_by_system(case) else "user") if ignored else None,
+            # 系統為什麼略過它：no_ip / port_channel
+            "ignored_reason": hidden_reason(flags, ping, ip) if ignored_by_system(case) else "",
             "watchers": watchers.get(case.id, 0) if case else 0,
             "note_count": notes.get(case.id, 0) if case else 0,
             "ping": "fail" if ping is False else "ok" if ping is True else "none",
+            # 基準的 Ping（舊資料沒記的：以前通過的算通）
+            "base_ping": _base_ping_word(flags),
             "missing": bool(flags.get("missing")),
             "unseen": bool(flags.get("_unseen")),
             "uncertain": bool(flags.get("_uncertain")),
@@ -563,6 +835,8 @@ async def _ranked(
                 if a in LABELS and a not in LOCATION
             ],
             "lost": [LABELS[a] for a in flags.get("_lost") or [] if a in LABELS],
+            "gained": [LABELS[a] for a in flags.get("_gained") or [] if a in LABELS],
+            "blank": [LABELS[a] for a in flags.get("_blank") or [] if a in LABELS],
             "changed": [
                 LABELS[a] for a in INDICATORS
                 if flags.get(a) and a not in LOCATION
@@ -574,13 +848,35 @@ async def _ranked(
                 LABELS[a] for a in flags.get("_not_collected") or [] if a in LABELS
             ],
         })
+        row = rows[-1]
+        if terms:
+            haystack = _haystack(row)
+            if not all(term in haystack for term in terms):
+                rows.pop()
+                continue
+        if facets is not None:
+            for name in FACETS:
+                key, value = name.split(":")
+                if _matches(row, {key: value}):
+                    facets[name] = facets.get(name, 0) + 1
+        keep = _matches(row, filters)
+        if keep:
+            # 略過的不算在通過 / 不通過裡：自己一類
+            counts[FILTER_IGNORED if ignored else row_status] += 1
+            if status == FILTER_IGNORED:
+                keep = ignored
+            elif status:
+                keep = row_status == status and not ignored
+        if not keep:
+            rows.pop()
 
-    # 有人關注的永遠在最前面（越多人越前面），再來是有備註的；
-    # 其餘的不通過在前、通過在後，略過的沉到最後
+    # 略過的永遠在最後面（有人關注、有備註也一樣）；其餘的有人關注的在最前面
+    # （越多人越前面），再來是有備註的，然後不通過在前、通過在後
     rows.sort(key=lambda r: (
+        r["ignored"],
         0 if r["watchers"] else 1 if r["note_count"] else 2,
         -r["watchers"], -r["note_count"],
-        r["ignored"], STATUS_ORDER.index(r["status"]),
+        STATUS_ORDER.index(r["status"]),
         r["mac_address"],
     ))
     return rows, counts
@@ -609,9 +905,11 @@ async def list_clients(
     limit: int = 50,
     columns: int = 12,
     watcher_key: str = "",
+    filters: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Client 清單：最嚴重的排最前，每列帶最近幾次快照的 Ping 燈號。"""
-    rows, counts = await _ranked(session, maintenance_id, search, status)
+    facets: dict[str, int] = {}
+    rows, counts = await _ranked(session, maintenance_id, search, status, filters, facets)
     total = len(rows)
     limit = max(1, min(limit, 200))
     page = max(1, page)
@@ -659,8 +957,6 @@ async def list_clients(
         row["pings"] = [_ping_cell(records.get(t)) for t in times]
         if row["pings"]:
             row["pings"][-1] = _latest_ping(row["pings"][-1], row["ping"])
-        row["switch_hostname"] = latest.switch_hostname if latest else None
-        row["interface_name"] = latest.interface_name if latest else None
         row["watching"] = row["case_id"] in mine
 
     return {
@@ -670,6 +966,8 @@ async def list_clients(
         "page": page,
         "limit": limit,
         "counts": counts,
+        # 每個條件各有幾個（只套搜尋的字）：畫面上的條件藥丸用
+        "facets": facets,
         "items": visible,
     }
 
@@ -710,9 +1008,15 @@ async def client_detail(
     from app.services.case_service import fail_reasons
 
     accepts = await client_accept.load(session, maintenance_id)
-    first_ping = case.first_ping_reachable if case else None
+    mine = accepts.get(client_id)
+    first_ping = client_accept.base_ping(case.first_ping_reachable if case else None, mine)
+    # 選過基準快照的：只拿那張（含）之後的來比
+    after = client_accept.since(mine)
     analysis = analyze(
-        analysis_window([s for s in snapshots if s is not None]), ping,
+        analysis_window([
+            s for s, t in zip(snapshots, times, strict=True)
+            if s is not None and (after is None or t >= after)
+        ]), ping,
         first_ping, new=first > 0,
         baseline=client_accept.effective_baseline(
             case.baseline if case else None, accepts.get(client_id),
@@ -727,12 +1031,21 @@ async def client_detail(
         data = _data(record) if record is not None else {}
         columns.append({
             "time": _iso(t),
+            # 當基準的那一張
+            "baseline": bool(accepted) and accepted.get("snapshot") == _iso(t),
             "ping": _ping_cell(record),
             "location": data.get("location"),
             "candidates": data.get("candidates") or [],
             "not_collected": data.get("not_collected") or [],
             "ai": data.get("ai") or [],
         })
+    # 沒有人選過：系統的基準是第一張有 Ping 結果的
+    picked = client_accept.chosen(accepted)
+    if not picked:
+        for column in columns:
+            if column["ping"] in ("ok", "fail"):
+                column["baseline"] = True
+                break
     if columns:
         columns[-1]["ping"] = _latest_ping(
             columns[-1]["ping"], "fail" if ping is False else "ok" if ping is True else "none",
@@ -747,9 +1060,16 @@ async def client_detail(
         "status": status_of(flags, ping),
         "reasons": sorted(fail_reasons(flags, ping)),
         "accepted": (
-            {"by": accepted.get("by"), "at": accepted.get("at")} if accepted else None
+            {"by": accepted.get("by"), "at": accepted.get("at"),
+             "snapshot": accepted.get("snapshot")} if accepted else None
         ),
+        # 基準的 Ping：通 / 不通 / 還沒有結果
+        "base_ping": "fail" if first_ping is False else "ok" if first_ping is True else "none",
         "ignored": case is not None and case.status == CaseStatus.IGNORED,
+        "ignored_by": (
+            ("system" if ignored_by_system(case) else "user")
+            if case is not None and case.status == CaseStatus.IGNORED else None
+        ),
         **(await case_follow(session, case, watcher_key)),
         # 專案的第一次快照裡還沒有它（只用來標第一欄是「第一次看到」還是「維修前」）
         "new": analysis.new,
@@ -763,6 +1083,9 @@ async def client_detail(
         "ip_taken_by": analysis.ip_taken_by,
         "flapped": [LABELS[a] for a in analysis.flapped],
         "lost": [LABELS[a] for a in analysis.lost],
+        "gained": [LABELS[a] for a in flags.get("_gained") or [] if a in LABELS],
+        "blank": [LABELS[a] for a in flags.get("_blank") or [] if a in LABELS],
+        "not_collected": [LABELS[a] for a in flags.get("_not_collected") or [] if a in LABELS],
         "changed": [LABELS[a] for a in analysis.changed if a not in analysis.lost],
         "columns": columns,
         "rows": [
@@ -814,7 +1137,7 @@ def _attention(row: dict[str, Any]) -> str:
     if row["ignored"]:
         parts.append("已略過")
     if row.get("accepted"):
-        parts.append(f"人工通過（{row['accepted'].get('by') or ''}）")
+        parts.append(f"自選基準（{row['accepted'].get('by') or ''}）")
     if row["ping"] == "fail":
         parts.append("Ping 不通")
     if row["missing"]:
@@ -844,6 +1167,15 @@ def _attention(row: dict[str, Any]) -> str:
     return "；".join(parts)
 
 
+async def matching_ids(
+    session: AsyncSession, maintenance_id: str, *,
+    search: str = "", status: str = "", filters: dict[str, str] | None = None,
+) -> list[int]:
+    """符合條件的每一個 Client 的 id（「選取全部符合的」用，不只這一頁）。"""
+    rows, _ = await _ranked(session, maintenance_id, search, status, filters)
+    return [row["client_id"] for row in rows]
+
+
 async def export_table(
     session: AsyncSession,
     maintenance_id: str,
@@ -851,13 +1183,14 @@ async def export_table(
     search: str = "",
     status: str = "",
     history: bool = False,
+    filters: dict[str, str] | None = None,
 ) -> list[list[str]]:
     """匯出用的表格（第一列是標題），順序和畫面一樣：最嚴重的排最前。
 
     history=False：每個 Client 一列，帶最新一次快照的值。
     history=True：每個 Client 的每一次快照各一列。
     """
-    rows, _ = await _ranked(session, maintenance_id, search, status)
+    rows, _ = await _ranked(session, maintenance_id, search, status, filters)
     times = await snapshot_times(session, maintenance_id)
     by_client = await _snapshots_by_client(
         session, maintenance_id, times, [r["client_id"] for r in rows],

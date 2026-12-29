@@ -206,7 +206,7 @@ def test_steps_run_in_order_and_the_first_unfinished_one_is_next():
     )))
 
     # 還沒有設備：第一步是下一步，後面的都還不能做
-    # 閘道只填一台也算第一步還沒做完
+    # Router 只填一台也算第一步還沒做完
     assert assistant.build_steps(report())[0]["todos"][0]["key"] == "gateway-pair"
     empty = assistant.build_steps(report(devices={"in_scope": 0, "not_in_scope": 0}))
     assert [(s["done"], s["current"], len(s["todos"])) for s in empty] == [

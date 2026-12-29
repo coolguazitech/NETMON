@@ -11,9 +11,9 @@ Mock SNMP data generators.
 - 每次採集週期有 ~5% 機率觸發硬體故障（風扇、電源），模擬真實環境
 - Client 與 Uplink 相關的資料（MAC 表、ARP、埠的狀態 / 速率 / 雙工、鄰居、
   Port-Channel 成員）不隨機變動，只隨「維修前 / 維修後」切換而變
-- 第三台非閘道的設備故意接錯：第二條成員接到旁邊那台，不是閘道
-- 標了閘道之後，其他每台設備各有一組兩條成員的 Port-Channel 往上接到閘道；
-  閘道對每台下游設備各有一組 Port-Channel，綁在真的接過去的埠上
+- 第三台非 Router 的設備故意接錯：第二條成員接到旁邊那台，不是 Router
+- 標了 Router 之後，其他每台設備各有一組兩條成員的 Port-Channel 往上接到 Router；
+  Router 對每台下游設備各有一組 Port-Channel，綁在真的接過去的埠上
 """
 from __future__ import annotations
 
@@ -474,7 +474,7 @@ def mock_walk(
             if port_idx not in seen_idx:
                 results.append((f"{IF_NAME}.{port_idx}", local_intf))
                 seen_idx.add(port_idx)
-        # Port-Channel 與它的成員（閘道的在固定清單之外）
+        # Port-Channel 與它的成員（Router 的在固定清單之外）
         for agg_name, agg_idx, members in _mock_lags(ip):
             for name, idx in [(agg_name, agg_idx), *[(m, i) for m, i, _ in members]]:
                 if idx not in seen_idx:

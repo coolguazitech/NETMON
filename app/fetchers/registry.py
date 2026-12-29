@@ -122,8 +122,13 @@ def setup_fetchers(
     fetcher_registry.clear()
 
     from app.fetchers.configured import ConfiguredFetcher
+    from app.fetchers.ssh import SshFetcher, uses_ssh
 
     for name, config in (fetcher_configs or {}).items():
+        if uses_ssh(name):
+            # 開了 SSH：有 SSH 指令的項目自己登入設備撈，不經過設備 API
+            fetcher_registry.register(SshFetcher(name))
+            continue
         fetcher = ConfiguredFetcher(
             fetch_type=name,
             source_name=config["source"],

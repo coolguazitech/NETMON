@@ -112,7 +112,15 @@ async def _default_collect(
 
 async def _default_assemble(maintenance_id: str) -> None:
     from app.services.client_assembly import assemble_clients
+    from app.services.client_ping import ping_clients
 
+    # 先拼一次才知道這次有哪些客戶端、IP 是什麼；Ping 一輪；再留快照。
+    # 快照裡的 Ping 就是這一輪的結果：客戶端不另外定時 Ping
+    await assemble_clients(maintenance_id, snapshot=False)
+    try:
+        await ping_clients(maintenance_id)
+    except Exception:
+        logger.exception("client ping failed for %s; the snapshot goes on without it", maintenance_id)
     # 每次撈取結束都留一份快照：Client 頁的一欄
     await assemble_clients(maintenance_id, snapshot=True)
 

@@ -122,10 +122,20 @@ async def healthy(s, device: Device) -> None:
 
 
 def state_of(report: dict, check: str, device: str) -> tuple[str, str] | None:
-    for item in report["checks"][check]["items"]:
-        if item["device"] == device:
+    """這台設備在這個項目的結果（細項收成一台一個）；通過回 None。"""
+    for item in acceptance.by_device(report["checks"][check]).values():
+        if item["device"] == device and (item["state"] != "pass" or item["ignored"]):
             return item["state"], item["reason"]
     return None
+
+
+def parts_of(report: dict, check: str, device: str) -> dict[str, str]:
+    """這台設備在這個項目的每個細項：{細項: 狀態}。"""
+    check_ = report["checks"][check]
+    return {
+        u["part"]: u["state"] for u in (*check_["items"], *check_["passed"])
+        if u["device"] == device
+    }
 
 
 # ── 範圍 ─────────────────────────────────────────────────────────
@@ -177,7 +187,9 @@ async def test_fan_power_and_ping_failures(db):
         await s.commit()
         report = await acceptance.evaluate(s, MID)
 
-    assert state_of(report, "fan", "sw-1") == ("fail", "2 個風扇中有 1 個異常")
+    # 一顆風扇一個單位：壞的那一顆不通過，好的那一顆照樣通過
+    assert state_of(report, "fan", "sw-1") == ("fail", "2：狀態 failed")
+    assert parts_of(report, "fan", "sw-1") == {"1": "pass", "2": "fail"}
     assert report["checks"]["power"]["pass_count"] == 1
     assert state_of(report, "ping", "sw-dead") == ("fail", "Ping 不到")
     # 連不到的設備留著的是舊資料：不拿來判定，其他項目一律待判定
@@ -224,9 +236,14 @@ async def test_modules_that_cannot_be_judged_keep_the_device_pending(db):
         await s.commit()
         report = await acceptance.evaluate(s, MID)
 
+    assert parts_of(report, "transceiver", "sw-1") == {
+        "Te1/1/1": "pass", "Te1/1/2": "pending", "Te1/1/3": "pending",
+    }
     assert state_of(report, "transceiver", "sw-1") == (
-        "pending", "3 顆中有 2 顆沒有門檻或告警資訊，無法判定",
+        "pending",
+        "Te1/1/2：沒有門檻或告警資訊，無法判定；Te1/1/3：沒有門檻或告警資訊，無法判定",
     )
+    assert report["checks"]["transceiver"]["total_count"] == 3
 
 
 async def test_optical_power_is_not_judged_on_interfaces_that_are_not_up(db):
@@ -352,7 +369,7 @@ async def test_error_counters_are_compared_with_the_first_collection(db):
         report = await acceptance.evaluate(s, MID)
 
     state, reason = state_of(report, "error_count", "grew")
-    assert state == "fail" and "Gi1/0/1 錯誤數 +15" in reason
+    assert state == "fail" and reason == "Gi1/0/1：比第一次撈到時增加：錯誤數 +15"
     assert state_of(report, "error_count", "quiet") is None
 
 
@@ -380,8 +397,8 @@ async def test_clients_have_their_own_pass_rate(db):
             # 前四個現在都 Ping 得到
             ({}, True),                                             # 沒變
             ({"interface_name": True, "switch_hostname": True}, True),  # 只換位置：通過
-            ({"vlan_id": True}, True),                              # 指標變了：待確認
-            ({"speed": True, "interface_name": True}, True),        # 待確認
+            ({"vlan_id": True}, True),                              # 指標和基準不一樣：不通過
+            ({"speed": True, "interface_name": True}, True),        # 不通過
             ({"_ever_ok": True}, False),                            # 以前通、現在不通：不通過
             ({"_ever_ok": False}, False),                           # 從來沒通過：待確認
         ]
@@ -403,10 +420,10 @@ async def test_clients_have_their_own_pass_rate(db):
 
     assert len(clients.pop("fail_sig")) == 12
     assert clients == {
-        "total": 6, "ok": 1, "moved": 1, "fail": 1, "pending": 3,
+        "total": 6, "ignored": 0, "ok": 1, "moved": 1, "fail": 3, "pending": 1,
         "pass_count": 2, "pass_rate": 33,
-        "missing": 0, "uncertain": 0, "no_ip": 0, "ai": 0, "outside": 0,
-        "open": {"fail": 1, "pending": 3},
+        "missing": 0, "uncertain": 0, "no_ip": 0, "ai": 0, "outside": 0, "blank": 0,
+        "open": {"fail": 3, "pending": 1},
     }
 
 
@@ -560,7 +577,7 @@ async def test_devices_with_no_way_to_a_gateway_are_listed_until_the_upstream_is
 
     # 沒有 Gateway：每一台都不知道上游是誰
     assert none["setup"]["links"]["no_upstream"] == 3
-    assert state_of(none, "uplink", "edge") == ("pending", "還沒指定閘道，無法判斷它的上游")
+    assert state_of(none, "uplink", "edge") == ("pending", "還沒指定 Router，無法判斷它的上游")
     # 有 Gateway：只剩連不到的那台
     assert report["setup"]["links"]["no_upstream"] == 1
     state, reason = state_of(report, "uplink", "lonely")
@@ -600,7 +617,7 @@ async def test_a_dead_gateway_whose_neighbours_moved_to_another_gateway_is_sugge
 
     replaced = report["setup"]["replaced"]
     assert [r["hostname"] for r in replaced] == ["old-gw-1", "old-gw-2"]
-    assert replaced[0]["reason"] == "原本接它的 2 台設備都改接到別台閘道"
+    assert replaced[0]["reason"] == "原本接它的 2 台設備都改接到別台 Router"
 
 
 async def test_a_dead_gateway_is_not_suggested_while_a_neighbour_has_not_moved(db):
@@ -664,10 +681,11 @@ async def test_a_power_supply_that_was_pulled_out_fails_against_the_first_collec
         await s.commit()
         report = await acceptance.evaluate(s, MID)
 
-    assert first["checks"]["power"]["pass_count"] == 1
+    assert first["checks"]["power"]["pass_count"] == 2
     assert state_of(report, "power", "sw-1") == (
-        "fail", "正常的電源第一次撈到時有 2 個，目前 1 個",
+        "fail", "數量：正常的電源第一次撈到時有 2 個，目前 1 個",
     )
+    assert parts_of(report, "power", "sw-1") == {"1": "pass", "數量": "fail"}
 
 
 async def test_a_replaced_device_starts_from_its_own_first_collection(db):
@@ -692,7 +710,7 @@ async def test_a_replaced_device_starts_from_its_own_first_collection(db):
         report = await acceptance.evaluate(s, MID)
 
     assert state_of(report, "fan", "sw-1") is None
-    assert report["checks"]["fan"]["pass_count"] == 1
+    assert report["checks"]["fan"]["pass_count"] == 2
 
 
 # ── 介面錯誤 ─────────────────────────────────────────────────────
@@ -708,7 +726,7 @@ async def test_a_clean_interface_that_starts_to_error_fails(db):
         report = await acceptance.evaluate(s, MID)
 
     assert state_of(report, "error_count", "sw-1") == (
-        "fail", "比第一次撈到時增加：Gi1/0/1 錯誤數 +500",
+        "fail", "Gi1/0/1：比第一次撈到時增加：錯誤數 +500",
     )
 
 
@@ -722,7 +740,7 @@ async def test_errors_after_a_reboot_reset_the_counters_still_fail(db):
 
     # 300 比基準 900 小：計數歸零過，歸零後累積的 300 都是新增
     assert state_of(report, "error_count", "sw-1") == (
-        "fail", "比第一次撈到時增加：Gi1/0/1 錯誤數 +300",
+        "fail", "Gi1/0/1：比第一次撈到時增加：錯誤數 +300",
     )
 
 
@@ -754,7 +772,7 @@ async def test_starting_over_makes_the_current_counters_the_new_baseline(db):
     assert state_of(after_reset, "error_count", "other")[0] == "fail"
     state, reason = state_of(later, "error_count", "worked-on")
     assert state == "fail"
-    assert reason.startswith("比重新起算時（") and reason.endswith("增加：Gi1/0/1 錯誤數 +7")
+    assert reason.startswith("Gi1/0/1：比重新起算時（") and reason.endswith("增加：錯誤數 +7")
     assert cleared["checks"]["error_count"]["pass_count"] == 2
 
 
@@ -777,7 +795,7 @@ async def test_a_replaced_device_ignores_the_old_devices_restart_point(db):
         report = await acceptance.evaluate(s, MID)
 
     assert state_of(report, "error_count", "sw-1") == (
-        "fail", "比第一次撈到時增加：Gi1/0/1 錯誤數 +5",
+        "fail", "Gi1/0/1：比第一次撈到時增加：錯誤數 +5",
     )
 
 
@@ -789,7 +807,7 @@ async def test_clients_are_judged_by_the_ping_result_of_this_moment(db):
         ({"missing": True, "_ever_ok": True}, False),  # 不通又消失：不通過，只算一個
         ({}, None),                                   # 沒有 Ping 結果、沒通過過：待確認
         ({"_ever_ok": True}, None),                   # 以前通、現在沒有結果：不通過
-        ({"vlan_id": True, "_ever_ok": True}, True),  # 現在通、指標變了：待確認
+        ({"vlan_id": True, "_ever_ok": True}, True),  # 現在通、指標和基準不一樣：不通過
     ]
     async with db() as s:
         for index, (flags, ping) in enumerate(cases):
@@ -807,7 +825,7 @@ async def test_clients_are_judged_by_the_ping_result_of_this_moment(db):
         await s.commit()
         clients = await acceptance.client_acceptance(s, MID)
 
-    assert (clients["fail"], clients["ok"], clients["pending"]) == (3, 1, 3)
+    assert (clients["fail"], clients["ok"], clients["pending"]) == (4, 1, 2)
     assert "fail_by" not in clients
     assert clients["missing"] == 1
 
@@ -844,13 +862,13 @@ async def test_location_problems_are_counted_for_show_but_do_not_fail_a_client(d
     assert (clients["pass_rate"], clients["fail_sig"]) == (100, "")
 
 
-async def test_skipped_clients_are_still_counted_in_client_acceptance(db):
-    """略過只影響「客戶端」頁的排序：通過的、不通過的都照常算。"""
+async def test_skipped_clients_are_left_out_of_client_acceptance(db):
+    """略過的不算在客戶端驗收裡：通過率只看沒略過的。"""
     cases = [
         ({}, True, CaseStatus.ASSIGNED),
         ({}, True, CaseStatus.IGNORED),                      # 略過、通過
         ({"interface_name": True}, True, CaseStatus.IGNORED),  # 略過、只換位置
-        ({"vlan_id": True}, True, CaseStatus.IGNORED),       # 略過、待確認（指標變了）
+        ({"vlan_id": True}, True, CaseStatus.IGNORED),       # 略過、不通過（指標和基準不一樣）
         ({}, False, CaseStatus.IGNORED),                     # 略過、待確認（從未通）
         ({"_ever_ok": True}, False, CaseStatus.IGNORED),     # 略過、不通過
     ]
@@ -869,22 +887,22 @@ async def test_skipped_clients_are_still_counted_in_client_acceptance(db):
             ))
         await s.commit()
         clients = await acceptance.client_acceptance(s, MID)
-        # 小助手要提醒的只算沒略過的：這裡有問題的全都略過了
+        # 有問題的全都略過了：只剩一個通過的
         assert (clients["open"], clients["fail_sig"]) == ({"fail": 0, "pending": 0}, "")
+        assert (clients["total"], clients["ignored"], clients["ok"]) == (1, 5, 1)
+        assert (clients["fail"], clients["pending"], clients["pass_rate"]) == (0, 0, 100)
 
-        # 取消略過：驗收數字一樣，只是變成要提醒
+        # 取消略過：全部算回來
         for case in (await s.execute(select(Case))).scalars():
             case.status = CaseStatus.ASSIGNED
         await s.commit()
         again = await acceptance.client_acceptance(s, MID)
         everyone = again["fail_sig"]
-        assert again["open"] == {"fail": 1, "pending": 2}
-        same = lambda r: {k: v for k, v in r.items() if k not in ("open", "fail_sig")}  # noqa: E731
-        assert same(again) == same(clients)
+        assert again["open"] == {"fail": 2, "pending": 1}
 
-    assert (clients["total"], clients["ok"], clients["moved"], clients["fail"]) == (6, 2, 1, 1)
-    assert "fail_by" not in clients
-    assert (clients["pass_count"], clients["pass_rate"], clients["pending"]) == (3, 50, 2)
+    assert (again["total"], again["ignored"], again["ok"], again["moved"]) == (6, 0, 2, 1)
+    assert "fail_by" not in again
+    assert (again["pass_count"], again["pass_rate"], again["fail"], again["pending"]) == (3, 50, 2, 1)
     assert len(everyone) == 12
 
 
@@ -906,3 +924,110 @@ async def test_a_passing_version_says_what_was_compared_and_whether_a_person_dec
 
     assert (by_system["detail"], by_system["manual"]) == ("目前 17.9.4，標準 17.9.4", False)
     assert (by_person["state"], by_person["manual"]) == ("fail", True)
+
+
+# ── 細項：略過一個介面，不影響同一台的其他介面 ──────────────────
+
+
+async def _two_bad_modules(s) -> Device:
+    device = await add_device(s, "sw-1", "10.0.0.1")
+    await put(s, device, "get_gbic_details", [
+        TransceiverRecord(interface_name=name, tx_power=-2.0, rx_power=rx,
+                          rx_power_low=-14.0, rx_power_high=0.5)
+        for name, rx in (("Te1/1/1", -20.0), ("Te1/1/2", -21.0), ("Te1/1/3", -3.0))
+    ])
+    await s.commit()
+    return device
+
+
+async def _ignore(s, report: dict, wanted: list[tuple[int, str]], ignored: bool) -> int:
+    check = report["checks"]["transceiver"]
+    everything = [*check["items"], *check["passed"]]
+    targets = [u for u in everything if (u["device_id"], u["part"]) in wanted]
+    changed = await acceptance.set_ignored(s, MID, "transceiver", targets, ignored, everything)
+    await s.commit()
+    return changed
+
+
+async def test_one_port_can_be_skipped_without_skipping_the_whole_device(db):
+    async with db() as s:
+        device = await _two_bad_modules(s)
+        report = await acceptance.evaluate(s, MID)
+        assert await _ignore(s, report, [(device.id, "Te1/1/1")], True) == 1
+        # 再按一次不會重複
+        assert await _ignore(s, report, [(device.id, "Te1/1/1")], True) == 0
+        skipped = await acceptance.evaluate(s, MID)
+        assert await _ignore(s, skipped, [(device.id, "Te1/1/1")], False) == 1
+        back = await acceptance.evaluate(s, MID)
+
+    check = skipped["checks"]["transceiver"]
+    assert (check["total_count"], check["fail_count"], check["ignored_count"]) == (3, 1, 1)
+    assert {u["part"]: u["ignored"] for u in check["items"]} == {"Te1/1/1": True, "Te1/1/2": False}
+    # 另一個介面照樣不通過
+    assert state_of(skipped, "transceiver", "sw-1") == ("fail", "Te1/1/2：Rx 過低（-21，下限 -14）")
+    assert back["checks"]["transceiver"]["fail_count"] == 2
+
+
+async def test_taking_one_port_back_from_a_whole_device_skip_keeps_the_others_skipped(db):
+    """以前只能整台略過：取消其中一個介面時，其他介面維持略過。"""
+    async with db() as s:
+        device = await _two_bad_modules(s)
+        device.ignored_checks = ["transceiver"]
+        await s.commit()
+        whole = await acceptance.evaluate(s, MID)
+        assert await _ignore(s, whole, [(device.id, "Te1/1/2")], False) == 1
+        report = await acceptance.evaluate(s, MID)
+        await s.refresh(device)
+
+    assert whole["checks"]["transceiver"]["ignored_count"] == 2
+    assert {u["part"]: u["ignored"] for u in report["checks"]["transceiver"]["items"]} == {
+        "Te1/1/1": True, "Te1/1/2": False,
+    }
+    assert device.ignored_checks == ["transceiver:Te1/1/1"]
+
+
+async def test_details_can_be_searched_by_port_or_reason(db):
+    async with db() as s:
+        await _two_bad_modules(s)
+        report = await acceptance.evaluate(s, MID)
+
+    check = report["checks"]["transceiver"]
+    tab, counts, units = acceptance.select_units(check)
+    assert (tab, counts) == ("fail", {"fail": 2, "pending": 0, "passed": 1, "skipped": 0, "all": 3})
+    assert [u["part"] for u in units] == ["Te1/1/1", "Te1/1/2"]
+    assert [u["part"] for u in acceptance.select_units(check, "all", "1/1/3")[2]] == ["Te1/1/3"]
+    assert acceptance.select_units(check, "all", "rx 過低")[1]["all"] == 2
+
+
+# ── 細項：關注的固定排在最上面 ──────────────────────────────────
+
+
+async def test_a_tracked_port_is_pinned_to_the_top_without_changing_any_verdict(db):
+    async with db() as s:
+        device = await _two_bad_modules(s)
+        before = await acceptance.evaluate(s, MID)
+        last = [{"device_id": device.id, "part": "Te1/1/3"}, {"device_id": device.id, "part": "Te1/1/2"}]
+        assert await acceptance.set_tracked(s, MID, "transceiver", last, True) == 2
+        assert await acceptance.set_tracked(s, MID, "transceiver", last, True) == 0
+        await s.commit()
+        pinned = await acceptance.evaluate(s, MID)
+        assert await acceptance.set_tracked(s, MID, "transceiver", last, False) == 2
+        await s.commit()
+        back = await acceptance.evaluate(s, MID)
+
+    order = lambda r, tab: [  # noqa: E731
+        (u["part"], u["tracked"])
+        for u in acceptance.select_units(r["checks"]["transceiver"], tab)[2]
+    ]
+    assert order(before, "all") == [("Te1/1/1", False), ("Te1/1/2", False), ("Te1/1/3", False)]
+    # 關注的在最上面：不通過的、通過的都一樣
+    assert order(pinned, "all") == [("Te1/1/2", True), ("Te1/1/3", True), ("Te1/1/1", False)]
+    assert order(pinned, "fail") == [("Te1/1/2", True), ("Te1/1/1", False)]
+    assert order(back, "all") == order(before, "all")
+    # 判定和數字都不變
+    same = lambda r: {  # noqa: E731
+        k: v for k, v in r["checks"]["transceiver"].items() if k.endswith("_count")
+    }
+    assert same(pinned) == same(before)
+    with pytest.raises(ValueError):
+        await acceptance.set_tracked(None, MID, "nothing", last, True)

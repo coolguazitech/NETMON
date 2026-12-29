@@ -17,8 +17,8 @@
         <div v-if="isNew" class="quick" data-test="quick-start">
           <p class="font-semibold text-slate-50">快速開始</p>
           <ol>
-            <li>到「設備」貼上這次專案的設備 IP，閘道另外填在「閘道 IP 清單」。</li>
-            <li>加入後系統會認出設備，並做第一次快照，當成維修前的基準。</li>
+            <li>到「設備」貼上這次專案的設備 IP，Router 另外填在「Router IP 清單」。</li>
+            <li>加入後系統會認出設備，並做第一次快照，當成之後拿來比的基準。</li>
             <li>回到這裡照「下一步」做：設定版本標準、核對 UPLINK。</li>
             <li>專案中有狀況，我會亮紅點；點開就知道先看哪個。</li>
           </ol>

@@ -42,7 +42,7 @@ GUIDE = """你是維修驗收系統裡的小助手，名字叫 Ora。用繁體�
 
 這個系統怎麼用：
 0. 專案建好後先到「設備」加入 IP，然後做第一次快照（按「撈取全部」；加入 IP 時也會自動做一次）。第一次快照就是維修前的基準。做過之後系統才會照「自動撈取」設定的頻率自己撈，也可以隨時手動撈；Ping 一直自動在跑，不用設定。沒有暫停；專案數量有上限，做完請 root 刪除。
-1. 「設備」頁：選廠區，按「加入 IP」，把 IP 貼進「設備 IP 清單」，會提供 ARP 的閘道另外貼進「閘道 IP 清單」，再按「撈取全部」。系統會自己撈版本、風扇、電源、光模組、介面錯誤、鄰居、MAC 表；之後照設定的間隔自動撈。
+1. 「設備」頁：選廠區，按「加入 IP」，把 IP 貼進「設備 IP 清單」，會提供 ARP 的 Router 另外貼進「Router IP 清單」，再按「撈取全部」。系統會自己撈版本、風扇、電源、光模組、介面錯誤、鄰居、MAC 表；之後照設定的間隔自動撈。
 2. 版本：每個型號設一條標準版本。和標準一模一樣的直接算符合，其他由 AI 判；AI 也看不準的列為「待確認」，在總覽的版本明細可以按「算符合 / 算不符合」。
 3. UPLINK：系統把每台設備往上游的連線照實列出來，依可疑程度排好；哪兩台是一對上游由系統自己推測，推測得不對可以在「上游對」那一行改。正常的可以整批通過；紅色是可疑、黃色是留意，出問題的那一格會直接上色。按「不通過」時要選每一組應該接到哪一台，還沒看到正確的那一台就選「目前都沒看到正確的鄰居」；之後它出現了，這台會回到待確認。
 4. 「客戶端」頁：以 MAC 為準，比較維修前後，分三種狀態。不通過 = 以前 Ping 得到、現在 Ping 不到。待確認 = Ping 得到但 VLAN、連線、速率、雙工、ACL 和第一次不一樣（或後來沒有值），或是從來沒 Ping 通過、沒有 IP。通過 = Ping 得到而且這些都一樣。換了交換器或介面只會標出來，不影響通過與否。確認沒問題的可以按「通過」，先不管的按「略過」。
@@ -51,7 +51,7 @@ GUIDE = """你是維修驗收系統裡的小助手，名字叫 Ora。用繁體�
 7. 設備的「待確認」可能是等你核對、等 AI、或這次沒撈到。
 8. 介面錯誤是和基準比有沒有增加；確認沒問題可以按「重新起算」。
 9. 「設備」頁的角色欄是紅色，表示那台的名稱不符合命名規則，系統認不出它的角色。
-10. 版本、ACL、光模組一直沒有資料，通常是設備 API 連不到或設定不對，請找 root 看日誌。
+10. 版本、ACL、光模組一直沒有資料，通常是 SSH 帳密沒設、不對，或系統連不到設備的 SSH，請找 root 看日誌。
 11. 總覽的趨勢圖每 10 分鐘記一點；剛啟用的專案要等一下才有線。
 12. 客戶端的處理狀況可以寫備註：到「客戶端」點那一列，右邊面板最下面的「備註」。誰都可以寫（訪客也可以，進入時取的名字會記在備註上）；自己寫的可以改、可以刪，root 和這個專案的負責人 可以改刪所有備註。
 13. 身分有三種：root（帳號密碼登入，可以建立專案和專案負責人 的帳號，所有專案都能改）、專案負責人（只能改自己的專案）、訪客（不用帳號，進來取個名字，可以選任何專案看，只能看和寫備註）。右上角可以切換要看的專案，標「唯讀」表示這個專案你不能改。
@@ -151,13 +151,15 @@ def build_alerts(
 
         if failed:
             found.append(_alert(
-                f"check:{key}:fail", BAD, f"{check['title']} {len(failed)} 台不通過",
-                f"/?check={key}&show=fail", [u["device_id"] for u in failed],
+                f"check:{key}:fail", BAD,
+                f"{check['title']} {len({u['device_id'] for u in failed})} 台不通過",
+                f"/?check={key}&show=fail", sorted({u["device_id"] for u in failed}),
             ))
         if waiting:
             found.append(_alert(
-                f"check:{key}:pending", WARN, f"{check['title']} {len(waiting)} 台待確認",
-                f"/?check={key}&show=pending", [u["device_id"] for u in waiting],
+                f"check:{key}:pending", WARN,
+                f"{check['title']} {len({u['device_id'] for u in waiting})} 台待確認",
+                f"/?check={key}&show=pending", sorted({u["device_id"] for u in waiting}),
             ))
 
     links_state = setup.get("links") or {}
@@ -202,12 +204,12 @@ def build_alerts(
 
     if in_scope and not setup["gateways"]:
         found.append(_alert(
-            "setup:gateway", WARN, "還沒有閘道：客戶端會沒有 IP、不會 Ping", "/inventory",
+            "setup:gateway", WARN, "還沒有 Router：客戶端會沒有 IP、不會 Ping", "/inventory",
         ))
     wrong_role = setup.get("gateways_wrong_role") or []
     if wrong_role:
         found.append(_alert(
-            "setup:gateway_role", BAD, f"{len(wrong_role)} 台閘道的角色不是 RT",
+            "setup:gateway_role", BAD, f"{len(wrong_role)} 台 Router 的角色不是 RT",
             "/inventory", wrong_role,
         ))
     without = _version_not_set(setup)
@@ -218,7 +220,7 @@ def build_alerts(
     unmarked = links_state.get("unmarked_gateways") or []
     if unmarked:
         found.append(_alert(
-            "setup:gateway_pair", WARN, f"{len(unmarked)} 台設備和閘道是一對，卻沒有列為閘道",
+            "setup:gateway_pair", WARN, f"{len(unmarked)} 台設備和 Router 是一對，卻沒有列為 Router",
             "/?check=uplink", unmarked,
         ))
     replaced = setup["replaced"]
@@ -259,25 +261,25 @@ def build_steps(report: dict[str, Any]) -> list[dict[str, Any]]:
     elif setup["gateways"] == 0:
         devices.append(todo(
             "gateways",
-            "還沒有閘道：到「設備」把閘道的 IP 填進「閘道 IP 清單」，不然客戶端會沒有 IP",
+            "還沒有 Router：到「設備」把 Router 的 IP 填進「Router IP 清單」，不然客戶端會沒有 IP",
             "/inventory",
         ))
     elif setup.get("gateways_wrong_role"):
         devices.append(todo(
             "gateway-role",
-            f"{'、'.join(setup['gateways_wrong_role'])} 被列為閘道，但角色不是 RT：到「設備」取消它的閘道",
+            f"{'、'.join(setup['gateways_wrong_role'])} 被列為 Router，但角色不是 RT：到「設備」取消它的 Router",
             "/inventory",
         ))
     elif unmarked:
         devices.append(todo(
             "gateway-pair",
-            f"{'、'.join(unmarked)} 和現有的閘道是一對，請把它也加進「閘道 IP 清單」",
+            f"{'、'.join(unmarked)} 和現有的 Router 是一對，請把它也加進「Router IP 清單」",
             "/inventory",
         ))
     elif setup["gateways"] == 1 and in_scope > 1:
         devices.append(todo(
             "gateway-pair",
-            "閘道只有 1 台：是一對時兩台都要填（閘道也汰換時，新舊四台都要）",
+            "Router 只有 1 台：是一對時兩台都要填（Router 也汰換時，新舊四台都要）",
             "/inventory",
         ))
 

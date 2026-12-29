@@ -687,7 +687,7 @@ async def test_interface_errors_can_be_started_over_from_the_api(env: Env) -> No
 
 
 async def test_gateways_come_as_their_own_list_and_can_be_changed_later(env: Env) -> None:
-    """閘道是另外一份清單：一樣進清冊，只是多一個標記。"""
+    """Router 是另外一份清單：一樣進清冊，只是多一個標記。"""
     env.ping = {"10.0.0.1": True, "10.0.0.2": True, "10.0.0.3": True}
     env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2", "10.0.0.3": "SN-3"}
 
@@ -709,7 +709,7 @@ async def test_gateways_come_as_their_own_list_and_can_be_changed_later(env: Env
     }
     ids = {d["ip_address"]: d["id"] for d in devices}
 
-    # 只給閘道清單也可以；已在清冊裡的設備直接補上標記
+    # 只給 Router 清單也可以；已在清冊裡的設備直接補上標記
     resp = await env.client.post(f"/inventory/{MID}/devices", json={
         "gateway_ips": ["10.0.0.1"], "discover": False,
     })
@@ -729,7 +729,7 @@ async def test_gateways_come_as_their_own_list_and_can_be_changed_later(env: Env
 
 
 async def test_changing_the_device_list_does_not_collect_until_the_user_asks(env: Env) -> None:
-    """清單有異動（加入、移除、改閘道）不馬上重撈：只記下來提醒使用者，按了才撈。"""
+    """清單有異動（加入、移除、改 Router）不馬上重撈：只記下來提醒使用者，按了才撈。"""
     env.ping = {"10.0.0.1": True, "10.0.0.2": True}
     env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2"}
     await env.client.post(f"/inventory/{MID}/devices", json={
@@ -888,8 +888,8 @@ async def test_what_people_do_to_the_device_list_is_on_record(env: Env) -> None:
     await put(f"/inventory/{MID}/gateways", json={"device_ids": [b], "is_gateway": False})
 
     assert await records() == [
-        ("root", "INFO", "加入 2 台設備；1 台標成閘道"),
-        ("root", "INFO", "把 1 台設備標成閘道"),
+        ("root", "INFO", "加入 2 台設備；1 台標成 Router"),
+        ("root", "INFO", "把 1 台設備標成 Router"),
         ("root", "INFO", "把 2 台設備移出驗收"),
         ("root", "INFO", "設定版本標準：* → R1"),
         ("root", "INFO", "關掉自動撈取"),
@@ -940,7 +940,7 @@ async def test_uplink_pairs_tracking_verdicts_and_explanations(env: Env) -> None
 
 
 async def test_only_a_device_whose_role_is_rt_can_be_a_gateway(env: Env) -> None:
-    """閘道的角色一定要是 RT：已經知道名稱的直接擋，還不知道的辨識後標出來。"""
+    """Router 的角色一定要是 RT：已經知道名稱的直接擋，還不知道的辨識後標出來。"""
     env.ping = {"10.0.0.1": True, "10.0.0.2": True}
     env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2"}
     env.names = {"10.0.0.1": "S1-L1_A-M1-0-1-RT-X", "10.0.0.2": "S1-L1_B-M2-0-11-AGG-X"}
@@ -955,7 +955,7 @@ async def test_only_a_device_whose_role_is_rt_can_be_a_gateway(env: Env) -> None
     assert devices["10.0.0.1"]["is_gateway"] is True and devices["10.0.0.1"]["gateway_role_wrong"] is False
     assert devices["10.0.0.2"]["is_gateway"] is True and devices["10.0.0.2"]["gateway_role_wrong"] is True
 
-    # 取消之後，就不能再把它標回閘道（三個入口都擋）
+    # 取消之後，就不能再把它標回 Router（三個入口都擋）
     agg = devices["10.0.0.2"]["id"]
     resp = await env.client.patch(f"/inventory/{MID}/devices/{agg}", json={"is_gateway": False})
     assert resp.status_code == 200, resp.text
@@ -967,40 +967,6 @@ async def test_only_a_device_whose_role_is_rt_can_be_a_gateway(env: Env) -> None
     assert resp.status_code == 400
     devices = {d["ip_address"]: d for d in (await env.client.get(f"/inventory/{MID}")).json()["devices"]}
     assert devices["10.0.0.2"]["is_gateway"] is False
-
-
-async def test_devices_that_need_four_uplinks_come_as_their_own_list(env: Env) -> None:
-    env.ping = {"10.0.0.1": True, "10.0.0.2": True, "10.0.0.3": True}
-    env.snmp = {"10.0.0.1": "SN-1", "10.0.0.2": "SN-2", "10.0.0.3": "SN-3"}
-
-    # 同一個 IP 填在兩格：整批擋下來，一台都不加
-    resp = await env.client.post(f"/inventory/{MID}/devices", json={
-        "tenant_group": "F12", "ips": "10.0.0.1 10.0.0.2", "four_uplink_ips": "10.0.0.2 10.0.0.3",
-    })
-    assert resp.status_code == 400 and "10.0.0.2" in resp.json()["detail"]
-    assert (await env.client.get(f"/inventory/{MID}")).json()["devices"] == []
-
-    # 閘道那一格可以和四條的重複
-    resp = await env.client.post(f"/inventory/{MID}/devices", json={
-        "tenant_group": "F12", "ips": "10.0.0.1",
-        "four_uplink_ips": "10.0.0.2 10.0.0.3", "gateway_ips": "10.0.0.3",
-    })
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["added"] == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
-    assert resp.json()["duplicates"] == []
-    await env.service.wait(MID)
-    devices = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
-    assert {d["ip_address"]: d["four_uplinks"] for d in devices} == {
-        "10.0.0.1": False, "10.0.0.2": True, "10.0.0.3": True,
-    }
-
-    ids = {d["ip_address"]: d["id"] for d in devices}
-    resp = await env.client.put(f"/inventory/{MID}/four-uplinks", json={
-        "device_ids": [ids["10.0.0.1"], ids["10.0.0.2"]], "four_uplinks": False,
-    })
-    assert resp.json() == {"updated": 2}
-    devices = (await env.client.get(f"/inventory/{MID}")).json()["devices"]
-    assert [d["ip_address"] for d in devices if d["four_uplinks"]] == ["10.0.0.3"]
 
 
 async def test_several_devices_are_removed_at_once_with_the_clients_below_them(env: Env) -> None:

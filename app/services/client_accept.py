@@ -1,14 +1,17 @@
-"""客戶端的人工通過：負責人看過之後接受「現在這個樣子」。
+"""客戶端的基準快照：負責人從歷史快照裡選一張，之後就拿它和現在比。
 
-接受的是當下的狀態，不是從此不管：
-- 當下各指標的值成為新的基準，之後再變一樣算不通過。
-- 當下成立的其他原因（Ping 不通、沒有設備看到它…）記在 allow 裡，之後不再因為這些原因不通過。
+系統自己會先抓一版（每個指標第一次看到的值、第一次的 Ping 結果）。負責人覺得
+那一版不對（例如當時 ACL 還沒撈到、當時 Ping 剛好不通），就選另一張快照當基準：
+那張快照的各指標和 Ping 成為新的基準，之後還可以再改。選「現在這張」就等於
+「現在這個樣子是對的」。
 
-存在 Judgement（每個專案、每個客戶端一筆），不寫回 Case：背景的比對一直在改寫
-Case，兩邊同時寫會互相蓋掉。
+選了哪一張存在 Judgement（每個專案、每個客戶端一筆）；那張快照的值同時寫進
+Case.baseline（之後才第一次看到的指標會補進去）。舊版的「人工通過」也存在這裡
+（沒有 snapshot 的那種），照舊的方式解讀。
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -35,6 +38,8 @@ async def load(session: AsyncSession, maintenance_id: str) -> dict[int, dict[str
         found[int(row.input_hash)] = {
             "allow": list(data.get("allow") or []),
             "values": dict(data.get("values") or {}),
+            "ping": data.get("ping"),
+            "snapshot": data.get("snapshot") or None,
             "by": row.decided_by or "",
             "at": row.created_at.isoformat(timespec="seconds") if row.created_at else None,
         }
@@ -61,6 +66,9 @@ def effective_baseline(
     系統自己記下的基準如果是在 Port-Channel 上記的就不採用（見 `tainted`）；
     人工通過的不受限 — 那是使用者看過、確認它就是接在那裡。
     """
+    if chosen(accepted):
+        # 選過基準：Case.baseline 就是那張快照的值（加上之後才第一次看到的指標）
+        return baseline
     if tainted(baseline):
         baseline = None
     if not accepted:
@@ -72,72 +80,122 @@ def effective_baseline(
     return {**(baseline or {}), **values}
 
 
-async def accept(
-    session: AsyncSession, maintenance_id: str, client_ids: list[int], username: str | None,
-) -> int:
-    """把這幾個客戶端現在的樣子記成通過。已經通過的不動。回傳新記下的個數。"""
-    from app.services.case_service import CaseService, fail_reasons
-    from app.services.client_timeline import INDICATORS, analyze_all
+def chosen(accepted: dict[str, Any] | None) -> bool:
+    """這一筆是「選了一張快照當基準」（不是舊版的人工通過）。"""
+    return bool(accepted and accepted.get("snapshot"))
 
-    wanted = set(client_ids)
-    cases = (
-        await session.execute(
-            select(Case).where(Case.maintenance_id == maintenance_id)
-        )
-    ).scalars().all()
-    known = await load(session, maintenance_id)
-    analyses = await analyze_all(
-        session, maintenance_id,
-        {c.client_id: c.last_ping_reachable for c in cases},
-        {c.client_id: c.first_ping_reachable for c in cases},
-        {c.client_id: effective_baseline(c.baseline, known.get(c.client_id)) for c in cases},
+
+def base_ping(first: bool | None, accepted: dict[str, Any] | None) -> bool | None:
+    """基準的 Ping：選過基準的用那張快照的，否則是系統記下的第一次結果。"""
+    return accepted.get("ping") if chosen(accepted) else first
+
+
+def since(accepted: dict[str, Any] | None) -> datetime | None:
+    """選過基準的：只拿那張快照（含）之後的來比。"""
+    if not chosen(accepted):
+        return None
+    try:
+        return datetime.fromisoformat(accepted["snapshot"])
+    except (TypeError, ValueError):
+        return None
+
+
+async def choose(
+    session: AsyncSession, maintenance_id: str, client_ids: list[int],
+    username: str | None, at: datetime | None = None,
+) -> tuple[int, int]:
+    """把這幾個客戶端的基準換成某一張快照（at=None：最新的那張）。
+
+    回傳（換了幾個, 那張快照裡沒有它所以沒換的幾個）。
+    呼叫的人要先拿到 client_assembly 的鎖：背景的比對也會寫 Case.baseline。
+    """
+    from app.services.case_service import CaseService
+    from app.services.client_timeline import (
+        INDICATORS, _snapshots_by_client, _to_baseline, _value, snapshot_times,
     )
-    added = 0
-    for case in cases:
-        if case.client_id not in wanted:
+
+    ids = sorted(set(client_ids))
+    times = await snapshot_times(session, maintenance_id)
+    if not ids or not times:
+        return 0, len(ids)
+    if at is None:
+        at = times[-1]
+    elif at not in times:
+        raise ValueError("沒有這一張快照")
+    records: dict[int, Any] = {}
+    for start in range(0, len(ids), 500):
+        found = await _snapshots_by_client(session, maintenance_id, [at], ids[start:start + 500])
+        records.update({client_id: by_time[at] for client_id, by_time in found.items()})
+    cases = {
+        case.client_id: case
+        for start in range(0, len(ids), 500)
+        for case in (
+            await session.execute(
+                select(Case).where(
+                    Case.maintenance_id == maintenance_id,
+                    Case.client_id.in_(ids[start:start + 500]),
+                )
+            )
+        ).scalars()
+    }
+    changed = 0
+    for client_id in ids:
+        record, case = records.get(client_id), cases.get(client_id)
+        if record is None or case is None:
             continue
-        analysis = analyses.get(case.client_id)
-        flags = analysis.flags() if analysis else dict(case.change_flags or {})
-        allowed = set((known.get(case.client_id) or {}).get("allow", []))
-        reasons = fail_reasons(flags, case.last_ping_reachable) - allowed
-        if not reasons:
-            continue  # 本來就通過，或另一個人剛剛已經按過
-        current = analysis.current if analysis else {}
-        # 現在有值的指標：把值記成新基準就好；沒有值的沒得記，只能記成「這個原因不算」
-        rebased = {a for a in INDICATORS if a in current}
-        allow = sorted({*reasons - rebased, *allowed})
+        values = {
+            attr: _to_baseline(attr, record)
+            for attr in INDICATORS if _value(record, attr) is not None
+        }
         await session.execute(
             delete(Judgement).where(
                 Judgement.maintenance_id == maintenance_id, Judgement.kind == KIND,
-                Judgement.input_hash == str(case.client_id),
+                Judgement.input_hash == str(client_id),
             )
         )
         session.add(Judgement(
-            maintenance_id=maintenance_id, kind=KIND, input_hash=str(case.client_id),
-            input={"allow": allow, "values": current},
+            maintenance_id=maintenance_id, kind=KIND, input_hash=str(client_id),
+            input={
+                "allow": [], "values": values, "ping": record.ping_reachable,
+                "snapshot": at.isoformat(),
+            },
             verdict="pass", source="human", decided_by=username,
         ))
-        added += 1
-    try:
-        await session.commit()
-    except IntegrityError:
-        # 兩個人同時按了同一個：另一邊已經記下，這邊不用再記
-        await session.rollback()
-        added = 0
-    await CaseService().update_change_flags(maintenance_id, session, full=True)
-    return added
+        case.baseline = values
+        changed += 1
+    await session.commit()
+    if changed:
+        await CaseService().update_change_flags(maintenance_id, session, full=True)
+    return changed, len(ids) - changed
 
 
 async def restore(session: AsyncSession, maintenance_id: str, client_ids: list[int]) -> int:
-    """取消人工通過，回到系統自己的判定。回傳取消的個數。"""
+    """取消選的基準（或舊版的人工通過），回到系統自己抓的那一版。回傳取消的個數。
+
+    選過基準的 Case.baseline 是那張快照的值：清掉，系統從手上的快照重新抓。
+    """
+    from sqlalchemy import update
+
     from app.services.case_service import CaseService
 
+    ids = sorted(set(client_ids))
+    known = await load(session, maintenance_id)
+    rechosen = [i for i in ids if chosen(known.get(i))]
     result = await session.execute(
         delete(Judgement).where(
             Judgement.maintenance_id == maintenance_id, Judgement.kind == KIND,
-            Judgement.input_hash.in_([str(i) for i in set(client_ids)]),
+            Judgement.input_hash.in_([str(i) for i in ids]),
         )
     )
+    for start in range(0, len(rechosen), 500):
+        await session.execute(
+            update(Case)
+            .where(
+                Case.maintenance_id == maintenance_id,
+                Case.client_id.in_(rechosen[start:start + 500]),
+            )
+            .values(baseline=None)
+        )
     await session.commit()
     removed = result.rowcount or 0
     if removed:

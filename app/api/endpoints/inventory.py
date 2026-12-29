@@ -60,11 +60,10 @@ class DeviceOut(BaseModel):
     last_probed_at: datetime | None
     in_acceptance: bool
     is_gateway: bool
-    four_uplinks: bool = False
     description: str | None
     # 設備在拓樸裡的角色；名稱看不出來時為 None
     role: str | None = None
-    # 標成閘道、角色卻不是 RT
+    # 標成 Router、角色卻不是 RT
     gateway_role_wrong: bool = False
 
 
@@ -112,10 +111,8 @@ class FabIn(BaseModel):
 class AddDevicesIn(BaseModel):
     # 可以是陣列，也可以是整段貼上的文字（換行 / 空白 / 逗號分隔）
     ips: list[str] | str = ""
-    # Client 的閘道設備：一樣加入清冊，另外標成閘道（只有閘道會被撈 ARP 表）
+    # Client 的 Router 設備：一樣加入清冊，另外標成 Router（只有 Router 會被撈 ARP 表）
     gateway_ips: list[str] | str = ""
-    # UPLINK 要有四條的設備：一樣加入清冊，另外標起來（沒填在這裡的只要兩條）
-    four_uplink_ips: list[str] | str = ""
     # 廠區還沒設定時可以一起帶，省一次請求
     tenant_group: TenantGroup | None = None
     # 加入後是否立刻開始探索
@@ -194,7 +191,6 @@ def _device_out(d: Device) -> DeviceOut:
         last_probed_at=d.last_probed_at,
         in_acceptance=d.in_acceptance,
         is_gateway=bool(d.is_gateway),
-        four_uplinks=bool(d.four_uplinks),
         description=d.description,
         role=roles.role_of(d.hostname),
         gateway_role_wrong=bool(d.is_gateway) and not roles.can_be_gateway(d.hostname),
@@ -335,27 +331,15 @@ async def add_devices(
         raise HTTPException(status_code=404, detail="專案不存在")
 
     gateways = inventory.parse_ip_list(body.gateway_ips)
-    four = inventory.parse_ip_list(body.four_uplink_ips)
-    plain = inventory.parse_ip_list(body.ips)
-    # 兩條和四條只能是其中一種；閘道那一格不受限
-    both = [ip for ip in plain.valid if ip in set(four.valid)]
-    if both:
-        raise HTTPException(
-            status_code=400,
-            detail="同一個 IP 不能同時填在「設備」和「四條 UPLINK」兩格："
-            + "、".join(both[:10]) + ("…" if len(both) > 10 else ""),
-        )
     parsed = inventory.parse_ip_list(
-        [body.ips if isinstance(body.ips, str) else "\n".join(body.ips)]
-        + four.valid + gateways.valid
+        [body.ips if isinstance(body.ips, str) else "\n".join(body.ips)] + gateways.valid
     )
-    for extra in (four, gateways):
-        parsed.invalid += [t for t in extra.invalid if t not in parsed.invalid]
-    # 閘道那一格和其他格重複不算重複輸入
-    marked = set(gateways.valid) | set(four.valid)
+    parsed.invalid += [t for t in gateways.invalid if t not in parsed.invalid]
+    # Router 那一格和設備那一格重複不算重複輸入
+    marked = set(gateways.valid)
     parsed.duplicates = [
         ip for ip in parsed.duplicates if ip not in marked
-    ] + four.duplicates + gateways.duplicates
+    ] + gateways.duplicates
     if not parsed.valid:
         raise HTTPException(status_code=400, detail="清單中沒有合法的 IPv4 位址")
 
@@ -381,26 +365,15 @@ async def add_devices(
             .values(is_gateway=True)
         )
 
-    if four.valid:
-        await session.execute(
-            update(Device)
-            .where(
-                Device.maintenance_id == maintenance_id,
-                Device.ip_address.in_(four.valid),
-            )
-            .values(four_uplinks=True)
-        )
-
     if result.added or gateways.valid:
         await auto_collect.mark_list_changed(session, maintenance_id)
     # 探索在背景用自己的連線讀設備，必須先讓這批設備落地
     await session.commit()
-    if result.added or gateways.valid or four.valid:
+    if result.added or gateways.valid:
         await _audit(
             user, maintenance_id,
             f"加入 {len(result.added)} 台設備"
-            + (f"；{len(gateways.valid)} 台標成閘道" if gateways.valid else "")
-            + (f"；{len(four.valid)} 台標成要四條 UPLINK" if four.valid else ""),
+            + (f"；{len(gateways.valid)} 台標成 Router" if gateways.valid else ""),
         )
 
     run_id: int | None = None
@@ -432,7 +405,7 @@ async def update_device(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> DeviceOut:
-    """修改單一設備：是否列入驗收、是否為閘道、備註。"""
+    """修改單一設備：是否列入驗收、是否為 Router、備註。"""
     check_maintenance_access(user, maintenance_id)
     device = await _get_device(session, maintenance_id, device_id)
     if body.in_acceptance is not None:
@@ -449,7 +422,7 @@ async def update_device(
     if body.in_acceptance is not None:
         changes.append("列入驗收" if body.in_acceptance else "移出驗收")
     if body.is_gateway is not None:
-        changes.append("標成閘道" if body.is_gateway else "取消閘道")
+        changes.append("標成 Router" if body.is_gateway else "取消 Router")
     if body.description is not None:
         changes.append("改備註")
     if body.is_gateway is not None:
@@ -458,6 +431,24 @@ async def update_device(
     if changes:
         await _audit(user, maintenance_id, f"設備 {_name(device)}：{'、'.join(changes)}")
     return out
+
+
+@router.post("/{maintenance_id}/devices/{device_id}/ping")
+async def ping_device_now(
+    maintenance_id: str,
+    device_id: int,
+    user: Annotated[dict[str, Any], Depends(get_current_user)],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, str]:
+    """現在 Ping 這一台設備一次（明細裡的即時 Ping 用）。不存、不影響判定。"""
+    from app.services.ping_service import ping_addresses
+
+    check_maintenance_access(user, maintenance_id)
+    device = await _get_device(session, maintenance_id, device_id)
+    ip, group = device.ip_address, device.tenant_group
+    await session.close()  # 等 Ping 回應時不佔用資料庫連線
+    results = await ping_addresses(group, [ip])
+    return {"ip": ip, "ping": {True: "ok", False: "fail"}.get(results.get(ip), "none")}
 
 
 @router.get("/{maintenance_id}/devices/{device_id}/removal-impact")
@@ -888,11 +879,11 @@ async def put_error_baseline(
 
 
 def _gateway_role_error(names: list[str]) -> str:
-    return f"只有角色是 RT 的設備可以當閘道：{'、'.join(names)} 不是 RT"
+    return f"只有角色是 RT 的設備可以當 Router：{'、'.join(names)} 不是 RT"
 
 
 async def _require_gateway_role(session: AsyncSession, maintenance_id: str, which: Any) -> None:
-    """要標成閘道的設備，已經知道名稱的必須是 RT；還沒辨識出名稱的先放行，辨識後再標出來。"""
+    """要標成 Router 的設備，已經知道名稱的必須是 RT；還沒辨識出名稱的先放行，辨識後再標出來。"""
     found = await session.execute(
         select(Device).where(Device.maintenance_id == maintenance_id, which)
     )
@@ -913,9 +904,9 @@ async def put_gateways(
     user: Annotated[dict[str, Any], Depends(require_write())],
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, int]:
-    """一次把多台設備標成（或取消）Client 的閘道。
+    """一次把多台設備標成（或取消）Client 的 Router。
 
-    只有閘道會被撈 ARP 表，用來把 Client 的 MAC 配上 IP。
+    只有 Router 會被撈 ARP 表，用來把 Client 的 MAC 配上 IP。
     """
     check_maintenance_access(user, maintenance_id)
     if body.is_gateway:
@@ -934,39 +925,7 @@ async def put_gateways(
         await session.commit()
         await _audit(
             user, maintenance_id,
-            f"把 {updated} 台設備{'標成' if body.is_gateway else '取消'}閘道",
-        )
-    return {"updated": updated}
-
-
-class FourUplinksIn(BaseModel):
-    device_ids: list[int] = Field(min_length=1, max_length=5000)
-    four_uplinks: bool
-
-
-@router.put("/{maintenance_id}/four-uplinks")
-async def put_four_uplinks(
-    maintenance_id: str,
-    body: FourUplinksIn,
-    user: Annotated[dict[str, Any], Depends(require_write())],
-    session: AsyncSession = Depends(get_async_session),
-) -> dict[str, int]:
-    """一次把多台設備標成（或取消）「UPLINK 要有四條」；沒標的只要兩條。"""
-    check_maintenance_access(user, maintenance_id)
-    result = await session.execute(
-        update(Device)
-        .where(
-            Device.maintenance_id == maintenance_id,
-            Device.id.in_(body.device_ids),
-        )
-        .values(four_uplinks=body.four_uplinks)
-    )
-    updated = result.rowcount or 0
-    if updated:
-        await session.commit()
-        await _audit(
-            user, maintenance_id,
-            f"把 {updated} 台設備的 UPLINK 改成要{'四' if body.four_uplinks else '兩'}條",
+            f"把 {updated} 台設備{'標成' if body.is_gateway else '取消'} Router",
         )
     return {"updated": updated}
 

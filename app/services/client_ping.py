@@ -1,7 +1,9 @@
 """
-Client Ping：定時 Ping 專案 MAC 清單裡有 IP 的 Client，結果存入 ping 紀錄。
+Client Ping：每次快照時 Ping 專案 MAC 清單裡有 IP 的 Client，結果存入 ping 紀錄。
 
-只負責採集。案件上的 Ping 狀態由 Client 拼裝統一更新。
+不是一直在跑：一次快照 Ping 一輪，每個 IP 打好幾個封包，收到的比例夠高才算通
+（偶爾掉封包、網路抖一下不會被當成通，紅燈才有意義）。案件上的 Ping 狀態由
+Client 拼裝統一更新。要盯著某一個客戶端看，用明細裡的即時 Ping。
 """
 from __future__ import annotations
 
@@ -13,6 +15,11 @@ from app.core.enums import TenantGroup
 from app.parsers.protocols import PingResultData
 
 logger = logging.getLogger(__name__)
+
+# 一次快照每個 IP 打幾個封包、每個等多久、收到幾成才算通
+PACKETS = 20
+PACKET_TIMEOUT = 1.0
+MIN_RATIO = 0.95
 
 
 # 每個專案上一次的結果是哪一種；變了才寫一筆系統紀錄
@@ -80,8 +87,10 @@ async def ping_clients(maintenance_id: str) -> int:
 
     answered = 0
     for tenant_group, ips in groups.items():
-        # 和設備 Ping 送一模一樣的請求
-        results = await ping_addresses(tenant_group, sorted(ips))
+        results = await ping_addresses(
+            tenant_group, sorted(ips),
+            count=PACKETS, timeout=PACKET_TIMEOUT, min_ratio=MIN_RATIO,
+        )
         await _note(maintenance_id, tenant_group, len(ips), results)
         if not results:
             continue

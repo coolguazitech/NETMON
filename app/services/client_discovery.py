@@ -1,7 +1,7 @@
 """Client 自動發現：使用者不用提供 Client 清單。
 
 Client = 清冊裡的設備在 MAC 表看到的每一個 MAC；
-IP 由閘道設備的 ARP 表配上（配不到就沒有 IP，照樣追蹤，只是不 Ping）。
+IP 由 Router 設備的 ARP 表配上（配不到就沒有 IP，照樣追蹤，只是不 Ping）。
 
 - 只增不減：看過的 Client 會一直留在清單裡，之後消失才看得出來。
 - 不算 Client 的 MAC：
@@ -55,11 +55,17 @@ class Sightings:
     macs_by_ip: dict[str, list[str]] = field(default_factory=dict)
     # 鄰居表看到對面是交換器的介面：(設備, 介面) → "up" / "down"
     port_kinds: dict[tuple[str, str], str] = field(default_factory=dict)
+    # 上行已經從鄰居表認出來的設備：它其他的介面不照編號猜成上行
+    uplink_known: set[str] = field(default_factory=set)
 
     def kind_of(self, seen: Seen) -> str | None:
+        from app.services.client_location import NOT_SWITCH
         from app.services.links import _norm
 
-        return self.port_kinds.get((seen.switch, _norm(seen.interface)))
+        kind = self.port_kinds.get((seen.switch, _norm(seen.interface)))
+        if kind is None and seen.switch in self.uplink_known:
+            return NOT_SWITCH
+        return kind
 
 
 def _is_unicast(mac: str) -> bool:
@@ -182,10 +188,15 @@ async def load_sightings(session: AsyncSession, maintenance_id: str) -> Sighting
         from app.services import links
 
         name_of = {b.device_id: b.switch_hostname for b in mac_batches if b.device_id}
-        for device_id, ports in (await links.switch_ports(session, maintenance_id)).items():
+        has_upstream: set[int] = set()
+        ports_of = await links.switch_ports(session, maintenance_id, has_upstream)
+        for device_id, ports in ports_of.items():
             if device_id in name_of:
                 for interface, kind in ports.items():
                     result.port_kinds[(name_of[device_id], interface)] = kind
+                # 最上層的設備（上游不在清單裡）不算：它往外的 Port-Channel 還是照編號認
+                if device_id in has_upstream:
+                    result.uplink_known.add(name_of[device_id])
 
     if arp_batches:
         from app.services.ai_parse import ai_items_by_switch
@@ -205,7 +216,7 @@ async def load_sightings(session: AsyncSession, maintenance_id: str) -> Sighting
                 )
             )
         ).all()
-        # 已經下線的舊閘道還留著維修前的 ARP 表：「現在誰在用哪個 IP」只看
+        # 已經下線的舊 Router 還留著維修前的 ARP 表：「現在誰在用哪個 IP」只看
         # 這一輪有跟上的；完全沒有的時候才退回全部。
         if not fresh_arp:
             fresh_arp = None

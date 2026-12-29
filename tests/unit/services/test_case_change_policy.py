@@ -1,8 +1,11 @@
 """Acceptance policy for one MAC: ok / pending / fail.
 
-Ping OK now: indicators same as the baseline → ok (moved if only the place
-changed); anything else → pending. Ping not OK now: answered before → fail;
-never answered → pending. Where the client is plugged in never counts.
+Compared with the baseline snapshot (where the client is plugged in never
+counts): same ping and same indicators → ok (moved if only the place changed);
+an indicator that differs, or a ping that answered at the baseline and does not
+now → fail. Pending is only for what cannot be compared: no baseline ping yet,
+down at the baseline and up now, an indicator not collected this round, or a
+client only seen on a Port-Channel.
 """
 from __future__ import annotations
 
@@ -49,11 +52,11 @@ def test_no_change_is_ok():
 @pytest.mark.parametrize(
     ("ping", "changed", "ever_ok", "verdict"),
     [
-        # Ping 得到：指標一樣 → 通過；不一樣 → 待確認（以前通不通過都一樣）
+        # Ping 得到：指標一樣 → 通過；和基準不一樣 → 不通過（以前通不通過都一樣）
         (True, False, True, "ok"),
         (True, False, False, "ok"),
-        (True, True, True, "pending"),
-        (True, True, False, "pending"),
+        (True, True, True, "fail"),
+        (True, True, False, "fail"),
         # Ping 不到：以前通過 → 不通過；從來沒通過 → 待確認（指標變不變都一樣）
         (False, False, True, "fail"),
         (False, True, True, "fail"),
@@ -103,10 +106,10 @@ def test_a_move_alone_passes_but_is_reported(flags):
 
 
 @pytest.mark.parametrize("attr", INDICATORS)
-def test_any_other_change_is_pending_even_together_with_a_move(attr):
-    assert change_verdict({attr: True}, True) == "pending"
-    assert change_verdict({attr: True, "_ever_ok": True}, True) == "pending"
-    assert change_verdict({attr: True, "interface_name": True}, True) == "pending"
+def test_any_other_change_fails_even_together_with_a_move(attr):
+    assert change_verdict({attr: True}, True) == "fail"
+    assert change_verdict({attr: True, "_ever_ok": True}, True) == "fail"
+    assert change_verdict({attr: True, "interface_name": True}, True) == "fail"
     assert fail_reasons({attr: True, "interface_name": True}, True) == {attr}
 
 
@@ -126,7 +129,7 @@ def test_supplementary_keys_do_not_take_part_in_the_verdict():
     assert change_verdict({"_ping_was_down": True, "_new": True, "_ever_ok": False}, True) == "ok"
     assert change_verdict({"_ip_changed": True, "_ip_taken_by": "AA:BB:CC:00:00:09"}, True) == "ok"
     # 沒了值的指標：旗標本身是 True，才算
-    assert change_verdict({"_lost": ["speed"], "speed": True}, True) == "pending"
+    assert change_verdict({"_lost": ["speed"], "speed": True}, True) == "fail"
     assert fail_reasons({"_lost": ["speed"], "speed": True}, True) == {"speed"}
 
 
@@ -154,7 +157,7 @@ def test_where_the_client_is_never_counts(flags):
 
 @pytest.mark.parametrize("item", ["interface", "acl"])
 def test_an_indicator_that_could_not_be_read_this_round_is_pending(item):
-    """介面狀態 / ACL 這次沒撈到：指標沒得比，待確認。"""
+    """系統知道介面狀態 / ACL 這次沒撈到：沒得比，待確認。"""
     flags = {"_lost": [], "_not_collected": [item]}
     assert fail_reasons(flags, True) == {"not_collected"}
     assert change_verdict(flags, True) == "pending"
@@ -170,7 +173,7 @@ def test_accepted_reasons_no_longer_count():
     # 接受了 Ping：剩下的指標還是要看
     flags["_accepted"] = {"allow": ["ping"]}
     assert fail_reasons(flags, False) == {"vlan_id", "speed"}
-    assert change_verdict(flags, False) == "pending"
+    assert change_verdict(flags, False) == "fail"
     flags["_accepted"] = {"allow": ["ping", "vlan_id", "speed"]}
     assert fail_reasons(flags, False) == set()
     assert change_verdict(flags, False) == "ok"
@@ -187,3 +190,52 @@ def test_accepting_a_client_that_never_answered_passes_it():
     assert change_verdict(flags, False) == "ok"
     assert change_verdict(flags, None) == "ok"
     assert change_verdict({**flags, "switch_hostname": True}, False) == "moved"
+
+
+# ── 和基準的 Ping 比（flags 裡有 _base_ping）────────────────────────
+
+
+def _based(base, **flags):
+    return {"_base_ping": base, "_ever_ok": base is True, **flags}
+
+
+def test_down_at_the_baseline_and_still_down_passes_but_coming_up_is_pending():
+    """基準時就不通：現在也不通和基準一樣，通過；現在通了要人重選基準。"""
+    assert fail_reasons(_based(False), False) == set()
+    assert change_verdict(_based(False), False) == "ok"
+    assert change_verdict(_based(False, interface_name=True), False) == "moved"
+    assert fail_reasons(_based(False), True) == {"ping"}
+    assert change_verdict(_based(False), True) == "pending"
+    # 沒有結果沒得比
+    assert change_verdict(_based(False), None) == "pending"
+    # 指標和基準不一樣還是不通過
+    assert change_verdict(_based(False, vlan_id=True), False) == "fail"
+
+
+def test_up_at_the_baseline_fails_when_it_stops_answering():
+    assert change_verdict(_based(True), True) == "ok"
+    assert change_verdict(_based(True), False) == "fail"
+    assert change_verdict(_based(True), None) == "fail"
+    assert change_verdict(_based(True, speed=True), True) == "fail"
+
+
+def test_without_a_baseline_ping_nothing_can_be_compared():
+    """還沒有基準的 Ping（例如沒有 IP）：待確認。"""
+    assert change_verdict(_based(None), None) == "pending"
+    assert change_verdict(_based(None), True) == "pending"
+    assert change_verdict(_based(None), False) == "pending"
+
+
+def test_going_from_nothing_to_something_is_pending_and_getting_worse_fails():
+    """從沒有到有不是壞事：待確認（重選基準）。變了、沒了才是不通過。"""
+    assert change_verdict(_based(True, suspect=True), True) == "pending"
+    assert change_verdict(_based(True, _gained=["acl_rules_applied"]), True) == "pending"
+    assert fail_reasons(_based(True, _gained=["acl_rules_applied"]), True) == {"gained"}
+    assert change_verdict(_based(True, _gained=[]), True) == "ok"
+    # 系統知道這次沒撈到：沒得比，待確認
+    assert change_verdict(_based(True, _not_collected=["acl"]), True) == "pending"
+    # 撈到了、但值沒了：不通過
+    assert change_verdict(_based(True, acl_rules_applied=True, _lost=["acl_rules_applied"]), True) == "fail"
+    assert change_verdict(_based(True, _gained=["acl_rules_applied"], vlan_id=True), True) == "fail"
+    # 同時有指標不一樣：不通過
+    assert change_verdict(_based(True, suspect=True, vlan_id=True), True) == "fail"

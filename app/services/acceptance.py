@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import func, select
@@ -81,15 +83,39 @@ AI_JUDGED = "AI 判定"   # 結論是 AI 下的（版本是不是完全等於標
 AI_PARSED = "AI 解析"   # 資料是 AI 從設備輸出讀出來的（判定仍照規則）
 
 
-def _unit(device: Device, state: str, reason: str = "") -> dict[str, Any]:
+def _unit(device: Device, state: str, reason: str = "", part: str = "") -> dict[str, Any]:
+    """一個驗收單位。part 是細項（哪個介面、哪顆電源）；整台一個單位的是空字串。"""
     return {
         "device_id": device.id,
         "device": links.device_label(device),
         "ip": device.ip_address,
+        "part": part,
         "state": state,
         "reason": reason,
         "ai": "",  # 這個結果有沒有用到 AI：AI_JUDGED / AI_PARSED / ""
     }
+
+
+_DIGITS = re.compile(r"(\d+)")
+
+
+def natural(text: str) -> list[Any]:
+    """Eth1/2 排在 Eth1/10 前面。"""
+    return [int(t) if t.isdigit() else t.lower() for t in _DIGITS.split(text or "")]
+
+
+def unit_key(unit: dict[str, Any]) -> str:
+    return f"{unit['device_id']}:{unit.get('part') or ''}"
+
+
+def ignore_mark(check: str, part: str = "") -> str:
+    """存在 Device.ignored_checks 裡的寫法：整台是項目名稱，細項是「項目:細項」。"""
+    return f"{check}:{part}" if part else check
+
+
+def track_mark(check: str, part: str = "") -> str:
+    """關注（固定排在最上面）也記在 Device.ignored_checks：「track@項目:細項」。"""
+    return f"track@{ignore_mark(check, part)}"
 
 
 def _with_ai(unit: dict[str, Any], label: str) -> dict[str, Any]:
@@ -168,29 +194,43 @@ def _version(
     return _unit(device, PENDING, f"待確認：{detail}（{hint}）" if hint else f"待確認：{detail}")
 
 
-def _healthy_count(
+def _healthy_units(
     device: Device, entry: dict[str, Any], key: str, api_name: str, noun: str,
     first_ok: int | None = None,
-) -> dict[str, Any]:
-    """電源 / 風扇：回報的都正常，而且正常的數量沒有比第一次撈到時少。
+) -> list[dict[str, Any]]:
+    """電源 / 風扇：每一個各算一個單位，回報正常就通過。
 
-    空槽與不提供狀態的零件不列入計數，所以被拔掉的那一顆只會讓數量變少 —
-    靠 first_ok（這台設備第一次撈到時正常的數量）才看得出來。
+    空槽與不提供狀態的零件不列入，所以被拔掉的那一顆只會讓數量變少 —
+    靠 first_ok（這台設備第一次撈到時正常的數量）才看得出來，另外算一個
+    「數量」單位。
     """
+    from app.core.config import settings
+
     value = entry[key]
     if value is None or _stale(device, entry, api_name):
-        return _no_data(device, entry, api_name)
+        return [_no_data(device, entry, api_name)]
     if value["total"] == 0:
-        return _unit(device, PENDING, f"設備沒有回報任何{noun}")
-    problems = []
-    bad = value["total"] - value["ok"]
-    if bad > 0:
-        problems.append(f"{value['total']} 個{noun}中有 {bad} 個異常")
-    if first_ok is not None and value["ok"] < first_ok:
-        problems.append(f"正常的{noun}第一次撈到時有 {first_ok} 個，目前 {value['ok']} 個")
-    if problems:
-        return _unit(device, FAIL, "；".join(problems))
-    return _unit(device, PASS)
+        return [_unit(device, PENDING, f"設備沒有回報任何{noun}")]
+    healthy = settings.operational_healthy_set
+    units: list[dict[str, Any]] = []
+    seen: Counter[str] = Counter()
+    for part, status in entry.get(f"{key}_units") or []:
+        if status.lower() in device_data.NOT_COUNTED:
+            continue
+        seen[part] += 1
+        name = part if seen[part] == 1 else f"{part} #{seen[part]}"
+        if status.lower() in healthy:
+            units.append(_unit(device, PASS, part=name))
+        else:
+            units.append(_unit(device, FAIL, f"狀態 {status or '不明'}", part=name))
+    # 壞掉的那幾顆上面已經各自列了；這裡只管「整顆不見了」的
+    broken = sum(1 for u in units if u["state"] == FAIL)
+    if first_ok is not None and value["ok"] + broken < first_ok:
+        units.append(_unit(
+            device, FAIL,
+            f"正常的{noun}第一次撈到時有 {first_ok} 個，目前 {value['ok']} 個", part="數量",
+        ))
+    return units or [_unit(device, PASS)]
 
 
 async def _first_healthy(
@@ -245,47 +285,48 @@ async def _first_healthy(
     }
 
 
-def _transceiver(
+def _transceiver_units(
     device: Device, entry: dict[str, Any], waiting_ai: bool,
-) -> dict[str, Any]:
-    unit = _transceiver_verdict(device, entry, waiting_ai)
+) -> list[dict[str, Any]]:
+    """光模組：一個介面一個單位，用模組自己的門檻判。"""
+    units = _transceiver_verdicts(device, entry, waiting_ai)
     if "get_gbic_details" in entry.get("ai_items", ()):
-        unit["ai"] = AI_PARSED
-    return unit
+        for unit in units:
+            unit["ai"] = AI_PARSED
+    return units
 
 
-def _transceiver_verdict(
+def _transceiver_verdicts(
     device: Device, entry: dict[str, Any], waiting_ai: bool,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     if _stale(device, entry, "get_gbic_details"):
-        return _no_data(device, entry, "get_gbic_details")
+        return [_no_data(device, entry, "get_gbic_details")]
     if entry["transceivers"] is None:
         if waiting_ai:
-            return _unit(device, PENDING, "等待 AI 解析")
-        return _no_data(device, entry, "get_gbic_details")
-    if entry["transceiver_problems"]:
-        return _unit(device, FAIL, _join(entry["transceiver_problems"]))
-    if entry["transceivers"] == 0:
+            return [_unit(device, PENDING, "等待 AI 解析")]
+        return [_no_data(device, entry, "get_gbic_details")]
+    modules = entry.get("transceiver_units") or {}
+    if not modules:
         if waiting_ai:
-            return _unit(device, PENDING, "等待 AI 解析")
-        return _unit(device, PASS)
-    if entry["transceiver_alarms"] is None:
-        if waiting_ai:
-            return _unit(device, PENDING, "等待 AI 解析")
-        return _unit(device, PENDING, "無法判定：設備輸出裡沒有門檻或告警資訊")
-    if entry["transceiver_unjudged"]:
-        # 判得出來的都正常，但有幾顆判不出來：不能當成全部正常
-        if waiting_ai:
-            return _unit(device, PENDING, "等待 AI 解析")
-        return _unit(
-            device, PENDING,
-            f"{entry['transceivers']} 顆中有 {entry['transceiver_unjudged']} 顆"
-            "沒有門檻或告警資訊，無法判定",
-        )
-    if waiting_ai:
-        # 一般解析器說正常，但各型號格式不一：AI 核對完才算數
-        return _unit(device, PENDING, "等待 AI 核對")
-    return _unit(device, PASS)
+            return [_unit(device, PENDING, "等待 AI 解析")]
+        return [_unit(device, PASS)]
+    units = []
+    for interface in sorted(modules, key=natural):
+        issues = modules[interface]
+        if issues:
+            units.append(_unit(device, FAIL, "；".join(issues), part=interface))
+        elif issues is None:
+            units.append(_unit(
+                device, PENDING,
+                "等待 AI 解析" if waiting_ai else "沒有門檻或告警資訊，無法判定",
+                part=interface,
+            ))
+        elif waiting_ai:
+            # 一般解析器說正常，但各型號格式不一：AI 核對完才算數
+            units.append(_unit(device, PENDING, "等待 AI 核對", part=interface))
+        else:
+            units.append(_unit(device, PASS, part=interface))
+    return units
 
 
 def _counters_of(record: InterfaceErrorRecord) -> dict[str, int]:
@@ -295,13 +336,20 @@ def _counters_of(record: InterfaceErrorRecord) -> dict[str, int]:
 def error_growth(
     base: dict[str, dict[str, int]], now: dict[str, dict[str, int]],
 ) -> list[str]:
-    """和基準比，哪些介面的錯誤計數增加了。
+    """和基準比，哪些介面的錯誤計數增加了（一個介面一句）。"""
+    return [f"{interface} {text}" for interface, text in error_growth_parts(base, now).items()]
+
+
+def error_growth_parts(
+    base: dict[str, dict[str, int]], now: dict[str, dict[str, int]],
+) -> dict[str, str]:
+    """和基準比，哪些介面的錯誤計數增加了：{介面: "錯誤數 +3、輸入錯誤 +1"}。
 
     - 基準裡沒有的介面當成 0：撈取時計數是 0 的介面不會存下來，所以
       「原本乾淨、後來出現錯誤」的介面在基準裡是找不到的。
     - 現在的計數比基準小：設備重開機讓計數歸零過，歸零後累積的全部算新增。
     """
-    problems: list[str] = []
+    problems: dict[str, str] = {}
     for interface, counters in sorted(now.items()):
         before = base.get(interface, {})
         grown = []
@@ -311,7 +359,7 @@ def error_growth(
             if added > 0:
                 grown.append(f"{label} +{added}")
         if grown:
-            problems.append(f"{interface} {'、'.join(grown)}")
+            problems[interface] = "、".join(grown)
     return problems
 
 
@@ -357,6 +405,7 @@ async def _counters_by_batch(
 
 async def error_growth_by_device(
     session: AsyncSession, maintenance_id: str, devices: list[Device],
+    _parts: dict[int, tuple[dict[str, str], str, list[str]]] | None = None,
 ) -> dict[int, tuple[list[str], str]]:
     """每台設備：和基準比，哪些介面的錯誤計數增加了。
 
@@ -398,7 +447,18 @@ async def error_growth_by_device(
             base = first_counters.get(first_of.get(identity_id, batch_id), {})
             since = "比第一次撈到時增加"
         result[device_id] = (error_growth(base, now), since)
+        if _parts is not None:
+            _parts[device_id] = (error_growth_parts(base, now), since, sorted(now, key=natural))
     return result
+
+
+async def error_units_by_device(
+    session: AsyncSession, maintenance_id: str, devices: list[Device],
+) -> dict[int, tuple[dict[str, str], str, list[str]]]:
+    """每台設備：({介面: 增加了什麼}, "比…時增加", [有錯誤計數的介面])。"""
+    found: dict[int, tuple[dict[str, str], str, list[str]]] = {}
+    await error_growth_by_device(session, maintenance_id, devices, _parts=found)
+    return found
 
 
 def _local_time(value: str | None) -> str:
@@ -484,7 +544,7 @@ async def client_acceptance(
     """
     rows = (
         await session.execute(
-            # 略過的也算在內：略過只影響「客戶端」頁的排序，照常監控、照常驗收
+            # 略過的照常監控，但不算在驗收裡（另外記在 ignored）
             select(
                 Case.client_id, Case.change_flags, Case.last_ping_reachable, Case.status,
             ).where(
@@ -493,20 +553,28 @@ async def client_acceptance(
         )
     ).all()
     result = {
-        "total": len(rows), "ok": 0, "moved": 0, "fail": 0,
+        "total": 0, "ignored": 0, "ok": 0, "moved": 0, "fail": 0,
         # 要人看一下的：Ping 得到但指標和基準不一樣，或從來沒有 Ping 通過
         "pending": 0,
         "missing": 0, "uncertain": 0, "no_ip": 0,
         # 跑到這批設備以外的（已算在不通過裡）
         "outside": 0,
+        # 通過，但有指標從基準到現在都沒有值（可能是一直沒撈到）
+        "blank": 0,
         # ACL 或 IP 是 AI 從設備輸出解析出來的 Client 數
         "ai": 0,
-        # 還沒被略過的不通過／待確認：小助手只提醒這些（略過的照樣算在上面的數字裡）
+        # 小助手提醒的不通過／待確認（略過的本來就不算，和上面的數字一樣）
         "open": {"fail": 0, "pending": 0},
     }
     failing: list[int] = []
+    counted: set[int] = set()
     for client_id, stored, ping, case_status in rows:
-        skipped = case_status == CaseStatus.IGNORED
+        if case_status == CaseStatus.IGNORED:
+            result["ignored"] += 1
+            continue
+        skipped = False
+        counted.add(client_id)
+        result["total"] += 1
         # Ping 一直在更新，兩次撈取之間也會變：和「客戶端」頁一樣用現在的結果，
         # 不用上一次撈取時存下來的
         flags = dict(stored or {})
@@ -521,15 +589,16 @@ async def client_acceptance(
             result["open"]["pending"] += not skipped
         elif verdict == VERDICT_MOVED:
             result["moved"] += 1
+            result["blank"] += bool(flags.get("_blank"))
         else:
             result["ok"] += 1
+            result["blank"] += bool(flags.get("_blank"))
         if flags.get(MISSING_FLAG):
             result["missing"] += 1
         if flags.get("outside"):
             result["outside"] += 1
 
-    if rows:
-        counted = {client_id for client_id, *_ in rows}
+    if counted:
         newest = (
             select(func.max(ClientRecord.id))
             .where(
@@ -586,14 +655,20 @@ def _status(total: int, failed: int, pending: int, rate: int) -> str:
 
 
 def _tally(units: list[dict[str, Any]], ignored_of: dict[int, set[str]], key: str) -> dict[str, Any]:
-    """一個項目的統計。被使用者忽略的不通過 / 待判定算通過。"""
+    """一個項目的統計。被使用者忽略的不通過 / 待判定算通過。
+
+    忽略可以是整台（這台的這個項目都不看），也可以只是一個細項（某個介面）。
+    """
     passed = failed = pending = ignored = 0
     items: list[dict[str, Any]] = []
     passing: list[dict[str, Any]] = []
     ai_count = sum(1 for unit in units if unit.get("ai"))
     for unit in units:
-        unit["ignored"] = (
-            unit["state"] != PASS and key in ignored_of.get(unit["device_id"], set())
+        marks = ignored_of.get(unit["device_id"], set())
+        part = unit.get("part") or ""
+        unit["tracked"] = track_mark(key, part) in marks
+        unit["ignored"] = unit["state"] != PASS and (
+            key in marks or ignore_mark(key, part) in marks
         )
         if unit["state"] == PASS:
             passed += 1
@@ -609,7 +684,14 @@ def _tally(units: list[dict[str, Any]], ignored_of: dict[int, set[str]], key: st
             pending += 1
     total = len(units)
     rate = _rate(passed, total)
-    items.sort(key=lambda u: (u["ignored"], u["state"] != FAIL, u["device"].lower()))
+    # 關注的固定在最上面（略過的還是最後）
+    items.sort(key=lambda u: (
+        u["ignored"], not u["tracked"], u["state"] != FAIL, u["device"].lower(),
+        natural(u.get("part") or ""),
+    ))
+    passing.sort(key=lambda u: (
+        not u["tracked"], u["device"].lower(), natural(u.get("part") or ""),
+    ))
     return {
         "total_count": total,
         "pass_count": passed,
@@ -648,7 +730,7 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
     )
     if any(c and c["verdict"] == version_check.PENDING for c in version_checks.values()):
         version_check.ensure_judging(maintenance_id)
-    growth = await error_growth_by_device(session, maintenance_id, scope)
+    growth = await error_units_by_device(session, maintenance_id, scope)
     first_power = await _first_healthy(session, maintenance_id, "get_power")
     first_fan = await _first_healthy(session, maintenance_id, "get_fan")
     waiting = await _waiting_ai(session, maintenance_id)
@@ -669,33 +751,38 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
         if version is not None:
             units["version"].append(version)
 
-        units["transceiver"].append(
-            _transceiver(
+        # 光模組、電源、風扇、介面錯誤：一個介面（一顆零件）一個驗收單位
+        units["transceiver"].extend(
+            _transceiver_units(
                 device, entry, "get_gbic_details" in waiting.get(device.id, set()),
             )
         )
-        units["power"].append(_healthy_count(
+        units["power"].extend(_healthy_units(
             device, entry, "power", "get_power", "電源", first_power.get(device.id),
         ))
-        units["fan"].append(_healthy_count(
+        units["fan"].extend(_healthy_units(
             device, entry, "fan", "get_fan", "風扇", first_fan.get(device.id),
         ))
 
         grown = growth.get(device.id)
         if grown is None or _stale(device, entry, "get_error_count"):
             units["error_count"].append(_no_data(device, entry, "get_error_count"))
-        elif grown[0]:
-            units["error_count"].append(
-                _unit(device, FAIL, f"{grown[1]}：" + _join(grown[0]))
-            )
-        else:
+        elif not grown[2]:
             units["error_count"].append(_unit(device, PASS))
+        else:
+            for interface in grown[2]:
+                added = grown[0].get(interface)
+                units["error_count"].append(
+                    _unit(device, FAIL, f"{grown[1]}：{added}", part=interface) if added
+                    else _unit(device, PASS, part=interface)
+                )
 
-    # UPLINK：一台設備一個驗收單位，使用者核對後手動通過；內容變了就退回待確認
+    # UPLINK：看的是「這台有沒有兩條在用的上行」，所以一台設備一個單位
     for entry in uplink_view["devices"]:
         units["uplink"].append({
             "device_id": entry["device_id"], "device": entry["device"],
-            "ip": entry["ip"], "state": entry["state"], "reason": entry["reason"],
+            "ip": entry["ip"], "part": "", "state": entry["state"],
+            "reason": entry["reason"],
         })
 
     ignored_of = {d.id: set(d.ignored_checks or []) for d in scope}
@@ -740,11 +827,11 @@ async def evaluate(session: AsyncSession, maintenance_id: str) -> dict[str, Any]
                 "models_without_standard": sorted(models_without_standard),
             },
             "links": link_counts,
-            # 沒有閘道就撈不到 ARP，Client 會沒有 IP
+            # 沒有 Router 就撈不到 ARP，Client 會沒有 IP
             # 只算驗收範圍內的：Gateway 也汰換時，舊的兩台移出驗收後，
             # 新的兩台沒標就會提醒
             "gateways": sum(1 for d in scope if d.is_gateway),
-            # 標成閘道、角色卻不是 RT 的
+            # 標成 Router、角色卻不是 RT 的
             "gateways_wrong_role": sorted(
                 d.hostname or d.ip_address for d in scope
                 if d.is_gateway and not roles.can_be_gateway(d.hostname)
@@ -834,6 +921,184 @@ async def replaced_candidates(
                 "reason": f"{len(clients)} 個客戶端中 {moved} 個已在別台設備",
             })
     return sorted(found, key=lambda f: f["hostname"])
+
+
+def by_device(check: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """把一個項目的細項收回「一台設備一個結果」（報告的設備清單、提醒用）。
+
+    沒被略過的細項裡有不通過就是不通過，否則有待確認就是待確認，其餘通過；
+    原因是那幾個細項的原因接起來。全部都被略過的算略過。
+    """
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for unit in (*check["items"], *check["passed"]):
+        grouped.setdefault(unit["device_id"], []).append(unit)
+    result: dict[int, dict[str, Any]] = {}
+    for device_id, units in grouped.items():
+        active = [u for u in units if not u.get("ignored")]
+        failed = [u for u in active if u["state"] == FAIL]
+        waiting = [u for u in active if u["state"] == PENDING]
+        shown = failed or waiting
+        state = FAIL if failed else PENDING if waiting else PASS
+        skipped = [u for u in units if u.get("ignored")]
+        if not shown and skipped:
+            # 有問題的都被略過了：照略過的那幾個寫
+            shown, state = skipped, skipped[0]["state"]
+        first = units[0]
+        result[device_id] = {
+            "device_id": device_id, "device": first["device"], "ip": first["ip"],
+            "part": "", "state": state,
+            "reason": _join([
+                f"{u['part']}：{u['reason']}" if u.get("part") else u["reason"]
+                for u in shown if u["reason"]
+            ]),
+            "detail": next((u["detail"] for u in units if u.get("detail")), ""),
+            "ai": next((u["ai"] for u in units if u.get("ai")), ""),
+            "ignored": bool(skipped) and not (failed or waiting),
+            "parts": len(units),
+        }
+    return result
+
+
+TABS = ("fail", "pending", "passed", "skipped", "all")
+_IN_TAB = {
+    "pending": lambda u: not u["ignored"] and u["state"] == PENDING,
+    "fail": lambda u: not u["ignored"] and u["state"] == FAIL,
+    "passed": lambda u: u["state"] == PASS,
+    "skipped": lambda u: bool(u["ignored"]),
+    "all": lambda u: True,
+}
+
+
+def select_units(
+    check: dict[str, Any], tab: str = "", search: str = "",
+) -> tuple[str, dict[str, int], list[dict[str, Any]]]:
+    """明細那一頁要列的單位：先照搜尋字（設備、IP、細項、原因）篩，再分頁籤。
+
+    tab 沒給：有不通過先看不通過，沒有就看待確認，都沒有才是已通過。
+    Returns: (實際的頁籤, 每個頁籤的數量, 這個頁籤的單位)
+    """
+    term = search.strip().lower()
+    units = [
+        u for u in (*check["items"], *check["passed"])
+        if not term or any(
+            term in str(u.get(field) or "").lower()
+            for field in ("device", "ip", "part", "reason", "detail")
+        )
+    ]
+    counts = {key: sum(1 for u in units if match(u)) for key, match in _IN_TAB.items()}
+    if tab not in _IN_TAB:
+        tab = "fail" if counts["fail"] else "pending" if counts["pending"] else "passed"
+    shown = [u for u in units if _IN_TAB[tab](u)]
+    # 「全部」是兩段接起來的：關注的要再提到最前面一次（其餘順序不變）
+    shown.sort(key=lambda u: bool(u.get("ignored")) or not u.get("tracked"))
+    return tab, counts, shown
+
+
+async def set_ignored(
+    session: AsyncSession, maintenance_id: str, check_key: str,
+    targets: list[dict[str, Any]], ignored: bool,
+    all_units: list[dict[str, Any]],
+) -> int:
+    """把這幾個單位略過（或取消略過）。回傳更動的單位數。呼叫的人負責 commit。
+
+    targets：要改的單位；all_units：這個項目全部的單位（取消一個「整台略過」
+    底下的細項時，要把同一台其他沒通過的細項改成各自略過）。
+    """
+    if check_key not in CHECK_KEYS:
+        raise ValueError(f"不認得的驗收項目：{check_key}")
+    by_device_id: dict[int, list[dict[str, Any]]] = {}
+    for unit in targets:
+        by_device_id.setdefault(unit["device_id"], []).append(unit)
+    if not by_device_id:
+        return 0
+    # 同一台設備的略過清單是一個欄位：鎖住再改，兩個人同時改不同的介面才不會互蓋
+    devices = (
+        await session.execute(
+            select(Device)
+            .where(
+                Device.maintenance_id == maintenance_id,
+                Device.id.in_(sorted(by_device_id)),
+            )
+            .order_by(Device.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    changed = 0
+    for device in devices:
+        marks = list(device.ignored_checks or [])
+        before = list(marks)
+        for unit in by_device_id[device.id]:
+            part = unit.get("part") or ""
+            mark = ignore_mark(check_key, part)
+            if ignored:
+                # 細項只略過沒通過的；整台一個單位的（UPLINK…）隨時可以略過
+                if (part and unit["state"] == PASS) or check_key in marks or mark in marks:
+                    continue
+                marks.append(mark)
+                changed += 1
+                continue
+            if mark in marks:
+                marks.remove(mark)
+                changed += 1
+            elif check_key in marks and part:
+                # 原本是整台略過：拆成「其他沒通過的細項各自略過」，只放回這一個
+                marks.remove(check_key)
+                for other in all_units:
+                    other_part = other.get("part") or ""
+                    if (
+                        other["device_id"] == device.id and other_part
+                        and other_part != part and other["state"] != PASS
+                    ):
+                        marks.append(ignore_mark(check_key, other_part))
+                changed += 1
+        if marks != before:
+            # 重新指派，JSON 欄位才會被標記為已變更
+            device.ignored_checks = list(dict.fromkeys(marks)) or None
+    await session.flush()
+    return changed
+
+
+async def set_tracked(
+    session: AsyncSession, maintenance_id: str, check_key: str,
+    targets: list[dict[str, Any]], tracked: bool,
+) -> int:
+    """關注（或取消關注）這幾個單位：關注的固定排在最上面。回傳更動的單位數。
+
+    只影響排序，不影響判定。呼叫的人負責 commit。
+    """
+    if check_key not in CHECK_KEYS:
+        raise ValueError(f"不認得的驗收項目：{check_key}")
+    wanted: dict[int, list[str]] = {}
+    for unit in targets:
+        wanted.setdefault(unit["device_id"], []).append(unit.get("part") or "")
+    if not wanted:
+        return 0
+    devices = (
+        await session.execute(
+            select(Device)
+            .where(Device.maintenance_id == maintenance_id, Device.id.in_(sorted(wanted)))
+            .order_by(Device.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    changed = 0
+    for device in devices:
+        marks = list(device.ignored_checks or [])
+        before = list(marks)
+        for part in wanted[device.id]:
+            mark = track_mark(check_key, part)
+            if tracked and mark not in marks:
+                marks.append(mark)
+                changed += 1
+            elif not tracked and mark in marks:
+                marks.remove(mark)
+                changed += 1
+        if marks != before:
+            device.ignored_checks = list(dict.fromkeys(marks)) or None
+    await session.flush()
+    return changed
 
 
 async def toggle_ignore(

@@ -317,7 +317,7 @@ def test_gateway_migration_matches_the_models_and_is_repeatable() -> None:
         migration.upgrade()
         migration.upgrade()  # 已升級過時不可失敗
 
-        # 既有的設備預設不是閘道
+        # 既有的設備預設不是 Router
         assert conn.execute(sa.text("SELECT is_gateway FROM devices")).scalar() == 0
         assert _columns(conn, "arp_records") == set(ArpRecord.__table__.columns.keys())
 

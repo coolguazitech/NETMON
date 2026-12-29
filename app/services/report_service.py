@@ -81,8 +81,9 @@ async def build(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
     # 每台設備每個項目的結果（沒有這個項目的留空）
     by_device: dict[int, dict[str, dict[str, Any]]] = {}
     for key, check in report["checks"].items():
-        for unit in (*check["items"], *check["passed"]):
-            by_device.setdefault(unit["device_id"], {})[key] = unit
+        # 設備清單一台一列：細項（介面、電源…）收成這台的一個結果
+        for device_id, unit in acceptance.by_device(check).items():
+            by_device.setdefault(device_id, {})[key] = unit
 
     def entry(device: Device) -> dict[str, Any]:
         return {
@@ -103,9 +104,11 @@ async def build(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
         "report": report,
         "in_scope": [entry(d) for d in ordered if d.in_acceptance],
         "not_in_scope": [entry(d) for d in ordered if not d.in_acceptance],
-        # 略過的也列：略過只影響排序，照常驗收
-        "clients_fail": [r for r in rows if r["verdict"] == VERDICT_FAIL],
-        "clients_pending": [r for r in rows if r["verdict"] == VERDICT_PENDING],
+        # 略過的不算在驗收裡，另外列
+        "clients_fail": [r for r in rows if r["verdict"] == VERDICT_FAIL and not r["ignored"]],
+        "clients_pending": [
+            r for r in rows if r["verdict"] == VERDICT_PENDING and not r["ignored"]
+        ],
         "clients_ignored": [r for r in rows if r["ignored"]],
     }
 
@@ -185,7 +188,10 @@ def _unit_rows(units: list[dict[str, Any]]) -> list[list[str]]:
     rows = []
     for unit in units:
         reason = unit["reason"] + (f"（{unit['ai']}）" if unit.get("ai") else "")
-        rows.append([_td(unit["device"], "name"), _td(unit["ip"], "mono"), _td(reason)])
+        rows.append([
+            _td(unit["device"], "name"), _td(unit["ip"], "mono"),
+            _td(unit.get("part") or "", "mono"), _td(reason),
+        ])
     return rows
 
 
@@ -222,7 +228,8 @@ def render(data: dict[str, Any]) -> str:
         f"設備驗收 {overall['total_count']} 項：通過 {overall['pass_count']}、"
         f"不通過 {overall['fail_count']}、待確認 {overall['pending_count']}",
         f"客戶端 {clients['total']} 個：通過 {clients['pass_count']}"
-        f"（其中換位置 {clients['moved']}）、不通過 {clients['fail']}、待確認 {clients['pending']}",
+        f"（其中換位置 {clients['moved']}）、不通過 {clients['fail']}、待確認 {clients['pending']}"
+        + (f"；另外略過 {clients['ignored']} 個不計" if clients.get("ignored") else ""),
     ]
     add('<div class="note" data-test="summary">' + "；".join(escape(s) for s in summary) + "</div>")
 
@@ -259,7 +266,7 @@ def render(data: dict[str, Any]) -> str:
         for label, cls, units in groups:
             if units:
                 add(f'<h3>{escape(check["title"])}：<span class="{cls}">{label} {len(units)}</span></h3>')
-                add(_table(["設備", "IP", "原因"], _unit_rows(units)))
+                add(_table(["設備", "IP", "細項", "原因"], _unit_rows(units)))
         add("</section>")
 
     # ── 客戶端驗收 ──
@@ -292,7 +299,7 @@ def render(data: dict[str, Any]) -> str:
 
     def matrix(device: dict[str, Any]) -> list[str]:
         cells = [
-            _td(device["device"] + ("（閘道）" if device["gateway"] else ""), "name"),
+            _td(device["device"] + ("（Router）" if device["gateway"] else ""), "name"),
             _td(device["ip"], "mono"), _td(device["model"]),
         ]
         for key, _ in acceptance.CHECKS:
@@ -325,7 +332,7 @@ def render(data: dict[str, Any]) -> str:
     if link_counts.get("to_confirm"):
         notes.append(f"有 {link_counts['to_confirm']} 台設備的 UPLINK 還沒有人核對")
     if not setup["gateways"]:
-        notes.append("還沒有指定閘道：客戶端的 IP 查不到，也不會 Ping")
+        notes.append("還沒有指定 Router：客戶端的 IP 查不到，也不會 Ping")
     for check in report["checks"].values():
         if check["ai_count"]:
             notes.append(f"{check['title']}：有 {check['ai_count']} 台的結果有 AI 參與（AI 判定或 AI 解析）")

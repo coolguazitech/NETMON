@@ -358,7 +358,7 @@ async def _maintenance(session: AsyncSession, mid: str) -> list[str]:
     lines = [
         f"設備 {len(devices)} 台（"
         + "、".join(f"{role} {n}" for role, n in sorted(by_role.items()))
-        + f"）　閘道 {sum(1 for d in devices if d.is_gateway)}"
+        + f"）　Router {sum(1 for d in devices if d.is_gateway)}"
         f"　不列入驗收 {sum(1 for d in devices if not d.in_acceptance)}",
     ]
     try:
@@ -400,7 +400,7 @@ async def _maintenance(session: AsyncSession, mid: str) -> list[str]:
     )
     setup = result["setup"]
     lines.append(
-        f"[設定] 閘道 {setup['gateways']}　沒有版本標準的型號 "
+        f"[設定] Router {setup['gateways']}　沒有版本標準的型號 "
         f"{len(setup['version']['models_without_standard'])}　等 AI 判版本 "
         f"{setup['ai']['waiting_version']}　等 AI 解析 {setup['ai']['waiting_parse']}"
         f"　疑似被換掉 {len(setup['replaced'])}"

@@ -11,6 +11,7 @@ import ipaddress
 import json
 import logging
 import time
+from typing import Any
 
 import httpx
 
@@ -88,7 +89,28 @@ def ping_url(tenant_group: TenantGroup) -> str | None:
     return base_url.rstrip("/") + cfg.endpoint
 
 
-def parse_ping_response(raw_output: str) -> list[PingResultData]:
+def _alive(stats: dict[str, Any], min_ratio: float | None) -> bool:
+    """這個 IP 算不算通。
+
+    min_ratio 有給、回應裡又有封包數（或遺失率）時，收到的比例要到那個門檻才算通：
+    掉一兩個封包不算通，偶爾的抖動才不會被當成正常。沒有那些數字就只看 is_alive。
+    """
+    alive = bool(stats.get("is_alive", False))
+    if min_ratio is None or not alive:
+        return alive
+    try:
+        sent, received = stats.get("packets_sent"), stats.get("packets_received")
+        if sent and received is not None:
+            return float(received) / float(sent) >= min_ratio
+        loss = stats.get("packet_loss")
+        if loss is not None:
+            return 1.0 - float(loss) >= min_ratio
+    except (TypeError, ValueError):
+        pass
+    return alive
+
+
+def parse_ping_response(raw_output: str, min_ratio: float | None = None) -> list[PingResultData]:
     """解讀 Ping 服務的回應。
 
     支援兩種格式：
@@ -111,10 +133,7 @@ def parse_ping_response(raw_output: str) -> list[PingResultData]:
         if isinstance(data, dict) and isinstance(data.get("result"), dict):
             results = []
             for ip, stats in data["result"].items():
-                is_alive = (
-                    bool(stats.get("is_alive", False))
-                    if isinstance(stats, dict) else False
-                )
+                is_alive = _alive(stats, min_ratio) if isinstance(stats, dict) else False
                 results.append(
                     PingResultData(target=str(ip), is_reachable=is_alive)
                 )
@@ -144,6 +163,7 @@ async def ping_addresses(
     http: httpx.AsyncClient | None = None,
     count: int = 2,
     timeout: float = 1,
+    min_ratio: float | None = None,
 ) -> dict[str, bool]:
     """Ping 一批 IP。
 
@@ -222,7 +242,7 @@ async def ping_addresses(
                 await asyncio.gather(one(chunk[:half]), one(chunk[half:]))
             return
         wanted = set(chunk)
-        for item in parse_ping_response(resp.text):
+        for item in parse_ping_response(resp.text, min_ratio):
             if item.target in wanted:
                 results[item.target] = item.is_reachable
 

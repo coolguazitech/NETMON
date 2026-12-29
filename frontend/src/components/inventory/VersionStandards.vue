@@ -61,17 +61,18 @@
           :data-test="'standard-input-' + row.model"
         />
         <div v-if="row.versions.length" class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
-          <span class="text-slate-500">目前：</span>
+          <span class="text-slate-500" title="這個型號的設備現在各是什麼版本。標準一個型號只有一個：點其中一個填進上面當標準">目前：</span>
           <button
             v-for="v in row.versions"
             :key="v.version"
             type="button"
-            class="px-1.5 py-0.5 rounded border border-slate-600 text-slate-300 font-mono hover:border-cyan-500/50 hover:text-cyan-200 transition disabled:pointer-events-none"
+            class="max-w-full px-1.5 py-0.5 rounded border font-mono text-left break-all hover:border-cyan-500/50 hover:text-cyan-200 transition disabled:pointer-events-none"
+            :class="(draft[row.model] || '').trim() === v.version ? 'border-cyan-500/60 text-cyan-200' : 'border-slate-600 text-slate-300'"
             :disabled="!canWrite"
-            title="點一下採用為標準"
+            title="點一下把這個版本填成標準（一個型號只有一個標準，再點別的就換掉）"
             :data-test="'adopt-' + row.model"
             @click="draft[row.model] = v.version"
-          >{{ v.version }} <span class="text-slate-500">× {{ v.devices }}</span></button>
+          >{{ v.version }} <span class="text-slate-500 whitespace-nowrap">× {{ v.devices }} 台</span></button>
         </div>
       </div>
       <p v-if="!rows.length" class="text-xs text-slate-500">還沒有辨識出任何設備型號。</p>

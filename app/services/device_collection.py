@@ -76,7 +76,7 @@ ITEM_LABELS: dict[str, str] = {
     "get_uplink_lldp": "LLDP 鄰居", "get_uplink_cdp": "CDP 鄰居",
 }
 
-# 只對閘道設備撈（ARP 表只有做三層轉送的那台才有 Client 的資料）
+# 只對 Router 設備撈（ARP 表只有做三層轉送的那台才有 Client 的資料）
 GATEWAY_ONLY_ITEMS = frozenset({"get_arp_table"})
 # 每個項目固定用一種方式撈，沒有備援：撈不到就是失敗，直接讓使用者看到
 # 是哪個來源出問題。沒列在這裡的項目一律走 SNMP。
@@ -258,7 +258,9 @@ def make_api_collect(http: Any) -> CollectFn:
     from app.parsers import parser_registry
 
     async def collect(target: CollectTarget, api_name: str) -> list[BaseModel]:
-        if not getattr(settings.fetcher_endpoint, api_name, ""):
+        from app.fetchers.ssh import uses_ssh
+
+        if not uses_ssh(api_name) and not getattr(settings.fetcher_endpoint, api_name, ""):
             raise ItemUnsupported(f"{api_name}: 未設定 API 端點")
         if api_name not in fetcher_registry:
             raise ItemUnsupported(f"{api_name}: fetcher 未註冊")
@@ -644,7 +646,7 @@ async def save_device_result(
 
     from app.services import ai_parse
 
-    # 這台已經不會撈的項目（不再是閘道、換了廠牌…）留下的錯誤不算數
+    # 這台已經不會撈的項目（不再是 Router、換了廠牌…）留下的錯誤不算數
     every_item = set(items_for_target(target, CLIENT_ITEMS + STATIC_ITEMS))
     skipped = {i.api_name for i in result.items if i.status == "skipped"}
     # 照上面已經讀出來的列一筆一筆刪：整句的 DELETE 沒刪到東西時，MariaDB 仍會留下
@@ -787,8 +789,15 @@ class DeviceCollectionService:
         if not targets:
             return dict(counts)
 
-        device_sem = asyncio.Semaphore(self._device_concurrency)
-        api_sem = asyncio.Semaphore(self._api_concurrency)
+        # 走 SSH 時同時幾台跟著 SSH 的連線上限走，不然設備名額會先卡住
+        device_sem = asyncio.Semaphore(
+            max(self._device_concurrency, settings.ssh.max_sessions)
+            if settings.ssh.enabled else self._device_concurrency
+        )
+        # 走 SSH 時，同時幾台由 SSH 的連線上限決定（一台一條連線）
+        api_sem = asyncio.Semaphore(
+            max(1, settings.ssh.max_sessions) if settings.ssh.enabled else self._api_concurrency
+        )
         snmp = self._snmp_factory()
 
         async with httpx.AsyncClient(
@@ -838,6 +847,11 @@ class DeviceCollectionService:
                         queue=queues[target.device_id],
                         on_item=item_done,
                     )
+                    if settings.ssh.enabled:
+                        # 這台問完了：馬上登出，連線名額讓給下一台
+                        from app.fetchers.ssh import ssh_pool
+
+                        await ssh_pool.done_with(target.ip)
                 # 存檔在名額之外，讓下一台可以先開始
                 await self._save(result)
                 return result
@@ -860,6 +874,11 @@ class DeviceCollectionService:
                 for task in tasks:
                     if not task.done():
                         task.cancel()
+                if settings.ssh.enabled:
+                    # 這一輪撈完：全部登出，不留 session 在交換器上
+                    from app.fetchers.ssh import ssh_pool
+
+                    await ssh_pool.close_all()
 
         # 解析器讀不出來的輸出已排進佇列，撈取結束後在背景交給 AI
         from app.services import ai_parse

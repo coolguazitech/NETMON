@@ -233,6 +233,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Shutdown
     logger.info("Shutting down application...")
     get_scheduler_service().stop()
+    # 還開著的 SSH 連線先登出，不留 session 在設備上
+    from app.fetchers.ssh import ssh_pool
+    await ssh_pool.close_all()
     await close_db()
 
 

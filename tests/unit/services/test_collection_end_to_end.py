@@ -40,7 +40,7 @@ FAB = TenantGroup.F12
 IPS = ["10.20.0.1", "10.20.0.2", "10.20.0.3"]
 # 版本、光模組、ACL 固定走 API（這裡沒有 API），其餘固定走 SNMP
 SNMP_ITEMS = set(CLIENT_ITEMS + STATIC_ITEMS) - API_ITEMS - {
-    "get_arp_table",  # 只撈閘道，這裡的設備都不是
+    "get_arp_table",  # 只撈 Router，這裡的設備都不是
 }
 
 

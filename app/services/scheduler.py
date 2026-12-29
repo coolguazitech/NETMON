@@ -12,7 +12,6 @@ Scheduler Service — 只決定「什麼時候做」，不管「怎麼做」。
 | 工作               | 預設間隔 | 做什麼                                      |
 |--------------------|----------|---------------------------------------------|
 | device_ping        | 30 秒    | Ping 清冊設備，只在狀態改變時寫入           |
-| client_ping        | 15 秒    | Ping MAC 清單裡的 Client                    |
 | client_assembly    | 60 秒    | 用已存的資料重組 Client 狀態、同步案件      |
 | auto_collect       | 1 小時   | 探索 + 撈 Client 相關項目                   |
 | expire_maintenances| 60 秒    | 停用超過天數上限的專案                      |
@@ -295,19 +294,13 @@ def get_scheduler_service() -> SchedulerService:
 async def setup_scheduled_jobs(job_configs: list[dict[str, Any]] | None = None) -> None:
     """註冊所有定時工作並啟動排程器。
 
-    job_configs 來自 config/scheduler.yaml；這裡只用其中 nms_ping 的
-    interval 當作 Client Ping 的間隔，其餘間隔來自 settings。
+    間隔來自 settings（job_configs 是 config/scheduler.yaml 的內容，現在沒有用到）。
     """
     from app.core.config import settings
 
-    client_ping_interval = 15
-    for config in job_configs or []:
-        if config.get("name") == "nms_ping":
-            client_ping_interval = int(config.get("interval") or 15)
-
     scheduler = get_scheduler_service()
     scheduler.add_device_ping_job(settings.device_ping_interval_seconds)
-    scheduler.add_client_ping_job(client_ping_interval)
+    # 客戶端不定時 Ping：每次快照時 Ping 一輪（見 discovery._default_assemble）
     scheduler.add_client_assembly_job(settings.client_assembly_interval_seconds)
     # 每分鐘看一次哪些專案到時間了；實際多久撈一次由各專案自己設定
     # （預設 AUTO_COLLECT_INTERVAL_SECONDS，使用者可在設備頁調整）

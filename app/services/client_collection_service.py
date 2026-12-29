@@ -8,7 +8,7 @@ Client 清單不用使用者提供：設備 MAC 表看到的每個 MAC 都是 Cl
 （見 client_discovery），接在哪裡由 client_location 的規則決定。
 
 資料來源：
-  0. arp_records（閘道）  → MAC 的 IP
+  0. arp_records（Router）  → MAC 的 IP
   1. mac_table_records   → MAC 在哪台 switch / 哪個 interface / 哪個 VLAN
   2. interface_status_records → 該 interface 的 speed / duplex / link_status
   3. nms_ping ping_records   → client IP 的 ping 狀態

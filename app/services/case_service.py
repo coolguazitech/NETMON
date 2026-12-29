@@ -47,6 +47,11 @@ _LOCATION_FLAGS = frozenset({*ALLOWED_CHANGES, "missing", "outside"})
 _UNREAD_LOCATION = frozenset({*ALLOWED_CHANGES, "mac"})
 
 
+# 不是壞事、但要人看一下的原因：位置可疑；基準沒有值、現在有了；
+# 系統知道這次有指標沒撈到（沒得比）
+_UNSURE_REASONS = frozenset({"suspect", "gained", "not_collected"})
+
+
 def fail_reasons(flags: dict[str, Any] | None, ping: bool | None) -> set[str]:
     """這個 MAC 現在為什麼不算通過（空的就是通過）。
 
@@ -59,10 +64,21 @@ def fail_reasons(flags: dict[str, Any] | None, ping: bool | None) -> set[str]:
         if on and not attr.startswith("_") and attr not in _LOCATION_FLAGS
         and attr != "ping_reachable"   # Ping 看現在的結果，不看存下來的
     }
-    if ping is not True:
+    # Ping 和基準比：沒有結果、或和基準不一樣都算（基準時就不通、現在也不通不算）。
+    # 舊資料沒有記基準的 Ping：照舊，現在 Ping 不到就算
+    picked = isinstance(flags.get("_accepted"), dict) and flags["_accepted"].get("snapshot")
+    if "_base_ping" in flags:
+        # 人選的那張快照沒有 Ping 結果（例如沒有 IP）、現在也沒有：一樣，不算
+        same = ping == flags["_base_ping"] and (ping is not None or picked)
+        if not same:
+            reasons.add("ping")
+    elif ping is not True:
         reasons.add("ping")
+    # 系統知道這次沒撈到的指標：沒得比
     if set(flags.get("_not_collected") or []) - _UNREAD_LOCATION:
         reasons.add("not_collected")
+    if flags.get("_gained"):
+        reasons.add("gained")
     accepted = flags.get("_accepted")
     if isinstance(accepted, dict):
         reasons -= set(accepted.get("allow") or [])
@@ -72,12 +88,23 @@ def fail_reasons(flags: dict[str, Any] | None, ping: bool | None) -> set[str]:
 def change_verdict(flags: dict[str, Any] | None, ping: bool | None = None) -> str:
     """一個 MAC 的驗收結果。
 
-    Ping 得到：指標都和基準一樣 → 通過（換了位置另外標）；不一樣 → 待確認。
-    Ping 不到：以前 Ping 得到過 → 不通過；從來沒通過 → 待確認。
+    和基準快照比（位置不算）：
+    - Ping 和基準一樣、指標也一樣 → 通過（換了位置另外標）。基準時就不通、現在
+      也不通，一樣是通過。
+    - 變壞了 → 不通過：指標和基準不一樣、基準有值現在撈到的是沒有、
+      基準時 Ping 通現在不通。
+    - 從沒有到有，不是壞事 → 待確認（要人重選基準）：基準沒有值的指標現在有了、
+      基準時 Ping 不通現在通了、還沒有基準的 Ping（例如沒有 IP）。
+    - 沒得比 → 待確認：系統知道這次有指標沒撈到（原因寫哪些）、只在
+      Port-Channel 上看得到。
     """
+    flags = flags or {}
     reasons = fail_reasons(flags, ping)
     if "ping" in reasons:
-        return VERDICT_FAIL if (flags or {}).get("_ever_ok") else VERDICT_PENDING
+        # 基準時通、現在不通（或沒有結果）是不通過；基準時不通現在通了、或還沒有基準，要人看
+        return VERDICT_FAIL if flags.get("_ever_ok") else VERDICT_PENDING
+    if reasons - _UNSURE_REASONS:
+        return VERDICT_FAIL
     if reasons:
         return VERDICT_PENDING
     moved = any((flags or {}).get(attr) for attr in ALLOWED_CHANGES)
@@ -433,19 +460,8 @@ class CaseService:
         用最早一筆有 Ping 結果的紀錄，不是「現在」的結果 — 升級前就在跑的
         專案，現在的結果可能已經是維修後的。回傳這次新記下的個數。
 
-        基準記成「不通」的，之後只要看過它通一次就改成「通」：第一次剛好掉一個
-        封包，不能讓它從此不管怎麼斷都算「本來就不通」。
+        基準記成「不通」的就是不通：之後通了算和基準不一樣，由人換一張基準。
         """
-        await session.execute(
-            update(Case)
-            .where(
-                Case.maintenance_id == maintenance_id,
-                Case.first_ping_reachable.is_(False),
-                Case.last_ping_reachable.is_(True),
-            )
-            .values(first_ping_reachable=True)
-        )
-        await session.commit()
         # 從來沒有 Ping 結果的（例如沒有 IP）不用每分鐘都翻它的整段歷史：
         # 程式啟動後第一次全部看一遍（升級前留下的舊紀錄），之後只看現在有結果的
         known = (
@@ -531,17 +547,24 @@ class CaseService:
             return 0
 
         updated = 0
+        accepted = await client_accept.load(session, maintenance_id)
+        # 基準的 Ping：選過基準快照的用那張的，否則是系統記下的第一次結果
+        bases = {r[1]: client_accept.base_ping(r[4], accepted.get(r[1])) for r in rows}
         if full:
             pings = {r[1]: r[2] for r in rows}
-            firsts = {r[1]: r[4] for r in rows}
-            accepted = await client_accept.load(session, maintenance_id)
             baselines = {
                 r[1]: client_accept.effective_baseline(r[5], accepted.get(r[1])) for r in rows
             }
+            since = {
+                client_id: at for client_id, a in accepted.items()
+                if (at := client_accept.since(a)) is not None
+            }
             analyses = await analyze_all(
-                session, maintenance_id, pings, firsts, baselines,
+                session, maintenance_id, pings, bases, baselines, since,
             )
-            for case_id, client_id, ping, old, first, baseline in rows:
+            for case_id, client_id, ping, old, _, baseline in rows:
+                first = bases[client_id]
+                picked = client_accept.chosen(accepted.get(client_id))
                 analysis = analyses.get(client_id) or Analysis(
                     ping_fail=ping is False and first is not False,
                     ping_was_down=ping is False and first is False,
@@ -549,15 +572,21 @@ class CaseService:
                 )
                 flags = analysis.flags()
                 flags["_ever_ok"] = first is True
+                flags["_base_ping"] = first
                 if client_id in accepted:
                     a = accepted[client_id]
-                    flags["_accepted"] = {"by": a["by"], "at": a["at"], "allow": a["allow"]}
+                    flags["_accepted"] = {
+                        "by": a["by"], "at": a["at"], "allow": a["allow"],
+                        "snapshot": a["snapshot"],
+                    }
                 values: dict[str, Any] = {}
-                if first is not True:
-                    # 還沒 Ping 通過：基準還沒定，跟著最新的值走；第一次通的那一刻才定下來
+                if first is None and not picked:
+                    # 還沒有 Ping 結果：基準還沒定，跟著最新的值走；第一次有結果時才定下來
                     for attr in INDICATORS:
                         flags[attr] = False
                     flags["_lost"] = []
+                    flags["_gained"] = []
+                    flags["_blank"] = []
                     if analysis.suspect:
                         # 位置可疑：這次的值不能當基準，之前記到的可疑基準也清掉
                         if client_accept.tainted(baseline):
@@ -566,11 +595,13 @@ class CaseService:
                         values["baseline"] = dict(analysis.current)
                 if flags != old:
                     values["change_flags"] = flags
-                if first is True and analysis.learned:
+                fixed = first is not None or picked
+                if fixed and analysis.learned:
                     # 只補還沒記過的指標，記過的不覆蓋
-                    kept = {} if client_accept.tainted(baseline) else (baseline or {})
+                    dropped = not picked and client_accept.tainted(baseline)
+                    kept = {} if dropped else (baseline or {})
                     values["baseline"] = {**analysis.learned, **kept}
-                elif first is True and client_accept.tainted(baseline):
+                elif fixed and not picked and client_accept.tainted(baseline):
                     values["baseline"] = {}
                 if values:
                     await session.execute(
@@ -578,12 +609,14 @@ class CaseService:
                     )
                     updated += 1
         else:
-            for case_id, _, ping, old, first, _ in rows:
+            for case_id, client_id, ping, old, _, _ in rows:
+                first = bases[client_id]
                 flags = dict(old or {})
                 flags["ping_reachable"] = ping is False and first is not False
                 flags["_ping_was_down"] = ping is False and first is False
                 flags["_ping_unknown"] = ping is None and first is True
                 flags["_ever_ok"] = first is True
+                flags["_base_ping"] = first
                 if flags != old:
                     await session.execute(
                         update(Case).where(Case.id == case_id).values(change_flags=flags)
@@ -595,4 +628,24 @@ class CaseService:
             logger.info(
                 "Updated change_flags for %d cases in %s", updated, maintenance_id,
             )
+        # 沒有 IP、只在 Port-Channel / 上層看得到的自動略過；原因不在了自動取消。人略過的不動
+        from app.services.client_timeline import sync_ignores
+
+        added, lifted = await sync_ignores(session, maintenance_id)
+        if added or lifted:
+            await session.commit()
+            parts = []
+            if added:
+                parts.append(f"{added} 個客戶端沒有 IP 或只在 Port-Channel / 上層看得到，自動略過")
+            if lifted:
+                parts.append(f"{lifted} 個系統略過的客戶端原因不在了，自動取消略過")
+            try:
+                from app.services.system_log import write_log
+
+                await write_log(
+                    level="INFO", source="scheduler", module="clients",
+                    summary="；".join(parts), maintenance_id=maintenance_id,
+                )
+            except Exception:
+                logger.exception("could not log the automatic ignores")
         return updated

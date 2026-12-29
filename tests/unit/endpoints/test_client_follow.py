@@ -132,16 +132,16 @@ async def test_the_most_discussed_clients_come_first_and_undiscussed_passing_one
     assert [r["client_id"] for r in await env.rows(AMY)] == [2, 1, 3]
 
 
-async def test_the_list_is_sorted_by_watchers_then_notes_then_skipped_status_and_mac(
+async def test_the_list_puts_skipped_last_then_sorts_by_watchers_notes_status_and_mac(
     env: Env,
 ) -> None:
-    """有人關注的 → 有備註的 → 其餘：沒略過的在前、不通過 → 待確認 → 通過、最後照 MAC。"""
+    """略過的永遠在最後；其餘有人關注的 → 有備註的 → 不通過 → 待確認 → 通過、最後照 MAC。"""
     extra = {
         4: (True, None, CaseStatus.ASSIGNED),                 # 通過
         5: (False, {"_ever_ok": True}, CaseStatus.ASSIGNED),  # 以前通、現在不通：不通過
         6: (False, None, CaseStatus.IGNORED),                 # 略過、待確認（從來沒通過）
         7: (True, None, CaseStatus.IGNORED),                  # 略過、通過
-        8: (True, {"vlan_id": True}, CaseStatus.ASSIGNED),    # Ping 得到但 VLAN 變了：待確認
+        8: (True, {"vlan_id": True}, CaseStatus.ASSIGNED),    # Ping 得到但 VLAN 和基準不一樣：不通過
         9: (False, {"_ever_ok": True}, CaseStatus.IGNORED),   # 略過、不通過
     }
     async with env.factory() as s:
@@ -161,18 +161,17 @@ async def test_the_list_is_sorted_by_watchers_then_notes_then_skipped_status_and
     def brief(rows: list[dict]) -> list[tuple[int, str, bool]]:
         return [(r["client_id"], r["status"], r["ignored"]) for r in rows]
 
-    # 沒有人討論：不通過 → 待確認（照 MAC）→ 通過 → 略過的（一樣的順序）
+    # 沒有人討論：不通過（照 MAC）→ 待確認 → 通過 → 略過的（一樣的順序）
     rows = await env.rows(AMY)
     assert brief(rows) == [
-        (5, "fail", False),
+        (5, "fail", False), (8, "fail", False),
         (1, "pending", False), (2, "pending", False), (3, "pending", False),
-        (8, "pending", False),
         (4, "ok", False),
         (9, "fail", True), (6, "pending", True), (7, "ok", True),
     ]
     assert all("kind" not in r for r in rows)
 
-    # 關注的人越多越前面，略過的、通過的也一樣；再來是備註越多越前面
+    # 關注的人越多越前面，再來是備註越多越前面；略過的就算有兩個人關注也在最後
     for user, client_id in ((AMY, 7), (BOB, 7), (AMY, 4), (AMY, 1)):
         await env.put(user, f"{client_id}/watch", {"watching": True})
     async with env.factory() as s:
@@ -182,36 +181,61 @@ async def test_the_list_is_sorted_by_watchers_then_notes_then_skipped_status_and
         await s.commit()
     rows = await env.rows(AMY)
     assert [(r["client_id"], r["watchers"], r["note_count"]) for r in rows] == [
-        (7, 2, 0),             # 兩個人關注
         (1, 1, 1), (4, 1, 0),  # 一個人關注：有備註的在前
         (3, 0, 2), (2, 0, 1),  # 沒人關注、有備註：越多越前
-        (5, 0, 0), (8, 0, 0), (9, 0, 0), (6, 0, 0),  # 其餘照原本的順序
+        (5, 0, 0), (8, 0, 0),  # 其餘照原本的順序
+        (7, 2, 0), (9, 0, 0), (6, 0, 0),  # 略過的：置底，裡面一樣的排法
     ]
 
 
-async def test_only_someone_who_may_write_can_accept_or_restore_clients(env: Env) -> None:
-    """人工通過 / 復原：這個專案的負責人和 root 才能按。"""
-    body = {"client_ids": [1, 2, 2], "accepted": True}
+async def test_only_someone_who_may_write_can_choose_a_baseline_snapshot(env: Env) -> None:
+    """選基準快照 / 改回系統抓的：這個專案的負責人和 root 才能按。"""
+    from datetime import datetime
+
+    from app.db.models import ClientRecord
+    from app.services.client_timeline import SNAPSHOT_MARK
+
+    taken = datetime(2026, 1, 1, 8, 0, 0)
+    async with env.factory() as s:
+        s.add(ClientRecord(maintenance_id=MID, mac_address=SNAPSHOT_MARK, collected_at=taken))
+        for index in (1, 2):
+            s.add(ClientRecord(
+                maintenance_id=MID, client_id=index, mac_address=f"AA:00:00:00:00:0{index}",
+                collected_at=taken, switch_hostname="SW-A", interface_name="GE1/0/1",
+                vlan_id=100, ping_reachable=False, parsed_data={"location": "located"},
+            ))
+        await s.commit()
+
+    body = {"client_ids": [1, 2, 2, 3]}
     for outsider, headers in ((EVE, None), (None, GUEST), (None, None)):
-        assert (await env.put(outsider, "accept", body, headers)).status_code in (401, 403)
+        assert (await env.put(outsider, "baseline", body, headers)).status_code in (401, 403)
     # 三個都從來沒 Ping 通過：待確認
     assert all(r["status"] == "pending" for r in await env.rows(AMY))
 
-    assert (await env.put(AMY, "accept", body)).json() == {"changed": 2}
+    # 以最新的快照為基準：那時就不通、現在也不通，和基準一樣 → 通過。
+    # 3 不在那張快照裡：沒得選
+    assert (await env.put(AMY, "baseline", body)).json() == {"changed": 2, "skipped": 1}
     rows = {r["client_id"]: r for r in await env.rows(AMY)}
     assert [rows[i]["status"] for i in (1, 2, 3)] == ["ok", "ok", "pending"]
     assert rows[1]["accepted"]["by"] == "amy" and rows[3]["accepted"] is None
-    assert "把 2 個客戶端現在的狀態記成通過" in env.logs[-1]
+    assert rows[1]["accepted"]["snapshot"] == taken.isoformat()
+    assert "把 2 個客戶端的基準改成最新的快照（1 個不在那張快照裡，沒改）" in env.logs[-1]
+    # 沒有這一張快照
+    missing = await env.put(AMY, "baseline", {"client_ids": [1], "at": "2020-01-01T00:00:00"})
+    assert missing.status_code == 400
 
-    # 復原由 root 來按也可以；連略過一起取消
+    # 改回系統抓的由 root 來按也可以；略過是另一回事，不會跟著取消
     await env.put(AMY, "2/ignore", {"ignored": True})
-    undo = await env.put(ROOT, "accept", {"client_ids": [2], "accepted": False})
-    assert undo.json() == {"changed": 2}
+    undo = await env.put(ROOT, "baseline", {"client_ids": [2], "auto": True})
+    assert undo.json() == {"changed": 1, "skipped": 0}
     row = next(r for r in await env.rows(AMY) if r["client_id"] == 2)
-    assert (row["status"], row["accepted"], row["ignored"]) == ("pending", None, False)
-    assert "復原客戶端：取消 1 個人工通過、1 個略過" in env.logs[-1]
+    assert (row["status"], row["accepted"], row["ignored"]) == ("pending", None, True)
+    assert "1 個客戶端的基準改回系統自己抓的" in env.logs[-1]
+    await env.put(ROOT, "2/ignore", {"ignored": False})
+    row = next(r for r in await env.rows(AMY) if r["client_id"] == 2)
+    assert (row["ignored"], row["ignored_by"]) == (False, None)
     # 內容不對的不收
-    assert (await env.put(AMY, "accept", {"client_ids": [], "accepted": True})).status_code == 422
+    assert (await env.put(AMY, "baseline", {"client_ids": []})).status_code == 422
 
 
 async def test_pressing_watch_many_times_at_once_counts_once(env: Env) -> None:

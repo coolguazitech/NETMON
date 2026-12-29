@@ -1,7 +1,7 @@
 <!-- 客戶端快照：每次撈取是一欄，最需要注意的客戶端排最前。
      比的是「第一次 Ping 通那時」和「現在」。Ping 得到：指標一樣是通過、不一樣是待確認；
      Ping 不到：以前通過是不通過、從來沒通是待確認。位置只標示，不參與判定。
-     排序：有人關注 > 有備註 > 其他；略過的排最後，照常監控。 -->
+     排序：略過的永遠排最後（照常監控）；其餘有人關注 > 有備註 > 其他。 -->
 <template>
   <div class="px-3 py-3 page" :class="{ 'with-drawer': openRow }">
     <div class="flex flex-wrap items-center gap-3 mb-3">
@@ -12,7 +12,8 @@
         <input
           v-model="search"
           class="search"
-          placeholder="搜尋 MAC / IP"
+          placeholder="搜尋任何欄位，空白隔開可以多個字"
+          title="每一欄都搜得到：MAC、IP、說明、交換器、介面、狀態、Ping、不一樣的指標。空白隔開的每個字都要有，例如「agg vlan」"
           data-test="search"
           @input="onSearch"
         >
@@ -44,6 +45,18 @@
         :data-test="`filter-${f.key || 'all'}`"
         @click="setFilter(f.key)"
       >{{ f.label }} <b>{{ f.count }}</b></button>
+      <!-- 另外可以勾的條件：有這種客戶端才出現，可以和上面的狀態、搜尋一起用 -->
+      <span v-if="conditionChips.length" class="text-slate-600">|</span>
+      <button
+        v-for="c in conditionChips"
+        :key="c.name"
+        class="filter-chip small"
+        :class="{ on: cols[c.key] === c.value }"
+        :title="c.title"
+        :data-test="`cond-${c.key}-${c.value}`"
+        @click="toggleCondition(c)"
+      >{{ c.label }} <b>{{ c.count }}</b></button>
+      <button v-if="filtering" class="btn-mini" title="清掉勾選的條件" data-test="clear-filters" @click="clearFilters">清除條件</button>
       <button class="btn-mini ml-auto" data-test="legend-toggle" @click="showLegend = !showLegend">
         {{ showLegend ? '收起圖例 ▴' : '圖例 ▾' }}
       </button>
@@ -67,15 +80,28 @@
     <div v-if="error" class="banner error" data-test="error">{{ error }}</div>
     <div v-if="picked.size" class="picked-bar" data-test="picked-bar">
       <span>已選 {{ picked.size }} 個</span>
-      <button class="btn-quiet" :disabled="skipping" title="接受現在這個樣子：算通過。之後再變要再確認一次" data-test="accept-picked" @click="setPickedAccepted(true)">通過</button>
-      <button class="btn-quiet" :disabled="skipping" title="只是排到最後面：照常監控、照常驗收" data-test="skip-picked" @click="setPickedIgnored(true)">略過</button>
-      <button class="btn-quiet" :disabled="skipping" title="取消人工通過和略過，回到系統自己的判定" data-test="restore-picked" @click="setPickedAccepted(false)">復原</button>
-      <span class="text-slate-500">|</span>
-      <button class="btn-quiet hover:!text-red-300" :disabled="skipping" title="從清單移除，紀錄和備註一起刪掉。還接在設備上的，下一輪會被重新發現" data-test="remove-picked" @click="removePicked">移除</button>
+      <!-- 基準快照：選一張，之後拿它和現在比。選最新的那張 = 現在這個樣子是對的 -->
+      <select
+        class="pager-field" :disabled="skipping" aria-label="所選的客戶端改用哪一張快照當基準"
+        title="所選的客戶端改用哪一張快照當基準：之後拿它和現在比。選最新的那張就是「現在這個樣子是對的」"
+        data-test="baseline-picked" @change="setPickedBaseline($event)"
+      >
+        <option value="">設為基準…</option>
+        <option value="latest">最新的快照</option>
+        <option v-for="t in olderTimes" :key="t" :value="t">{{ dayOf(t) }} {{ shortTime(t) }} 的快照</option>
+        <option v-if="pickedHas('accepted')" value="auto">改回系統抓的基準</option>
+      </select>
+      <button class="btn-quiet" :disabled="skipping" title="先不管它：排到最後面，照常監控、不計入通過率。你略過的系統不會自己取消" data-test="skip-picked" @click="setPickedIgnored(true)">略過</button>
+      <button v-if="pickedHas('ignored')" class="btn-quiet" :disabled="skipping" title="重新算進通過率，照狀態排序。系統自動略過的取消後不會再被自動略過" data-test="unskip-picked" @click="setPickedIgnored(false)">取消略過</button>
+      <!-- 這一頁都勾了、後面還有：一次選到全部符合條件的，幾千個不用一頁一頁勾 -->
+      <button
+        v-if="pageAllPicked && total > items.length && picked.size < total"
+        class="btn-mini" :disabled="skipping" data-test="pick-everything" @click="pickEverything"
+      >選取符合條件的全部 {{ total }} 個</button>
       <button class="btn-quiet ml-auto" data-test="clear-picked" @click="picked = new Set()">取消選取</button>
     </div>
     <div v-if="!maintenanceId" class="banner">請先選擇專案。</div>
-    <div v-else-if="loaded && !total && !search && !filter" class="banner" data-test="empty">
+    <div v-else-if="loaded && !total && !search && !filter && !filtering" class="banner" data-test="empty">
       還沒有客戶端。加入設備並撈取後，MAC 表裡看到的客戶端會自動出現在這裡。
     </div>
 
@@ -93,15 +119,12 @@
               />
             </th>
             <th class="w-28">狀態</th>
-            <th>MAC / IP</th>
+            <th>MAC</th>
+            <th>IP</th>
+            <th class="hide-open">交換器</th>
+            <th class="hide-open">介面</th>
+            <th class="hide-open w-20">Ping</th>
             <th title="只列出和第一次不一樣的指標；空白就是都一樣">不一樣的指標</th>
-            <th class="hide-open">位置</th>
-            <th class="hide-open">
-              Ping
-              <span v-if="times.length > 1" class="font-normal text-slate-500">
-                第一次有結果 → 現在
-              </span>
-            </th>
             <th class="w-12 text-center hide-open" title="幾個人在關注（越多人關注、備註越多的排越前面）" aria-label="關注">
               <svg class="inline" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.500 8S4 3.500 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8Z"/><circle cx="8" cy="8" r="2"/></svg>
             </th>
@@ -129,17 +152,41 @@
               </td>
               <td>
                 <span class="tag status" :class="row.status" :title="statusTitle(row)" :data-test="`status-${row.mac_address}`">{{ STATUS[row.status] }}<small v-if="statusNote(row)">{{ statusNote(row) }}</small></span>
-                <span v-if="row.ignored" class="tag ml-1.5" title="已略過：只是排到後面，照常監控、照常驗收" :data-test="`skipped-${row.mac_address}`">略過</span>
+                <span v-if="row.ignored" class="tag ml-1.5" :title="row.ignored_by === 'system' ? autoSkipped(row) : '已略過：排到最後面，照常監控、不計入通過率。你略過的系統不會自己取消'" :data-test="`skipped-${row.mac_address}`">{{ row.ignored_by === 'system' ? (row.ignored_reason === 'no_ip' ? '自動略過：沒有 IP' : row.ignored_reason === 'port_channel' ? '自動略過：Port-Channel' : '自動略過') : '略過' }}</span>
               </td>
               <td>
                 <span class="font-mono text-slate-100">{{ row.mac_address }}</span>
-                <span class="ml-2 text-xs" :class="row.ip_address ? 'text-slate-400' : 'text-slate-500'">
-                  <span
-                    :class="row.ip_taken_by ? 'flag warn' : ''"
-                    :title="ipTitle(row)"
-                    :data-test="`ip-${row.mac_address}`"
-                  >{{ row.ip_address || '沒有 IP' }}</span>
-                  <span v-if="row.description" class="text-slate-500"> · {{ row.description }}</span>
+                <span v-if="row.description" class="ml-2 text-xs text-slate-500">{{ row.description }}</span>
+              </td>
+              <td class="font-mono text-xs" :class="row.ip_address ? 'text-slate-300' : 'text-slate-500'">
+                <span
+                  :class="row.ip_taken_by ? 'flag warn' : ''"
+                  :title="ipTitle(row)"
+                  :data-test="`ip-${row.mac_address}`"
+                >{{ row.ip_address || '沒有 IP' }}</span>
+              </td>
+              <!-- 交換器名稱寫全名，不省略 -->
+              <td class="text-xs text-slate-300 hide-open" :data-test="`place-${row.mac_address}`">
+                <span
+                  v-if="row.switch_hostname"
+                  :class="{ 'spot warn': row.suspect }"
+                  :title="row.suspect
+                    ? `只在 Port-Channel 上看到它，位置可疑：${row.switch_hostname} ${row.interface_name || ''}。確認它就是接在這裡的話按「通過」，之後以那時的樣子為基準`
+                    : ''"
+                  :data-test="`where-${row.mac_address}`"
+                >{{ row.switch_hostname }}</span>
+                <template v-else>—</template>
+              </td>
+              <td class="font-mono text-xs text-slate-300 hide-open" :data-test="`port-${row.mac_address}`">
+                <span :class="{ 'spot warn': row.suspect }">{{ row.interface_name || '—' }}</span>
+                <span v-if="row.uncertain" class="flag unsure ml-1 font-sans" title="同時出現在不只一個介面，位置不確定（速率、雙工、ACL 無法核對）" :data-test="`uncertain-${row.mac_address}`">?</span>
+                <span v-if="row.moved" class="flag quiet ml-1 font-sans" title="換了交換器或介面（不影響驗收）" :data-test="`moved-${row.mac_address}`">⇄</span>
+              </td>
+              <td class="hide-open">
+                <!-- 最近幾次快照的燈號（舊 → 新），一眼看得出變化；最後寫現在的結果 -->
+                <span class="ping-words inline-flex items-center gap-1 text-xs whitespace-nowrap" :title="pingTitle(row)" :data-test="`ping-${row.mac_address}`">
+                  <i v-for="(p, i) in recentPings(row)" :key="i" class="dot ping-light" :class="p" />
+                  <span class="ml-0.5" :class="PING_TONE[nowPing(row)]">{{ PING_WORD[nowPing(row)] }}</span>
                 </span>
               </td>
               <td class="whitespace-nowrap" :data-test="`attention-${row.mac_address}`">
@@ -152,49 +199,13 @@
                   :data-test="`ind-${row.mac_address}-${k.label}`"
                 >{{ k.short }}</span>
               </td>
-              <td class="text-xs text-slate-500 whitespace-nowrap hide-open" :data-test="`place-${row.mac_address}`">
-                <template v-if="row.switch_hostname">
-                  <span
-                    :class="{ 'spot warn': row.suspect }"
-                    :title="row.suspect
-                      ? `只在 Port-Channel 上看到它，位置可疑：${row.switch_hostname} ${row.interface_name || ''}。確認它就是接在這裡的話按「通過」，之後以那時的樣子為基準`
-                      : `${row.switch_hostname} ${row.interface_name || ''}`"
-                    :data-test="`where-${row.mac_address}`"
-                  >{{ midEllipsis(row.switch_hostname, 24) }} {{ row.interface_name }}</span>
-                </template>
-                <template v-else>—</template>
-                <span v-if="row.uncertain" class="flag unsure ml-1" title="同時出現在不只一個介面，位置不確定（速率、雙工、ACL 無法核對）" :data-test="`uncertain-${row.mac_address}`">?</span>
-                <span v-if="row.moved" class="flag quiet ml-1" title="換了交換器或介面（不影響驗收）" :data-test="`moved-${row.mac_address}`">⇄</span>
-              </td>
-              <td class="hide-open">
-                <div class="flex items-center gap-2">
-                <!-- 超過兩次快照時，中間每一次的結果 -->
-                <div v-if="row.pings.length > 2" class="strip">
-                  <i
-                    v-for="(p, i) in row.pings"
-                    :key="i"
-                    class="dot ping-light"
-                    :class="p"
-                    :title="`${fullTime(times[i])}　${PING[p]}`"
-                  />
-                </div>
-                <div class="ping-words text-xs whitespace-nowrap" :data-test="`ping-${row.mac_address}`">
-                  <template v-if="row.pings.length > 1">
-                    <span :class="PING_TONE[firstPing(row)]">{{ PING_WORD[firstPing(row)] }}</span>
-                    <span class="text-slate-500"> → </span>
-                  </template>
-                  <!-- 「現在」用目前的 Ping 結果：最後一次快照之後還會持續 Ping -->
-                  <span :class="PING_TONE[nowPing(row)]">{{ PING_WORD[nowPing(row)] }}</span>
-                </div>
-                </div>
-              </td>
               <td class="heat hide-open" :class="{ mine: row.watching }" :title="row.watching ? '你在關注' : ''" :data-test="`heat-${row.mac_address}`">{{ row.watchers || '' }}</td>
               <td class="heat hide-open" :data-test="`notes-${row.mac_address}`">{{ row.note_count || '' }}</td>
             </tr>
 
           </template>
           <tr v-if="!items.length" class="flat">
-            <td :colspan="canWrite ? 8 : 7" class="text-center text-slate-500 py-6">沒有符合條件的客戶端</td>
+            <td :colspan="canWrite ? 10 : 9" class="text-center text-slate-500 py-6">沒有符合條件的客戶端</td>
           </tr>
         </tbody>
       </table>
@@ -222,30 +233,21 @@
           <div :class="{ bad: nowPing(openRow) === 'fail' }"><dt>Ping</dt><dd>{{ PING_WORD[nowPing(openRow)] || '—' }}</dd></div>
           <div>
             <dt>交換器</dt>
-            <dd><DeviceName v-if="openRow.switch_hostname" :name="openRow.switch_hostname" :max="30" link /><template v-else>—</template></dd>
+            <dd><DeviceName v-if="openRow.switch_hostname" :name="openRow.switch_hostname" :max="200" link /><template v-else>—</template></dd>
           </div>
           <div><dt>介面</dt><dd class="mono">{{ openRow.interface_name || '—' }}</dd></div>
           <div><dt>快照</dt><dd>{{ detail?.columns?.length ?? '—' }} 次</dd></div>
         </dl>
-        <!-- 這個客戶端能做的事放同一排：通過／略過／復原（負責人）和關注（每個人） -->
+        <!-- 這個客戶端能做的事放同一排：略過（負責人）、關注和即時 Ping（每個人） -->
         <div v-if="detail?.case_id" class="drawer-actions">
-          <template v-if="canWrite">
+          <!-- 略過是開關，和關注一樣常駐：按一下略過，再按一下取消 -->
           <button
-            v-if="detail.status !== 'ok'" class="act-btn" :disabled="skipping"
-            title="接受現在這個樣子：算通過。之後再變要再確認一次"
-            :data-test="`accept-${openRow.mac_address}`" @click.stop="setAccepted([openRow], true)"
-          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.500l3.200 3.200L13 4.800" /></svg>通過</button>
-          <button
-            v-if="!detail.ignored" class="act-btn" :disabled="skipping"
-            title="只是排到最後面：照常監控、照常驗收"
-            :data-test="`skip-${openRow.mac_address}`" @click.stop="setIgnored(openRow, true)"
-          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.500l5.500 4.500L3 12.500ZM12.500 3.500v9" /></svg>略過</button>
-          <button
-            v-if="detail.ignored || detail.accepted" class="act-btn" :disabled="skipping"
-            title="取消人工通過和略過，回到系統自己的判定"
-            :data-test="`restore-${openRow.mac_address}`" @click.stop="setAccepted([openRow], false)"
-          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.500h6.500a3.500 3.500 0 0 1 0 7H6M3 6.500l3-3M3 6.500l3 3" /></svg>復原</button>
-          </template>
+            v-if="canWrite"
+            class="watch-btn" :class="{ on: detail.ignored }" :disabled="skipping"
+            :aria-pressed="detail.ignored"
+            :title="detail.ignored ? '已略過：排到最後面、不計入通過率。點一下取消略過' : '略過：排到最後面，照常監控、不計入通過率。你略過的系統不會自己取消'"
+            :data-test="`skip-toggle-${openRow.mac_address}`" @click.stop="setIgnored(openRow, !detail.ignored)"
+          ><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.500l5.500 4.500L3 12.500ZM12.500 3.500v9" /></svg>{{ detail.ignored ? '取消略過' : '略過' }}</button>
           <button
             class="watch-btn" :class="{ on: detail.watching }" :disabled="following" data-test="watch"
             :title="detail.watching ? '你正在關注這個客戶端，點一下取消' : '關注：表示這個由你來看，其他人看得到'"
@@ -255,18 +257,32 @@
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8Z" /><circle cx="8" cy="8" r="2" :fill="detail.watching ? 'currentColor' : 'none'" /></svg>
             {{ detail.watching ? '關注中' : '關注' }}
           </button>
+          <LivePing v-if="openRow.ip_address" :url="`/clients/${encodeURIComponent(maintenanceId)}/${openRow.client_id}/ping`" />
 
         </div>
       <div v-if="!detail" class="text-sm text-slate-500 py-3">載入中…</div>
       <div v-else data-test="detail" :class="{ 'opacity-50': loadingDetail }">
         <div v-if="detail.ignored" class="note-line quiet" data-test="ignored-note">
-          已略過：只是排到最後面，照常監控、照常驗收。
+          {{ detail.ignored_by === 'system' ? autoSkipped(openRow) : '已略過：排到最後面，照常監控、不計入通過率。你略過的系統不會自己取消，要按「取消略過」。' }}
         </div>
-        <div v-if="detail.accepted" class="note-line quiet" data-test="accepted-note">
-          {{ detail.accepted.by || '負責人' }} 按了通過{{ detail.accepted.at ? `（${fullTime(detail.accepted.at)}）` : '' }}：以當時的樣子為準，之後再變要再確認一次。
+        <!-- 基準快照：拿哪一張和現在比。負責人可以換一張 -->
+        <div class="note-line quiet flex flex-wrap items-center gap-2" data-test="baseline-note">
+          <span>基準快照</span>
+          <span class="text-slate-200" data-test="baseline-time">{{ baselineTime ? `${dayOf(baselineTime)} ${shortTime(baselineTime)}` : '還沒有' }}</span>
+          <span v-if="detail.accepted?.snapshot" class="text-slate-500" data-test="accepted-note">{{ detail.accepted.by || '負責人' }} 選的</span>
+          <span v-else-if="baselineTime" class="text-slate-500">系統抓的</span>
+          <span v-if="canWrite && detail.columns?.length" class="text-slate-500">· 要換就在下面「每一次快照」裡挑一張</span>
+          <button
+            v-if="canWrite && detail.accepted?.snapshot" class="btn-mini" :disabled="skipping"
+            title="不用自己選的這張，改回系統抓的那一張（第一張有 Ping 結果的快照）"
+            data-test="baseline-auto" @click="setBaseline([openRow], 'auto')"
+          >改回系統抓的</button>
         </div>
         <div v-if="openRow.status !== 'ok'" class="note-line" :class="openRow.status === 'fail' ? 'bad' : 'warn'" data-test="status-note">
           {{ statusTitle(openRow) }}。
+        </div>
+        <div v-if="detail.blank?.length" class="note-line quiet" data-test="blank-note">
+          {{ detail.blank.join('、') }}從基準到現在都沒有值。和基準一樣所以不影響結果；如果它應該要有，可能是一直沒撈到。
         </div>
         <div v-if="detail.missing" class="note-line quiet">
           連續兩次撈取都沒有任何設備看到這個 MAC（以前看得到）。位置不影響驗收。
@@ -278,16 +294,16 @@
           最新一次只在往上層的介面看得到它（{{ lastCandidates.join('、') }}）：它接的設備不在這批設備裡。
         </div>
         <div v-else-if="detail.suspect" class="note-line warn" data-test="suspect-note">
-          最新一次只在 Port-Channel 上看到它，位置可疑；這種快照不會被當成基準。它真的接在這裡的話按「通過」，之後以那時的樣子為基準。
+          最新一次只在 Port-Channel 上看到它，位置可疑；這種快照不會被當成基準。它真的接在這裡的話，把這張快照選成基準。
         </div>
         <div v-else-if="detail.uncertain" class="note-line quiet">
           最新一次同時出現在不只一個介面，系統不猜：{{ lastCandidates.join('、') }}
         </div>
         <div v-if="detail.ip_taken_by" class="note-line warn" data-test="ip-taken-note">
-          這個 IP 現在是 {{ detail.ip_taken_by }} 在用，可能是換了網卡。確認是同一台機器的話，可以對這一筆按「通過」。
+          這個 IP 現在是 {{ detail.ip_taken_by }} 在用，可能是換了網卡。確認是同一台機器的話，把現在這張快照選成基準。
         </div>
         <div v-if="detail.ip_changed" class="note-line quiet" data-test="ip-changed-note">
-          IP 和第一次不一樣（依閘道的 ARP 表更新，不影響驗收）。
+          IP 和第一次不一樣（依 Router 的 ARP 表更新，不影響驗收）。
         </div>
         <div v-if="detail.flapped?.length" class="note-line quiet" data-test="flapped-note">
           {{ detail.flapped.join('、') }}中途變過，現在已經和第一次一樣（通過）。
@@ -297,12 +313,12 @@
         </div>
 
         <template v-else>
-        <!-- 先回答「跟維修前比，現在哪裡不一樣」：一列一個指標，不一樣的那一列標起來 -->
+        <!-- 先回答「跟基準快照比，現在哪裡不一樣」：一列一個指標，不一樣的那一列標起來 -->
         <table class="compare" data-test="compare">
           <thead>
             <tr>
               <th></th>
-              <th>{{ detail.new ? '第一次看到' : '維修前' }}<span class="sub">{{ fullTime(detail.columns[0].time) }}</span></th>
+              <th>基準快照<span class="sub">{{ baselineTime ? fullTime(baselineTime) : '還沒有' }}</span></th>
               <th class="now">現在<span class="sub">{{ fullTime(detail.columns[detail.columns.length - 1].time) }}</span></th>
               <th></th>
             </tr>
@@ -323,7 +339,10 @@
         <p v-if="!events.length" class="text-xs text-slate-500" data-test="no-events">從第一次快照到現在沒有變化。</p>
         <ol v-else class="events" data-test="events">
           <li v-for="(e, i) in events" :key="i" :class="e.tone">
-            <span class="when">{{ fullTime(e.time) }}</span>
+            <a
+              class="when" href="#" title="跳到這一次快照" :data-test="`event-jump-${i}`"
+              @click.prevent="jumpToSnap(e.time)"
+            >{{ fullTime(e.time) }}</a>
             <span class="tag what" :class="{ bad: e.tone === 'bad', ok: e.tone === 'good' }">{{ e.label }}</span>
             <span class="from">{{ e.from }}</span>
             <span class="arrow">→</span>
@@ -342,10 +361,17 @@
                 <th
                   v-for="(col, i) in detail.columns"
                   :key="col.time"
-                  :class="{ latest: i === detail.columns.length - 1 }"
+                  :class="{ latest: i === detail.columns.length - 1, base: col.baseline, jumped: jumped === col.time }"
+                  :data-test="`snap-col-${i}`"
                 >
                   <div>{{ shortTime(col.time) }}</div>
                   <div class="sub">{{ dayOf(col.time) }}{{ i === detail.columns.length - 1 ? ' 最新' : '' }}</div>
+                  <div v-if="col.baseline" class="base-tag" title="基準快照：拿這一張和現在比" :data-test="`baseline-col-${i}`">基準</div>
+                  <button
+                    v-else-if="canWrite" class="pick-base" :disabled="skipping"
+                    title="拿這一張當基準：之後都和它比。這一張就是對的樣子的話選它；之後可以再換"
+                    :data-test="`set-baseline-${i}`" @click="setBaseline([openRow], col.time)"
+                  >設為基準</button>
                   <div
                     v-if="col.not_collected.length"
                     class="miss"
@@ -361,7 +387,7 @@
                   v-for="col in detail.columns"
                   :key="col.time"
                   class="cell"
-                  :class="`ping-${col.ping}`"
+                  :class="[`ping-${col.ping}`, { jumped: jumped === col.time }]"
                 >{{ PING_TEXT[col.ping] }}</td>
               </tr>
               <tr
@@ -378,7 +404,7 @@
                   v-for="(c, i) in r.cells"
                   :key="i"
                   class="cell"
-                  :class="[c.state, valueTone(c.value) ? `val-${valueTone(c.value)}` : '']"
+                  :class="[c.state, valueTone(c.value) ? `val-${valueTone(c.value)}` : '', { jumped: jumped === detail.columns[i].time }]"
                   :title="LOCATION.includes(r.attribute) && c.state === 'changed' ? '換了位置（不影響驗收）' : cellTitle(c, detail.columns[i], r.attribute)"
                 >{{ cellText(c, detail.columns[i], r.attribute) }}</td>
               </tr>
@@ -394,7 +420,8 @@
             <span class="who" :title="`${notes.length} 則備註`" aria-label="備註" data-test="notes-count"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.500 3.500h11v7.500H7l-3 2.500v-2.500H2.500Z"/></svg>{{ notes.length }}</span>
             <span v-if="detail.watchers?.length" class="who" :title="`${detail.watchers.length} 人關注`" data-test="watchers-count"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M1.5 8S4 3.5 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8Z" /><circle cx="8" cy="8" r="2" /></svg>{{ detail.watchers.length }}</span>
           </div>
-          <ul v-if="detail.watchers?.length" class="watchers" data-test="watchers">
+          <ul v-if="detail.watchers?.length" class="watchers items-center" data-test="watchers">
+            <span class="text-xs text-slate-400 mr-1">關注的人</span>
             <li v-for="name in detail.watchers" :key="name">{{ name }}</li>
           </ul>
           <div v-for="n in notes" :key="n.id" class="note" data-test="note">
@@ -470,13 +497,13 @@
 <script setup>
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { midEllipsis } from '@/utils/names'
 import api from '@/utils/api'
 import AiBadge from '@/components/AiBadge.vue'
 import OraText from '@/components/OraText.vue'
 import OraPicker from '@/components/OraPicker.vue'
 import { splitOra } from '@/utils/oraEmoji'
 import DeviceName from '@/components/DeviceName.vue'
+import LivePing from '@/components/LivePing.vue'
 import MockPhase from '@/components/MockPhase.vue'
 import { formatTime, parseUtc, valueTone } from '@/utils/inventory'
 import { canWrite } from '@/utils/auth'
@@ -485,18 +512,34 @@ const maintenanceId = inject('maintenanceId', ref(''))
 
 // 人工通過的後面寫「人工」
 const STATUS = { fail: '不通過', pending: '待確認', ok: '通過' }
-const statusNote = (row) => (row.accepted && row.status === 'ok' ? '人工' : '')
+// 負責人自己選過基準快照的：狀態旁邊標一下
+const statusNote = (row) => (row.accepted?.snapshot ? '自選基準' : row.accepted && row.status === 'ok' ? '人工' : '')
+// 為什麼是這個狀態：都是「和基準快照比」
 const statusTitle = (row) => {
+  const base = row.base_ping
   if (row.status === 'ok') {
-    return row.accepted ? `${row.accepted.by || '負責人'} 按了通過；之後再變要再確認一次` : ''
+    if (base === 'fail' && row.ping === 'fail') return '基準時就 Ping 不到，現在也一樣：和基準一樣，通過'
+    return row.accepted?.snapshot ? `${row.accepted.by || '負責人'} 選了基準快照；和它一樣，通過` : ''
   }
-  if (row.status === 'fail') return '以前 Ping 得到，現在 Ping 不到'
-  if (row.ping !== 'ok') return row.ip_address ? '從來沒有 Ping 通過' : '沒有 IP，沒辦法 Ping'
   const why = []
   if (row.changed?.length) why.push(`和基準不一樣：${row.changed.join('、')}`)
-  if (row.lost?.length) why.push(`以前有、現在沒有值：${row.lost.join('、')}`)
-  if (row.not_collected?.length) why.push(`這次沒撈到：${row.not_collected.join('、')}`)
-  return `Ping 得到，但${why.join('；') || '指標和基準不一樣'}`
+  if (row.lost?.length) why.push(`基準有、現在沒有值：${row.lost.join('、')}`)
+  if (row.status === 'fail') {
+    if (base !== 'fail' && row.ping !== 'ok') why.unshift('基準時 Ping 得到，現在 Ping 不到')
+    return `${why.join('；') || '和基準不一樣'}。現在這樣才是對的話，把基準換成最新的快照`
+  }
+  // 待確認：沒辦法比
+  if (!row.ip_address) return '沒有 IP，沒辦法 Ping'
+  if (base === 'fail' && row.ping === 'ok') return '基準時 Ping 不到，現在通了：把基準換成一張正常的快照'
+  if (base !== 'ok' && row.ping !== 'ok') return '從來沒有 Ping 通過'
+  if (row.suspect) return '只在 Port-Channel 上看得到，位置可疑'
+  if (row.not_collected?.length || row.gained?.length) {
+    const said = []
+    if (row.not_collected?.length) said.push(`這次撈取失敗：${row.not_collected.join('、')}，沒得比`)
+    if (row.gained?.length) said.push(`基準沒有、現在有了：${row.gained.join('、')}。在下面挑一張有這些值的快照當基準`)
+    return said.join('；')
+  }
+  return why.join('；') || '沒辦法和基準比'
 }
 const ipTitle = (row) => {
   if (row.ip_taken_by) return `這個 IP 現在是 ${row.ip_taken_by} 在用（可能換了網卡）`
@@ -507,16 +550,23 @@ const ipTitle = (row) => {
 const INDICATORS = [['連線狀態', '連線'], ['速率', '速率'], ['雙工', '雙工'], ['VLAN', 'VLAN'], ['ACL', 'ACL']]
 const IND_TITLE = {
   lost: '以前有、最新一次沒有', changed: '和第一次不一樣',
-  pending: '這次沒撈到', flapped: '中途變過，現在已經和第一次一樣（通過）', ok: '和第一次一樣',
+  pending: '基準沒有、現在有了（要重選基準）', unread: '這次撈取失敗，沒得比',
+  blank: '基準和現在都沒有值：不影響結果，但可能是一直沒撈到', flapped: '中途變過，現在已經和第一次一樣（通過）', ok: '和第一次一樣',
   na: '這次看不到它接在哪裡，無法核對',
 }
 function indicators(row) {
   // 整個不見、或位置不確定時，這些指標沒有東西可以比：不能畫成「和第一次一樣」
   const blind = row.missing || row.unseen || row.outside || row.uncertain
+  // 每一個指標都是基準和現在都沒有值：合成一格，不要排一整排
+  if (INDICATORS.every(([label]) => row.blank?.includes(label))) {
+    return [{ label: '全部指標', short: '全部指標', state: 'blank', title: `全部指標：${IND_TITLE.blank}` }]
+  }
   return INDICATORS.map(([label, short]) => {
     const state = row.lost?.includes(label) ? 'lost'
       : row.changed?.includes(label) ? 'changed'
-        : row.not_collected?.includes(label) ? 'pending'
+        : row.not_collected?.includes(label) ? 'unread'
+          : row.gained?.includes(label) ? 'pending'
+          : row.blank?.includes(label) ? 'blank'
           : blind ? 'na'
             : row.flapped?.includes(label) ? 'flapped' : 'ok'
     // 不一樣的寫出「原本 → 現在」
@@ -533,7 +583,18 @@ const PING_TONE = { ok: 'text-emerald-300', fail: 'text-red-300', none: 'text-sl
 const firstPing = (row) => (row.status === 'fail' ? 'ok'
   : row.pings.find((p) => p === 'ok' || p === 'fail') || row.pings[0])
 const nowPing = (row) => row.ping || row.pings[row.pings.length - 1] || 'none'
+// 清單上畫最近幾次快照的燈號，最後一顆是現在
+const PING_LIGHTS = 5
+const recentPings = (row) => {
+  const lights = row.pings.slice(-PING_LIGHTS)
+  if (!lights.length) return [nowPing(row)]
+  lights[lights.length - 1] = nowPing(row)
+  return lights
+}
 const PING_TEXT = { ok: '通', fail: '不通', none: '┄', absent: '' }
+// 滑鼠移上去才看得到的補充：第一次有結果時是什麼
+const pingTitle = (row) => (row.pings.length > 1
+  ? `第一次有結果：${PING_WORD[firstPing(row)]} → 現在：${PING_WORD[nowPing(row)]}` : PING[nowPing(row)])
 const NOT_COLLECTED = { interface: '介面狀態', acl: 'ACL', mac: '部分設備的 MAC 表' }
 // 一頁顯示幾個：使用者選的記在這台電腦上
 const PAGE_SIZES = [20, 50, 100, 200]
@@ -552,6 +613,52 @@ const data = ref(null)
 const error = ref('')
 const search = ref('')
 const filter = ref('')
+// 另外勾的條件（狀態以外的）：{ 條件: 值 }，同一種條件一次一個值
+const blankCols = () => ({})
+const cols = ref(blankCols())
+const CONDITIONS = [
+  { key: 'has_ip', value: 'no', label: '沒有 IP', title: 'Router 的 ARP 表裡查不到，沒辦法 Ping' },
+  { key: 'place', value: 'outside', label: '不在這批設備底下', title: '只在往上層的介面看得到：它接的設備不在這批設備裡' },
+  { key: 'place', value: 'suspect', label: '位置可疑', title: '只在 Port-Channel 上看到它' },
+  { key: 'place', value: 'uncertain', label: '位置不確定', title: '同時出現在不只一個介面' },
+  { key: 'place', value: 'moved', label: '換了位置', title: '換了交換器或介面（不影響驗收）' },
+  { key: 'place', value: 'missing', label: '消失', title: '以前看得到，現在沒有任何設備看到它' },
+  { key: 'ping', value: 'fail', label: 'Ping 不通' },
+  { key: 'ping', value: 'none', label: '沒有 Ping 結果' },
+  { key: 'changed', value: 'any', label: '指標不一樣', title: '任何一個指標和第一次不一樣' },
+  { key: 'changed', value: 'link', label: '連線' },
+  { key: 'changed', value: 'speed', label: '速率' },
+  { key: 'changed', value: 'duplex', label: '雙工' },
+  { key: 'changed', value: 'vlan', label: 'VLAN' },
+  { key: 'changed', value: 'acl', label: 'ACL' },
+  { key: 'blank', value: 'any', label: '缺指標', title: '有指標從基準到現在都沒有值（例如一直沒有 ACL）。和基準一樣所以不影響結果，但可能是一直沒撈到，值得進去看一下' },
+  { key: 'talk', value: 'watched', label: '有人關注' },
+  { key: 'talk', value: 'noted', label: '有備註' },
+  { key: 'skipped_by', value: 'system', label: '自動略過', title: '系統自己略過的：沒有 IP 或不在這批設備底下，而且從來沒有 Ping 通過' },
+].map((c) => ({ ...c, name: `${c.key}:${c.value}` }))
+// 沒有這種客戶端的不佔位置；正在用的留著，才按得掉
+const conditionChips = computed(() => {
+  const facets = data.value?.facets || {}
+  return CONDITIONS
+    .map((c) => ({ ...c, count: facets[c.name] || 0 }))
+    .filter((c) => c.count || cols.value[c.key] === c.value)
+})
+function toggleCondition(c) {
+  const next = { ...cols.value }
+  if (next[c.key] === c.value) delete next[c.key]
+  else next[c.key] = c.value
+  cols.value = next
+  onColumnPick()
+}
+const filtering = computed(() => Object.values(cols.value).some((v) => String(v).trim()))
+// 清單、匯出、「選取全部符合的」都用同一組條件
+function conditions() {
+  const found = { search: search.value.trim(), status: filter.value }
+  for (const [key, value] of Object.entries(cols.value)) {
+    if (String(value).trim()) found[key] = String(value).trim()
+  }
+  return found
+}
 const page = ref(1)
 const openId = ref(null)
 const detail = ref(null)
@@ -592,9 +699,9 @@ const orderedRows = computed(() => {
   ]
 })
 
-// 「維修前」取第一次有值的那一格，「現在」取最新一次
+// 「基準快照」那一欄和最新一次比；基準那格沒值的，取它之後第一次有值的
 const MARK = { same: 'ok', bad: 'bad', moved: 'move', blank: 'none' }
-const MARK_TITLE = { same: '和維修前一樣', bad: '和維修前不一樣', moved: '換了位置（不影響驗收）', blank: '現在沒有資料，沒辦法比' }
+const MARK_TITLE = { same: '和基準快照一樣', bad: '和基準快照不一樣', moved: '換了位置（不影響驗收）', blank: '現在沒有資料，沒辦法比' }
 const PING_VAL_TONE = { ok: "good", fail: "bad" }
 const hasValue = (c) => c && c.value !== null && c.value !== undefined
 const PING_KNOWN = ['ok', 'fail']
@@ -602,17 +709,18 @@ const compareRows = computed(() => {
   const d = detail.value
   if (!d?.columns.length) return []
   const last = d.columns.length - 1
-  const firstPingCol = d.columns.find((c) => PING_KNOWN.includes(c.ping))
+  const base = Math.max(0, d.columns.findIndex((c) => c.baseline))
+  const firstPingCol = d.columns.slice(base).find((c) => PING_KNOWN.includes(c.ping))
   const pingNow = d.columns[last].ping
   const out = [{
     key: 'ping', label: 'Ping',
     before: firstPingCol ? PING_TEXT[firstPingCol.ping] : '┄',
     now: PING_TEXT[pingNow] || '┄',
-    tone: pingNow === 'fail' && firstPingCol?.ping === 'ok' ? 'bad' : '',
+    tone: PING_KNOWN.includes(pingNow) && firstPingCol && firstPingCol.ping !== pingNow ? 'bad' : '',
     beforeTone: PING_VAL_TONE[firstPingCol?.ping] || '', nowTone: PING_VAL_TONE[pingNow] || '',
   }]
   for (const r of orderedRows.value) {
-    const first = r.cells.find(hasValue)
+    const first = r.cells.slice(base).find(hasValue)
     const now = r.cells[last]
     const moved = LOCATION.includes(r.attribute)
     let tone = ''
@@ -660,7 +768,18 @@ const events = computed(() => {
   })
   return out.reverse()
 })
-const showSnaps = ref(false)
+const showSnaps = ref(true)
+// 從變化紀錄跳過去的那一次快照：表格捲到那一欄，整欄標起來
+const jumped = ref(null)
+function jumpToSnap(time) {
+  showSnaps.value = true
+  jumped.value = time
+  nextTick(() => {
+    const i = (detail.value?.columns || []).findIndex((c) => c.time === time)
+    const th = snapsWrap.value?.querySelector(`[data-test="snap-col-${i}"]`)
+    th?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'center' })
+  })
+}
 function toggleSnaps() {
   showSnaps.value = !showSnaps.value
   if (showSnaps.value) nextTick(() => { if (snapsWrap.value) snapsWrap.value.scrollLeft = snapsWrap.value.scrollWidth })
@@ -676,7 +795,7 @@ const counts = computed(() => data.value?.counts || {})
 const filters = computed(() => {
   const c = counts.value
   const list = [
-    { key: '', label: '全部', count: (c.fail || 0) + (c.pending || 0) + (c.ok || 0), tone: '' },
+    { key: '', label: '全部', count: (c.fail || 0) + (c.pending || 0) + (c.ok || 0) + (c.ignored || 0), tone: '' },
     { key: 'fail', label: '不通過', count: c.fail || 0, tone: c.fail ? 'bad' : '' },
     { key: 'pending', label: '待確認', count: c.pending || 0, tone: c.pending ? 'warn' : '' },
     { key: 'ok', label: '通過', count: c.ok || 0, tone: '' },
@@ -756,7 +875,7 @@ async function load() {
   const mine = ++request
   try {
     const { data: body } = await api.get(`/clients/${encodeURIComponent(maintenanceId.value)}`, {
-      params: { search: search.value.trim(), status: filter.value, page: page.value, limit: limit.value },
+      params: { ...conditions(), page: page.value, limit: limit.value },
     })
     if (mine !== request) return
     data.value = body
@@ -906,16 +1025,30 @@ function pickAll(on) {
   picked.value = next
 }
 watch(maintenanceId, () => { picked.value = new Set() })
+const pageAllPicked = computed(() => items.value.length > 0 && items.value.every((r) => picked.value.has(r.client_id)))
+/** 符合目前搜尋和篩選的全部選起來（不只這一頁）。 */
+async function pickEverything() {
+  skipping.value = true
+  try {
+    const { data: body } = await api.get(`/clients/${encodeURIComponent(maintenanceId.value)}/ids`, { params: conditions() })
+    picked.value = new Set(body.client_ids || [])
+    error.value = ''
+  } catch (e) {
+    error.value = errorText(e, '沒有選取成功')
+  } finally {
+    skipping.value = false
+  }
+}
 
 async function setPickedIgnored(ignored) {
   const ids = [...picked.value]
   if (ignored && !window.confirm(
-    `略過所選的 ${ids.length} 個客戶端？只是排到最後面，照常監控、照常驗收；按「復原」可以取消。`,
+    `略過所選的 ${ids.length} 個客戶端？排到最後面、照常監控、不計入通過率；系統不會自己取消，要再看到它請按「取消略過」。`,
   )) return
   skipping.value = true
   try {
     await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/ignore`, { client_ids: ids, ignored })
-    // 選取先留著，按錯了旁邊的「復原」馬上改得回來
+    // 選取先留著，按錯了旁邊的「取消略過」馬上改得回來
     error.value = ''
     await load()
     const open = items.value.find((r) => r.client_id === openId.value)
@@ -927,57 +1060,57 @@ async function setPickedIgnored(ignored) {
   }
 }
 
-async function removePicked() {
-  const ids = [...picked.value]
-  if (!window.confirm(
-    `從清單移除所選的 ${ids.length} 個客戶端？紀錄和備註會一起刪掉，不能復原。\n還接在設備上的，下一輪撈取會被重新發現；只是不想看到它請改用「略過」。`,
-  )) return
-  skipping.value = true
-  try {
-    await api.post(`/clients/${encodeURIComponent(maintenanceId.value)}/remove`, { client_ids: ids })
-    picked.value = new Set()
-    if (ids.includes(openId.value)) openId.value = null
-    error.value = ''
-    await load()
-  } catch (e) {
-    error.value = errorText(e, '沒有移除成功')
-  } finally {
-    skipping.value = false
-  }
-}
-
-/** 通過（接受現在的樣子）／復原（取消人工通過和略過）。整批只問一次。 */
-async function setAccepted(rows, accepted) {
+/** 換基準快照：which = 'latest'（最新的那張）/ 'auto'（改回系統抓的）/ 某一張的時間。整批只問一次。 */
+async function setBaseline(rows, which) {
   const ids = rows.map((r) => r.client_id)
-  if (!ids.length) return
-  if (accepted && !window.confirm(
-    `${ids.length} 個客戶端現在的樣子都算通過？之後再變要再確認一次；按「復原」可以取消。`,
+  if (!ids.length || !which) return
+  const body = { client_ids: ids }
+  if (which === 'auto') body.auto = true
+  else if (which !== 'latest') body.at = which
+  if (ids.length > 1 && !window.confirm(
+    which === 'auto'
+      ? `${ids.length} 個客戶端的基準改回系統抓的那一版？`
+      : `${ids.length} 個客戶端都改用${which === 'latest' ? '最新的快照' : `${dayOf(which)} ${shortTime(which)} 的快照`}當基準？之後拿它和現在比，可以再改。`,
   )) return
   skipping.value = true
   try {
-    await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/accept`, { client_ids: ids, accepted })
-    error.value = ''
+    const { data: result } = await api.put(`/clients/${encodeURIComponent(maintenanceId.value)}/baseline`, body)
     await load()
     const open = rows.find((r) => r.client_id === openId.value)
     if (open) await loadDetail(open)
+    error.value = result?.skipped ? `${result.skipped} 個不在那張快照裡，基準沒有改` : ''
   } catch (e) {
     error.value = errorText(e, '沒有改成功')
   } finally {
     skipping.value = false
   }
 }
+// 不在這一頁上的看不到狀態，當成有
+function pickedHas(field) {
+  const here = new Map(items.value.map((r) => [r.client_id, r]))
+  return [...picked.value].some((id) => !here.has(id) || here.get(id)[field])
+}
 // 選取可以跨頁：不在這一頁上的也要一起送
-const setPickedAccepted = (accepted) => setAccepted(
-  [...picked.value].map(
-    (client_id) => items.value.find((r) => r.client_id === client_id) || { client_id },
-  ),
-  accepted,
-)
+function setPickedBaseline(event) {
+  const which = event.target.value
+  event.target.value = ''  // 下拉選單當按鈕用：選完回到「設為基準…」
+  return setBaseline(
+    [...picked.value].map(
+      (client_id) => items.value.find((r) => r.client_id === client_id) || { client_id },
+    ),
+    which,
+  )
+}
+// 整批可以選的舊快照（新 → 舊；最新的那張另外有一項）
+const olderTimes = computed(() => [...times.value].reverse().slice(1))
+// 現在當基準的那一張：負責人選的，或系統抓的
+const baselineTime = computed(() => detail.value?.accepted?.snapshot
+  || (detail.value?.columns || []).find((c) => c.baseline)?.time || null)
 
-/** 略過：只影響排序，隨時可以復原。 */
+/** 略過：排到最後面、不計入通過率，隨時可以取消。 */
 async function setIgnored(row, ignored) {
   if (ignored && !window.confirm(
-    `略過 ${row.mac_address}？只是排到最後面，照常監控、照常驗收；按「復原」可以取消。`,
+    `略過 ${row.mac_address}？排到最後面、照常監控、不計入通過率；系統不會自己取消，要再看到它請按「取消略過」。`,
   )) return
   skipping.value = true
   try {
@@ -985,7 +1118,10 @@ async function setIgnored(row, ignored) {
       `/clients/${encodeURIComponent(maintenanceId.value)}/${row.client_id}/ignore`,
       { ignored },
     )
-    if (detail.value && openId.value === row.client_id) detail.value.ignored = ignored
+    if (detail.value && openId.value === row.client_id) {
+      detail.value.ignored = ignored
+      detail.value.ignored_by = ignored ? 'user' : null
+    }
     await load()
   } catch (e) {
     error.value = errorText(e, '沒有存成功')
@@ -993,6 +1129,12 @@ async function setIgnored(row, ignored) {
     skipping.value = false
   }
 }
+
+const AUTO_SKIPPED_WHY = {
+  no_ip: '沒有 IP（Router 的 ARP 表裡查不到）',
+  port_channel: '只在 Port-Channel 或往上層的介面看得到（它接的設備不在這批裡）',
+}
+const autoSkipped = (row) => `系統自動略過：${AUTO_SKIPPED_WHY[row?.ignored_reason] || '沒有 IP，或只在 Port-Channel / 往上層的介面看得到'}，而且從來沒有 Ping 通過。排到最後面、不計入通過率；原因不在了會自動取消略過。`
 
 // ── 認領關注 ─────────────────────────────────
 const following = ref(false)
@@ -1032,7 +1174,7 @@ async function exportCsv(history) {
   try {
     const { data: blob } = await api.get(
       `/clients/${encodeURIComponent(maintenanceId.value)}/export-csv`,
-      { params: { search: search.value.trim(), status: filter.value, history }, responseType: 'blob' },
+      { params: { ...conditions(), history }, responseType: 'blob' },
     )
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -1071,6 +1213,16 @@ function resize(value) {
   limit.value = PAGE_SIZES.includes(n) ? n : DEFAULT_PAGE_SIZE
   try { localStorage.setItem(PAGE_SIZE_KEY, String(limit.value)) } catch { /* 記不住就算了 */ }
   go(1)
+}
+
+function onColumnPick() {
+  page.value = 1
+  openId.value = null
+  load()
+}
+function clearFilters() {
+  cols.value = blankCols()
+  onColumnPick()
 }
 
 let searchTimer = null
@@ -1113,6 +1265,7 @@ watch(maintenanceId, () => {
   error.value = ''
   openId.value = null
   detail.value = null
+  jumped.value = null
   seenDetail.clear()
   page.value = 1
   load()
@@ -1130,6 +1283,8 @@ watch(maintenanceId, () => {
 .menu button { @apply block w-full px-3 py-2 text-left text-sm text-slate-200 hover:bg-slate-700; }
 .menu button span { @apply block text-[12px] text-slate-500; }
 .menu .hint { @apply px-3 py-1.5 text-[12px] text-slate-500 border-t border-slate-700; }
+
+/* 每一欄的篩選：比標題矮一點、淡一點，有填的才亮起來 */
 
 .banner { @apply rounded-lg border border-slate-700 bg-slate-800/60 px-4 py-6 text-sm text-slate-400 text-center; }
 .banner.error { @apply border-red-500/30 bg-red-500/10 text-red-200; }
@@ -1170,6 +1325,10 @@ tr.row.ok .ping-words { opacity: 0.55; }
 .ind.ok, .ind.na { display: none; }
 .ind.changed { @apply bg-red-500/25 text-red-100 border-red-400/50 font-semibold; }
 .ind.lost { @apply bg-red-500/25 text-red-100 border-red-400/50 font-semibold; }
+.ind.unread { @apply text-amber-300 border-dashed border-amber-500/50; }
+.ind.unread::after { content: ' 撈取失敗'; }
+.ind.blank { @apply text-slate-400 border-dashed border-slate-500; }
+.ind.blank::after { content: ' 無'; }
 .ind.pending { @apply text-amber-300 border-dashed border-amber-500/50; }
 .ind.na { @apply text-slate-500 border-dashed border-slate-700 line-through; }
 .ind.flapped { @apply text-slate-400 border-dotted border-slate-600; }
@@ -1226,7 +1385,9 @@ table.snaps td.cell.val-bad { @apply text-red-300 font-semibold; }
 .events li.bad { box-shadow: inset 3px 0 0 var(--bad); }
 .events li.good { box-shadow: inset 3px 0 0 var(--ok); }
 .events li.moved { box-shadow: inset 3px 0 0 #7a8aa3; }
-.events .when { @apply w-24 shrink-0 text-slate-400 tabular-nums; }
+.events .when { @apply w-24 shrink-0 text-cyan-300 tabular-nums underline decoration-dotted underline-offset-2 hover:text-cyan-100; }
+table.snaps .jumped { @apply bg-cyan-400/15; }
+table.snaps thead th.jumped { box-shadow: inset 0 2px 0 theme('colors.cyan.300'); }
 .events .what { @apply shrink-0; }
 .events .from { @apply text-slate-400 break-all; }
 .events .arrow { @apply text-slate-500; }
@@ -1239,6 +1400,9 @@ table.snaps { @apply text-xs border-collapse; }
 table.snaps th, table.snaps td { @apply px-2.5 py-1.5 border-b border-r border-slate-700 whitespace-nowrap; }
 table.snaps thead th { @apply bg-slate-800 text-slate-300 font-semibold text-center; }
 table.snaps thead th.latest { @apply text-cyan-200; }
+table.snaps thead th.base { @apply bg-amber-500/15; box-shadow: inset 0 2px 0 theme('colors.amber.400'); }
+table.snaps thead .base-tag { @apply text-[12px] font-semibold text-amber-300; }
+table.snaps thead .pick-base { @apply text-[12px] font-normal text-cyan-300 underline decoration-dotted hover:text-cyan-100 disabled:opacity-50; }
 table.snaps thead .sub { @apply text-[12px] font-normal text-slate-500; }
 table.snaps thead .miss { @apply text-[12px] font-normal text-slate-400 underline decoration-dotted cursor-help; }
 table.snaps .sticky-col { @apply sticky left-0 bg-slate-800 text-left text-slate-300 font-semibold z-10; }

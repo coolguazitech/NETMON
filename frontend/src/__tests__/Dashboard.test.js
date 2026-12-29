@@ -61,13 +61,34 @@ const details = {
 
 let server
 
+// 和伺服器一樣：先搜尋、再分頁籤、再切頁（測試資料照舊寫成 failures / passed 兩堆）
+const IN_TAB = {
+  pending: (i) => !i.ignored && i.state !== 'fail' && i.state !== 'pass',
+  fail: (i) => !i.ignored && i.state === 'fail',
+  passed: (i) => i.state === 'pass',
+  skipped: (i) => !!i.ignored,
+  all: () => true,
+}
+function paged(detail, params = {}) {
+  const term = (params.q || '').toLowerCase()
+  const units = [...(detail.failures || []), ...(detail.passed || [])]
+    .map((i) => ({ part: '', ...i, key: `${i.device_id}:${i.part || ''}` }))
+    .filter((i) => !term || [i.device, i.ip, i.part, i.reason].some((t) => (t || '').toLowerCase().includes(term)))
+  const tabs = Object.fromEntries(Object.entries(IN_TAB).map(([k, f]) => [k, units.filter(f).length]))
+  const tab = IN_TAB[params.tab] ? params.tab : tabs.fail ? 'fail' : tabs.pending ? 'pending' : 'passed'
+  const listed = units.filter(IN_TAB[tab])
+  const limit = params.limit || 50
+  const page = Math.min(params.page || 1, Math.max(1, Math.ceil(listed.length / limit)))
+  return structuredClone({ tab, tabs, total: listed.length, page, limit, items: listed.slice((page - 1) * limit, page * limit) })
+}
+
 function install() {
-  api.get.mockImplementation(async (url) => {
+  api.get.mockImplementation(async (url, config) => {
     if (url === '/dashboard/config/frontend') return { data: { polling_interval_seconds: 30 } }
     if (url.endsWith('/summary')) return { data: structuredClone(server.summary) }
     if (url.endsWith('/history')) return { data: { points: structuredClone(server.history || []), interval_seconds: 600 } }
     const match = url.match(/indicator\/(\w+)\/details$/)
-    if (match) return { data: structuredClone(server.details[match[1]] || { failures: [] }) }
+    if (match) return { data: paged(server.details[match[1]] || { failures: [] }, config?.params) }
     if (url === `/inventory/${MID}/uplinks`) return { data: { devices: [], unmarked_gateways: [], counts: {} } }
     if (url === `/inventory/${MID}/devices/7/data`) return { data: structuredClone(server.deviceData) }
     if (url === `/inventory/${MID}`) return { data: { devices: [] } }
@@ -205,15 +226,24 @@ describe('Dashboard', () => {
   it('searches the devices of any check by name or IP', async () => {
     const wrapper = await mountPage()
     await wrapper.find('[data-test="tab-all"]').trigger('click')
+    await flushPromises()
     const shown = () => ['SW-7', 'SW-8'].filter((n) => wrapper.find(`[data-test="item-${n}"]`).exists())
     expect(shown()).toEqual(['SW-7', 'SW-8'])
 
-    await wrapper.find('[data-test="detail-search"]').setValue('sw-8')
+    // 搜尋交給伺服器（幾千項不會全部載下來）：停手一下才送
+    const type = async (text) => {
+      await wrapper.find('[data-test="detail-search"]').setValue(text)
+      vi.advanceTimersByTime(300)
+      await flushPromises()
+    }
+    await type('sw-8')
     expect(shown()).toEqual(['SW-8'])
-    await wrapper.find('[data-test="detail-search"]').setValue('10.0.0.7')
+    await type('10.0.0.7')
     expect(shown()).toEqual(['SW-7'])
-    // 分頁上的數量不跟著搜尋變
-    expect(wrapper.find('[data-test="tab-all"]').text()).toContain('2')
+    // 分頁上的數量跟著搜尋結果
+    expect(wrapper.find('[data-test="tab-all"]').text()).toContain('1')
+    await type('17.6.5')  // 原因也搜得到
+    expect(shown()).toEqual(['SW-7'])
   })
 
   it('lets a writer tick devices and exclude them from one check in one go', async () => {
@@ -224,26 +254,28 @@ describe('Dashboard', () => {
     window.confirm = vi.fn(() => false)
     await wrapper.find('[data-test="pick-SW-7"]').setValue(true)
     expect(window.confirm).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 1 台')
+    expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 1 項')
     expect(wrapper.find('[data-test="unskip-picked"]').exists()).toBe(false)
 
     // 整批只問一次；按取消就不送
     await wrapper.find('[data-test="skip-picked"]').trigger('click')
     await flushPromises()
     expect(window.confirm).toHaveBeenCalledTimes(1)
-    expect(window.confirm.mock.calls[0][0]).toContain('所選 1 台設備的「版本」都略過')
+    expect(window.confirm.mock.calls[0][0]).toContain('所選 1 項的「版本」都略過')
     expect(api.put).not.toHaveBeenCalled()
 
     window.confirm = vi.fn(() => true)
     await wrapper.find('[data-test="tab-all"]').trigger('click')
+    await flushPromises()
     await wrapper.find('[data-test="pick-all"]').setValue(true)
     await wrapper.find('[data-test="skip-picked"]').trigger('click')
     await flushPromises()
     expect(window.confirm).toHaveBeenCalledTimes(1)
-    expect(api.put.mock.calls.map((c) => c[0])).toEqual([
-      `/dashboard/maintenance/${MID}/device/7/toggle-ignore/version`,
-      `/dashboard/maintenance/${MID}/device/8/toggle-ignore/version`,
-    ])
+    // 整批一個請求，講明是哪幾項
+    expect(api.put.mock.calls).toEqual([[
+      `/dashboard/maintenance/${MID}/indicator/version/ignore`,
+      { ignored: true, units: [{ device_id: 7, part: '' }, { device_id: 8, part: '' }] },
+    ]])
   })
 
   it('puts skipped devices back without asking, and leaves the others alone', async () => {
@@ -254,14 +286,16 @@ describe('Dashboard', () => {
     api.put.mockResolvedValue({ data: {} })
     window.confirm = vi.fn(() => true)
     const wrapper = await mountPage()
-    await wrapper.find('[data-test="tab-all"]').trigger('click')
+    await wrapper.find('[data-test="tab-skipped"]').trigger('click')
+    await flushPromises()
     await wrapper.find('[data-test="pick-all"]').setValue(true)
     await wrapper.find('[data-test="unskip-picked"]').trigger('click')
     await flushPromises()
     expect(window.confirm).not.toHaveBeenCalled()
-    expect(api.put.mock.calls.map((c) => c[0])).toEqual([
-      `/dashboard/maintenance/${MID}/device/7/toggle-ignore/version`,
-    ])
+    expect(api.put.mock.calls).toEqual([[
+      `/dashboard/maintenance/${MID}/indicator/version/ignore`,
+      { ignored: false, units: [{ device_id: 7, part: '' }] },
+    ]])
     expect(wrapper.find('[data-test="picked-bar"]').exists()).toBe(false)
   })
 
@@ -393,7 +427,7 @@ describe('Dashboard — 匯出', () => {
 
 
 describe('Dashboard — 客戶端自動發現', () => {
-  it('顯示消失、位置不確定、沒有 IP，並提醒還沒指定閘道', async () => {
+  it('顯示消失、位置不確定、沒有 IP，並提醒還沒指定 Router', async () => {
     Object.assign(server.summary.clients, { uncertain: 2, no_ip: 7, outside: 3 })
     server.summary.setup.gateways = 0
     const wrapper = await mountPage()
@@ -408,13 +442,22 @@ describe('Dashboard — 客戶端自動發現', () => {
     expect(notes).toContain('7 個沒有 IP')
   })
 
-  it('有閘道而且沒有異常時不多顯示任何東西', async () => {
+  it('有 Router 而且沒有異常時不多顯示任何東西', async () => {
     server.summary.setup.gateways = 1
     const wrapper = await mountPage()
 
     expect(wrapper.find('[data-test="client-fail-kinds"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="client-pending"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="client-notes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="client-ignored"]').exists()).toBe(false)
+  })
+
+  it('略過的另外列一個數字，不在通過率裡', async () => {
+    Object.assign(server.summary.clients, { ignored: 12 })
+    const wrapper = await mountPage()
+
+    expect(wrapper.find('[data-test="client-ignored"]').text().replace(/\s+/g, ' ')).toBe('12 略過')
+    expect(wrapper.find('[data-test="client-rate"]').text()).toContain('95%')
   })
 
   it('有待確認的客戶端時另外列出來，沒有就不佔位置', async () => {
@@ -425,7 +468,7 @@ describe('Dashboard — 客戶端自動發現', () => {
     const clients = wrapper.find('[data-test="clients"]')
     const pending = clients.find('[data-test="client-pending"]')
     expect(pending.text().replace(/\s+/g, ' ')).toBe('14 待確認')
-    expect(pending.attributes('title')).toContain('從來沒有 Ping 通過')
+    expect(pending.attributes('title')).toContain('撈取失敗')
     // 三個數字分開寫，待確認不混進不通過或通過
     expect(clients.text()).toContain('6 不通過')
     expect(clients.text()).toContain('180 通過')
@@ -500,8 +543,106 @@ describe('Dashboard — 標示 AI 參與的地方', () => {
   it('opens the check the assistant pointed at', async () => {
     routeState.query = { check: 'ping' }
     const wrapper = await mountPage()
-    expect(api.get).toHaveBeenCalledWith(`/dashboard/maintenance/${MID}/indicator/ping/details`)
+    expect(api.get).toHaveBeenCalledWith(
+      `/dashboard/maintenance/${MID}/indicator/ping/details`, { params: { tab: '', q: '', page: 1, limit: 50 } },
+    )
     routeState.query = {}
     wrapper.unmount()
+  })
+
+  it('lists one row per port, and skips just the ticked port or everything that matches', async () => {
+    const module = (n, state) => ({
+      device_id: 7, device: 'SW-7', ip: '10.0.0.7', part: `Te1/1/${n}`, state,
+      reason: state === 'fail' ? 'Rx 過低（-20，下限 -14）' : '', ignored: false,
+    })
+    server.summary.indicators.transceiver = check('光模組', 130, 10, 120)
+    server.details.transceiver = {
+      failures: Array.from({ length: 120 }, (_, i) => module(i + 1, 'fail')),
+      passed: [module(200, 'pass')],
+    }
+    api.put.mockResolvedValue({ data: { changed: 1 } })
+    window.confirm = vi.fn(() => true)
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="card-transceiver"]').trigger('click')
+    await flushPromises()
+
+    // 一個介面一列，一頁 50 列，後面的用換頁
+    expect(wrapper.find('[data-test="part-SW-7 Te1/1/1"]').text()).toBe('Te1/1/1')
+    expect(wrapper.findAll('tr[data-test^="item-"]')).toHaveLength(50)
+    expect(wrapper.find('[data-test="detail-pager"]').text()).toContain('共 120 項')
+    await wrapper.find('[data-test="detail-page-next"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="item-SW-7 Te1/1/51"]').exists()).toBe(true)
+
+    // 只略過勾的那一個介面
+    await wrapper.find('[data-test="pick-SW-7 Te1/1/51"]').setValue(true)
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(
+      `/dashboard/maintenance/${MID}/indicator/transceiver/ignore`,
+      { ignored: true, units: [{ device_id: 7, part: 'Te1/1/51' }] },
+    )
+
+    // 這一頁全勾之後，可以一次選到符合條件的全部（不用一頁一頁勾）
+    await wrapper.find('[data-test="clear-picked"]').trigger('click')
+    await wrapper.find('[data-test="pick-all"]').setValue(true)
+    await wrapper.find('[data-test="pick-everything"]').trigger('click')
+    expect(wrapper.find('[data-test="picked-count"]').text()).toBe('已選 120 項')
+    await wrapper.find('[data-test="skip-picked"]').trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(
+      `/dashboard/maintenance/${MID}/indicator/transceiver/ignore`,
+      { ignored: true, tab: 'fail', q: '' },
+    )
+  })
+
+  it('skips or stars one port from its own row with toggles, and has no pass / fail buttons', async () => {
+    const module = (n, extra) => ({
+      device_id: 7, device: 'SW-7', ip: '10.0.0.7', part: `Te1/1/${n}`, state: 'fail',
+      reason: 'Rx 過低（-20，下限 -14）', ignored: false, tracked: false, ...extra,
+    })
+    server.summary.indicators.transceiver = check('光模組', 3, 1, 2)
+    server.details.transceiver = {
+      failures: [module(1, { tracked: true }), module(2, { ignored: true })],
+      passed: [module(3, { state: 'pass', reason: '' })],
+    }
+    api.put.mockResolvedValue({ data: { changed: 1 } })
+    window.confirm = vi.fn(() => true)
+    const wrapper = await mountPage()
+    await wrapper.find('[data-test="card-transceiver"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="tab-all"]').trigger('click')
+    await flushPromises()
+    const url = (kind) => `/dashboard/maintenance/${MID}/indicator/transceiver/${kind}`
+    const one = (n) => [{ device_id: 7, part: `Te1/1/${n}` }]
+
+    // 只有 UPLINK 要人判通不通過：其他項目沒有這兩顆
+    expect(wrapper.find('[data-test^="pass-"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test^="fail-"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('復原')
+
+    // 略過是開關：同一顆按一下略過、再按一下取消；單一項不用問
+    const skip = (n) => wrapper.find(`[data-test="skip-toggle-SW-7 Te1/1/${n}"]`)
+    expect(skip(1).text()).toBe('略過')
+    expect(skip(2).text()).toBe('取消略過')
+    expect(skip(3).exists()).toBe(false) // 通過的沒有東西可以略過
+    await skip(1).trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(url('ignore'), { ignored: true, units: one(1) })
+    await skip(2).trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(url('ignore'), { ignored: false, units: one(2) })
+    expect(window.confirm).not.toHaveBeenCalled()
+
+    // 星號：關注的固定在最上面，通過的也可以關注
+    const star = (n) => wrapper.find(`[data-test="track-SW-7 Te1/1/${n}"]`)
+    expect(star(1).text()).toBe('★')
+    expect(star(3).text()).toBe('☆')
+    await star(3).trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(url('track'), { tracked: true, units: one(3) })
+    await star(1).trigger('click')
+    await flushPromises()
+    expect(api.put).toHaveBeenLastCalledWith(url('track'), { tracked: false, units: one(1) })
   })
 })

@@ -7,6 +7,8 @@
 - 鄰居表（LLDP / CDP）有看到對面是交換器 → 以它為準（kind_of 回傳 UP / DOWN）。
 - 沒有鄰居資料 → 退回這個環境的慣例：交換器互連一律綁 Port-Channel，
   往上層的 Port-Channel 編號小於門檻。
+- 這台的上行已經從鄰居表認出來時，其他 Port-Channel 就不照編號猜成上行：
+  接入層常有伺服器自己綁的小編號 Port-Channel。
 
 1. 先拿掉接交換器的介面和 Port-Channel，剩下唯一一個 → 就是它。
 2. 剩下兩個以上 → 最下層的設備優先；還是分不出來就不猜，回報「位置不確定」
@@ -42,6 +44,9 @@ SUSPECT = "suspect"      # 只在 Port-Channel 上看得到：挑了一個，但
 # 介面對面是交換器時的方向
 UP = "up"      # 往上層（或 MLAG 的另一台）
 DOWN = "down"  # 往下層的交換器
+# 這台的上行已經從鄰居表認出來了，而這個介面不在裡面：它不是接交換器的
+# （伺服器自己綁的 Port-Channel 編號再小也不是上行）
+NOT_SWITCH = "client"
 KindOf = Callable[["Seen"], "str | None"]
 
 _TRAILING_NUMBER = re.compile(r"(\d+)(?:\.\d+)?$")
@@ -102,6 +107,8 @@ def _unique_ports(sightings: list[Seen]) -> list[Seen]:
 def port_kind(seen: Seen, uplink_below: int, kind_of: KindOf | None = None) -> str | None:
     """這個介面對面是不是交換器：UP / DOWN，不是（或不知道）回 None。"""
     known = kind_of(seen) if kind_of is not None else None
+    if known == NOT_SWITCH:
+        return None
     if known is not None:
         return known
     if is_port_channel(seen.interface) and is_uplink_channel(seen.interface, uplink_below):

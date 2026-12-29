@@ -23,7 +23,7 @@ const device = (id, name, extra = {}) => ({
       member('Te1/0/50', 'agg-2', 'Te1/0/1'),
     ],
   }],
-  uplink_count: 2, state: 'pending', reason: '等你核對後按通過', changes: [], removed: [],
+  uplink_count: 2, state: 'pending', reason: '等你核對', changes: [], removed: [],
   ignored: false, confirmed: null, confirmable: true, expected: [], neighbors: ['agg-1', 'agg-2'],
   level: 'ok', score: 0, findings: [], tracked: false, ai: null, ...extra,
 })
@@ -75,11 +75,11 @@ beforeEach(() => {
   }
   api.get.mockImplementation(async () => ({ data: structuredClone(server) }))
   api.put.mockImplementation(async (url, body) => {
-    const skip = url.match(/device\/(\d+)\/toggle-ignore\/uplink$/)
-    if (skip) {
-      const target = server.devices.find((d) => d.device_id === Number(skip[1]))
-      target.ignored = !target.ignored
-      return { data: { ignored: target.ignored } }
+    if (url.endsWith('/indicator/uplink/ignore')) {
+      for (const unit of body.units) {
+        server.devices.find((d) => d.device_id === unit.device_id).ignored = body.ignored
+      }
+      return { data: { changed: body.units.length } }
     }
     if (url.endsWith('/uplinks/pairs')) {
       body = { ...body, device_ids: [...body.device_ids] }   // 畫面傳來的是 reactive 陣列
@@ -212,7 +212,9 @@ describe('UplinkReview', () => {
     await wrapper.find('[data-test="skip-picked"]').trigger('click')
     await flushPromises()
     expect(window.confirm).toHaveBeenCalledTimes(1)
-    expect(api.put).toHaveBeenCalledWith(`/dashboard/maintenance/${MID}/device/5/toggle-ignore/uplink`)
+    expect(api.put).toHaveBeenCalledWith(
+      `/dashboard/maintenance/${MID}/indicator/uplink/ignore`, { ignored: true, units: [{ device_id: 5, part: '' }] },
+    )
     expect(wrapper.emitted('changed')).toHaveLength(1)
     // 留在原地、還勾著，可以馬上改回來
     expect(wrapper.find('[data-test="device-5"]').exists()).toBe(true)
@@ -441,32 +443,67 @@ describe('UplinkReview', () => {
     window.confirm = original
   })
 
-  it('counts against four when a device needs four, and leaves spare members alone otherwise', async () => {
+  it('counts the links in use, leaves spare members alone, and lets any verdict be changed', async () => {
     const spare = (local) => member(local, null, '', { up: false, uplink: false })
     const groups = [{
       port_channel: 'Po1', status: 'up',
       members: [member('Te1/0/49', 'agg-1', 'Te1/0/1'), member('Te1/0/50', 'agg-2', 'Te1/0/1'), spare('Te1/0/51'), spare('Te1/0/52')],
     }]
+    const one = [{ port_channel: 'Po1', status: 'up', members: [member('Te1/0/49', 'agg-1', 'Te1/0/1'), spare('Te1/0/50')] }]
     server.devices = [
+      // 綁了四條、兩條在用：自動通過
       device(1, 'edge-1', { groups, required: 2, working: 2, state: 'pass', auto: true }),
-      device(2, 'edge-2', {
-        groups, required: 4, working: 2, short: true, state: 'fail', confirmable: false, level: 'suspect',
-        findings: [{ code: 'too_few', level: 'suspect', text: 'UPLINK 只有 2 條，要有 4 條', ports: [], where: '' }],
-      }),
+      // 只剩一條在用：等人核對
+      device(2, 'edge-2', { groups: one, required: 2, working: 1, uplink_count: 1, reason: '在用的 UPLINK 只有 1 條，等你核對' }),
+      // 人判了不通過
+      device(3, 'edge-3', { groups, required: 2, working: 2, state: 'fail', confirmed: { by: 'pm', at: '2026-01-01T00:00:00' } }),
     ]
     const wrapper = await mountIt()
+
+    expect(wrapper.find('[data-test="count-2"]').classes()).toContain('warn')
+    expect(wrapper.find('[data-test="state-2"]').text()).toBe('在用的 UPLINK 只有 1 條，等你核對')
+    expect(wrapper.find('[data-test="down-2-Te1/0/50"]').exists()).toBe(true)
+    // 待確認的：通過、不通過都可以按
+    expect(wrapper.find('[data-test="pass-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="reject-plain-2"]').exists()).toBe(true)
+
+    // 判了不通過的可以改回通過
     await wrapper.find('[data-test="tab-failed"]').trigger('click')
+    expect(wrapper.find('[data-test="pass-3"]').exists()).toBe(true)
 
-    const count = wrapper.find('[data-test="count-2"]')
-    expect(count.text()).toBe('UPLINK 2 / 4 條')
-    expect(count.classes()).toContain('bad')
-    expect(wrapper.find('[data-test="state-2"]').text()).toBe('不通過')
-    expect(wrapper.find('[data-test="pass-2"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="down-2-Te1/0/51"]').exists()).toBe(true)
-
+    // 系統自動通過的可以改成不通過；多綁、沒在用的成員不算問題
     await wrapper.find('[data-test="tab-passed"]').trigger('click')
     expect(wrapper.find('[data-test="count-1"]').text()).toBe('UPLINK 2 條')
+    expect(wrapper.find('[data-test="state-1"]').text()).toBe('通過（系統自動）')
+    expect(wrapper.find('[data-test="reject-plain-1"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="down-1-Te1/0/51"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="spare-1-Te1/0/51"]').text()).toBe('沒在用')
+  })
+
+  it('shows a page of devices at a time, and ticks every listed device at once', async () => {
+    server.devices = Array.from({ length: 45 }, (_, i) => device(i + 1, `edge-${String(i + 1).padStart(2, '0')}`))
+    const wrapper = await mountIt()
+    expect(wrapper.findAll('[data-test^="device-"]')).toHaveLength(20)
+    const jump = () => wrapper.find('[data-test="uplink-page-jump"]')
+    expect(jump().element.value + wrapper.find('[data-test="uplink-page"]').text()).toBe('1/ 3')
+    await wrapper.find('[data-test="uplink-page-next"]').trigger('click')
+    expect(wrapper.find('[data-test="device-21"]').exists()).toBe(true)
+    // 和其他項目一樣：最後一頁、第一頁、直接打頁數（超過就停在最後一頁）
+    await wrapper.find('[data-test="uplink-page-last"]').trigger('click')
+    expect(wrapper.findAll('[data-test^="device-"]')).toHaveLength(5)
+    expect(wrapper.find('[data-test="uplink-page-last"]').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-test="uplink-page-first"]').trigger('click')
+    expect(wrapper.find('[data-test="device-1"]').exists()).toBe(true)
+    await jump().setValue('2')
+    expect(wrapper.find('[data-test="device-21"]').exists()).toBe(true)
+    await jump().setValue('99')
+    expect(wrapper.find('[data-test="device-45"]').exists()).toBe(true)
+    // 一頁放得下也看得到總數和一頁幾台
+    await wrapper.find('[data-test="uplink-page-size"]').setValue('50')
+    expect(wrapper.findAll('[data-test^="device-"]')).toHaveLength(45)
+    expect(wrapper.find('[data-test="uplink-pager"]').text()).toContain('共 45 台')
+    // 全選是列出的全部，不只這一頁
+    await wrapper.find('[data-test="pick-all"]').setValue(true)
+    expect(wrapper.find('[data-test="picked-bar"]').text()).toContain('已選 45 台')
   })
 })

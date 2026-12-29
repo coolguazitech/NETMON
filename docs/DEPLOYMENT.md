@@ -113,10 +113,10 @@ APP_DEBUG=false
 SNMP_COMMUNITIES=<community，多個用逗號分隔>
 SNMP_MOCK=false
 
-# 設備 API：只用在 SNMP 拿不到的三項（版本、ACL、光模組）
-FETCHER_SOURCE__FAPI__BASE_URL=http://<設備 API 位址>
-FETCHER_SOURCE__FAPI__TOKEN=<token>
-FETCHER_SOURCE__FAPI__TIMEOUT=<秒，比設備 API 自己的等待上限略長>
+# SSH 登入設備：SNMP 拿不到的三項（版本、ACL、光模組）由系統自己登入設備下指令
+SSH__USERNAME=<平常 SSH 登入設備的帳號（TACACS 帳號也一樣）>
+SSH__PASSWORD=<密碼>
+SSH__MAX_SESSIONS=<同時最多登入幾台設備，預設 50>
 
 # Ping 服務（每個區域一個網址）
 NMSPING__TOKEN=<token>
@@ -147,13 +147,13 @@ curl http://localhost:8000/health
 1. 瀏覽器開 `http://<主機位址>:8000`。
 2. 用預設管理員帳號 `root` / `admin123` 登入。畫面會直接要求改密碼（至少 8 個字元），改完才能繼續操作。
 3. 建立專案。建好就會開始 Ping 和撈取，不用另外啟用。
-4. 到「設備」按「加入 IP」→ 貼上設備 IP（閘道另外貼進「閘道 IP 清單」）→ 按「撈取全部」。
+4. 到「設備」按「加入 IP」→ 貼上設備 IP（Router 另外貼進「Router IP 清單」）→ 按「撈取全部」。
 
 `docker-compose.production.yml` 已經固定 `APP_ENV=production`，不用（也不能）在 `.env` 改掉。
 
-版本、ACL、光模組這三項 SNMP 拿不到，由設備 API 撈：`.env` 的 `FETCHER_SOURCE__FAPI__BASE_URL` 和 `FETCHER_SOURCE__FAPI__TOKEN` 要照實填，主機也要連得到它。其餘項目全部走 SNMP。
+版本、ACL、光模組這三項 SNMP 拿不到，由系統自己 SSH 登入設備下指令撈：`.env` 的 `SSH__USERNAME` 和 `SSH__PASSWORD` 要照實填，主機也要連得到設備的 TCP 22。其餘項目全部走 SNMP。
 
-設備 API 是替系統登入設備下指令，設備沒回應時它會一直等到逾時。所以系統對同一台設備一次只送一個請求；有一個請求逾時，這一輪就不再對那台送。`FETCHER_SOURCE__FAPI__TIMEOUT` 請設得比設備 API 自己的等待上限略長。
+為了不把設備打掛：一台設備同時只開一條連線、指令一個一個下，問完閒置幾秒就登出；全部同時最多登入 `SSH__MAX_SESSIONS` 台（預設 50）。哪一台連不上、登不進去（例如換設備的空窗期）就跳過那一台，60 秒內不再登入它，其他設備照撈，下一輪再試。帳號會因為登入失敗被鎖的環境，可以設 `SSH__AUTH_FAILURE_LIMIT`：連續幾台拒絕登入就整個暫停。上線前可以先對一台設備試：`python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>`。
 
 ### 3.4 上線前檢查
 
@@ -245,8 +245,8 @@ curl -sS -X POST "<AI 服務位址>/v1/chat/completions" \
 - 同一份輸出只問一次。之後又撈到一模一樣的輸出，直接用上次的結果。
 - 同一種項目、同一個廠牌的幾份輸出會合併成一次請求（幾份、幾個字在「AI 設定」調）。合併時每一份有編號，回覆是 `{"answers": [{"id": 1, "items": [...]}, ...]}`，每一份只拿它自己的原文來檢查。
 - 撈取不會等 AI：讀不出來的先排隊，背景慢慢問，畫面上那一項會標成在等 AI。
-- 設備 API 回的內容會先整理再用：網頁的標籤拿掉、每一行尾巴補的空白和連續的空行去掉。解析器和 AI 看到的都是整理過的文字，字數上限也是照整理過的算。
-- 會問 AI 解析的項目只有三種：靜態 ACL、動態 ACL、光模組。它們是用設備 API 撈的，回來的是一段文字；其他項目（含 ARP 表、MAC 表）走 SNMP，回來就是整理好的資料，用不到 AI。
+- 設備回的畫面會先整理再用：網頁的標籤拿掉、每一行尾巴補的空白和連續的空行去掉。解析器和 AI 看到的都是整理過的文字，字數上限也是照整理過的算。
+- 會問 AI 解析的項目只有三種：靜態 ACL、動態 ACL、光模組。它們是登入設備下指令撈的，回來的是一段文字；其他項目（含 ARP 表、MAC 表）走 SNMP，回來就是整理好的資料，用不到 AI。
 - **送出去的是設備回的原始輸出，裡面有什麼就送什麼**（介面名稱、ACL；動態 ACL 會有用戶端的 MAC），所以 AI 服務要是內部可信任的。
 
 #### 小助手回答問題時送出去什麼
@@ -272,8 +272,8 @@ curl -sS -X POST "<AI 服務位址>/v1/chat/completions" \
 
 | 物件 | 放什麼 |
 |------|--------|
-| ConfigMap `netmon-config` | 不是機密的設定：產品名稱、時區、資料庫位址、設備 API 與 Ping 服務的網址、AI 的網址與模型 |
-| Secret `netmon-secret` | `DB_PASSWORD`、`DB_ROOT_PASSWORD`、`JWT_SECRET`、`SNMP_COMMUNITIES`、`FETCHER_SOURCE__FAPI__TOKEN`、`NMSPING__TOKEN`、`AI__API_KEY` |
+| ConfigMap `netmon-config` | 不是機密的設定：產品名稱、時區、資料庫位址、Ping 服務的網址、AI 的網址與模型 |
+| Secret `netmon-secret` | `DB_PASSWORD`、`DB_ROOT_PASSWORD`、`JWT_SECRET`、`SNMP_COMMUNITIES`、`SSH__USERNAME`、`SSH__PASSWORD`、`NMSPING__TOKEN`、`AI__API_KEY` |
 
 範例裡的 Secret 只是列出需要哪些 key。實際的值不要寫進檔案，改由叢集的機密管理機制（Vault、External Secrets 等）產生同名的 Secret。
 
@@ -281,7 +281,7 @@ curl -sS -X POST "<AI 服務位址>/v1/chat/completions" \
 
 1. **app 只能跑 1 份，更新策略用 `Recreate`。** 排程（Ping、定時撈取）在 app 的行程裡，同時有兩份就會每件事做兩次；滾動更新會讓新舊兩份短暫並存，也是同樣的問題。
 2. **啟動檢查要給足時間。** app 啟動時會先等資料庫、再自動升級資料庫結構，範例的 `startupProbe` 給 5 分鐘。存活檢查只看連接埠有沒有在聽，不要用 `/health`：它在資料庫連不上時回 503，會讓 app 跟著被重啟。
-3. **Pod 要連得到四個方向**：設備的 UDP 161（SNMP）、設備 API、Ping 服務、AI 服務。有 NetworkPolicy 或防火牆時都要開。
+3. **Pod 要連得到四個方向**：設備的 UDP 161（SNMP）、設備的 TCP 22（SSH）、Ping 服務、AI 服務。有 NetworkPolicy 或防火牆時都要開。設備自己若有限制可登入的來源位址，要放行 Pod 出去時用的位址（通常是節點的位址，不是 Pod 的）。
 
 ```bash
 # 套用
@@ -324,10 +324,12 @@ curl http://localhost:8000/health
 
 | 規模 | 容器 | CPU request | 記憶體 request | 記憶體 limit | 資料庫快取 | 磁碟 |
 |------|------|------|------|------|------|------|
-| 幾百台設備以內 | app | 500m | 512Mi | 2Gi | | 1Gi |
+| 幾百台設備以內 | app | 1 | 1Gi | 2Gi | | 1Gi |
 | | 資料庫 | 500m | 1Gi | 2Gi | 1G | 20Gi |
 | 上千台設備，或同時有很多個專案 | app | 1 | 1Gi | 2Gi | | 1Gi |
 | | 資料庫 | 1 | 2Gi | 4Gi | 2G | 50Gi |
+
+SSH 登入設備用的資源不多：一條連線一條執行緒，連同一份光模組畫面大約幾 MB 記憶體，登入一台設備約零點幾秒 CPU（加解密）；`SSH__MAX_SESSIONS` 預設 50，同時最多就是 20 條。把 CPU request 提到 1 是因為登入的加解密和畫面的解析都在 app 同一個行程裡，一次撈很多台時 CPU 不夠會讓畫面變慢。要更快就加大 `SSH__MAX_SESSIONS`，每加 20 條多算 0.25 CPU、50Mi 記憶體就夠。
 
 調整時注意四件事：
 
@@ -359,7 +361,7 @@ curl http://localhost:8000/health
 | app 一直重啟，日誌有一行 `ERROR` 提到資料庫 | 資料庫連不上或升級失敗；修好後 Pod 會自己再試 |
 | app 啟動到一半被砍掉重來 | `startupProbe` 給的時間不夠（3.6 第 2 點） |
 | 資料庫被砍掉（`OOMKilled`） | 快取設得比記憶體上限大，或上限太小（3.7 第 2 點） |
-| 畫面開得起來但撈不到資料 | Pod 連不到設備或設備 API（3.6 第 3 點） |
+| 畫面開得起來但撈不到資料 | Pod 連不到設備的 SNMP 或 SSH（3.6 第 3 點） |
 
 ## 4. 更新版本
 
@@ -470,7 +472,7 @@ docker compose -f docker-compose.production.yml down
 | app 一直重啟 | 資料庫連不上，或 `.env` 有誤 | `docker logs netmon_app --tail 50` |
 | `docker compose` 說缺少 `APP_IMAGE` / `DB_PASSWORD` 之類的變數 | `.env` 沒填 | 照 3.2 把必填的項目填好 |
 | 設備撈不到資料 | SNMP community 不對，或主機到設備的 UDP 161 不通 | 在容器內測試：`docker exec netmon_app snmpget -v2c -c <community> <設備 IP> 1.3.6.1.2.1.1.5.0` |
-| 客戶端都沒有 IP | 閘道還沒標 | 到「設備」把閘道標出來再撈一次 |
+| 客戶端都沒有 IP | Router 還沒標 | 到「設備」把 Router 標出來再撈一次 |
 | Ping 全部沒有結果 | Ping 服務網址或 token 不對 | 檢查 `.env` 的 `NMSPING__*`，從主機 `curl` 該網址 |
 | 設備有燈、客戶端全部灰色，也不會自動撈取 | 沿用了舊版的部署檔：app 開了不只一份，或同時撈取、Ping 的工作沒在跑 | 開 `/health` 看 `scheduler_running` 和 `scheduler_idle_seconds`；照 `deploy/k8s/netmon.example.yaml` 改成 1 份、`Recreate`，「日誌」頁有「客戶端 Ping」的紀錄可以看原因 |
 | 畫面上方出現「背景停擺」 | 定時工作沒有在跑 | 重啟 app；重啟後還在就看容器日誌 |
@@ -478,8 +480,10 @@ docker compose -f docker-compose.production.yml down
 | AI 設定的測試連線說「HTTP 429」 | 對方限制發問頻率 | 在「AI 設定」把間隔秒數調大、同時請求數調成 1 |
 | AI 設定的測試連線說「看不懂 AI 服務的回應」 | 網址指到的不是發問用的位址（例如登入頁） | 確認網址；可以填到 `/v1` 或完整的 `/chat/completions` |
 | app 起不來，日誌寫模擬資料或資料庫密碼 | 正式環境不允許開模擬資料（`SNMP_MOCK=true`），也不允許資料庫密碼留空或沿用範例值 | 改 `.env` 後重啟 |
-| 版本、ACL、光模組一直沒有資料 | 這三項由設備 API 撈，`FETCHER_SOURCE__FAPI__*` 沒填、不通，或路徑和內建的不同 | 從主機 `curl` 該網址確認連得到；路徑不同時用 `FETCHER_ENDPOINT__*` 覆寫（見 `.env.example`） |
-| 某台設備的版本、ACL、光模組寫「這一輪不再送出」 | 設備 API 等那台設備等到逾時，系統這一輪就不再對它送請求 | 先確認設備 API 連得到那台設備；下一輪撈取會再試 |
+| 版本、ACL、光模組一直沒有資料 | 這三項靠 SSH 登入設備撈：`SSH__USERNAME`／`SSH__PASSWORD` 沒填或不對，或連不到設備的 TCP 22 | 用 `python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>` 對一台設備試，它會說卡在哪一步 |
+| 某台設備的版本、ACL、光模組寫「先不再問」 | 那台設備沒回應或登不進去，系統 60 秒內不再登入它 | 先確認連得到那台設備的 SSH；下一輪撈取會再試 |
+| 版本、ACL、光模組全部寫「帳號或密碼不對」 | `SSH__USERNAME`／`SSH__PASSWORD` 不對 | 改對後重啟 |
+| 版本、ACL、光模組全部寫「先暫停 SSH」 | 設了 `SSH__AUTH_FAILURE_LIMIT`，而且連續幾台設備拒絕登入 | 確認帳密；不需要這個保護就把它設回 0 |
 | 更新後 db 一直不是 healthy | 資料目錄是舊版資料庫 image 建的，缺少健康檢查用的帳號 | 在 db 服務加上環境變數 `MARIADB_AUTO_UPGRADE=1` 後重啟一次 |
 | app 起不來，日誌寫 `JWT_SECRET` | 正式環境沒設、沿用範例值，或少於 32 個字元 | 在 `.env` 填一組夠長的隨機字串後重啟 |
 | 登入後馬上被登出 | `JWT_SECRET` 變了、密碼被改過，或帳號被停用 | 重新登入；登不進去請找管理員 |

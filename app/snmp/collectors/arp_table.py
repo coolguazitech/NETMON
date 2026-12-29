@@ -1,7 +1,7 @@
 """
 SNMP Collector — ARP table (IP-MIB::ipNetToMediaPhysAddress).
 
-只對閘道設備撈：ARP 表在做三層轉送的那台才有 Client 的資料。
+只對 Router 設備撈：ARP 表在做三層轉送的那台才有 Client 的資料。
 
 Index: ipNetToMediaPhysAddress.{ifIndex}.{a}.{b}.{c}.{d} = MAC（6 bytes）
 

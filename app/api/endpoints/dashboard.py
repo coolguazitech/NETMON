@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any, Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -82,22 +83,125 @@ async def get_indicator_details(
     maintenance_id: str,
     indicator_type: str,
     user: Annotated[dict[str, Any], Depends(get_current_user)],
+    tab: Annotated[str, Query(description="fail / pending / passed / skipped / all；不給就自己挑")] = "",
+    q: Annotated[str, Query(max_length=200, description="搜尋設備、IP、細項或原因")] = "",
+    page: Annotated[int, Query(ge=1)] = 1,
+    limit: Annotated[int, Query(ge=1, le=2000)] = 50,
+    group: Annotated[str, Query(description="device = 一台設備收成一列")] = "",
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """單一驗收項目的明細：每台設備的結果（不通過、待確認、被略過的，以及通過的）。"""
+    """單一驗收項目的明細，一頁一頁給。
+
+    一列是一個驗收單位：光模組、介面錯誤是一個介面，電源、風扇是一顆，
+    其餘是一台設備。
+    """
     check_maintenance_access(user, maintenance_id)
     report = await acceptance.evaluate(session, maintenance_id)
     check = report["checks"].get(indicator_type)
     if check is None:
         return {"error": f"Unknown indicator type: {indicator_type}"}
+    if group == "device":
+        rolled = list(acceptance.by_device(check).values())
+        check = {
+            **check,
+            "items": [u for u in rolled if u["state"] != acceptance.PASS],
+            "passed": [u for u in rolled if u["state"] == acceptance.PASS],
+        }
+    shown_tab, counts, units = acceptance.select_units(check, tab, q)
+    total = len(units)
+    pages = max(1, -(-total // limit))
+    page = min(page, pages)
     return {
         "indicator_type": indicator_type,
         "maintenance_id": maintenance_id,
         **{k: v for k, v in check.items() if k not in ("items", "passed")},
-        # failures 沿用舊欄位名稱；每一列的 state 是 fail 或 pending
-        "failures": check["items"],
-        "passed": sorted(check["passed"], key=lambda u: u["device"].lower()),
+        "tab": shown_tab,
+        "tabs": counts,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "items": [
+            {**u, "key": acceptance.unit_key(u)}
+            for u in units[(page - 1) * limit: page * limit]
+        ],
     }
+
+
+class UnitRef(BaseModel):
+    device_id: int
+    part: str = Field("", max_length=200)
+
+
+class IgnoreUnitsIn(BaseModel):
+    ignored: bool
+    # 指定哪幾個單位；不給就是「符合 tab 和 q 的全部」
+    units: list[UnitRef] | None = Field(None, max_length=20000)
+    tab: str = ""
+    q: str = Field("", max_length=200)
+
+
+@router.put("/maintenance/{maintenance_id}/indicator/{indicator_type}/ignore")
+async def put_ignore_units(
+    maintenance_id: str,
+    indicator_type: str,
+    body: IgnoreUnitsIn,
+    user: Annotated[dict[str, Any], Depends(require_write())],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, int]:
+    """一次略過（或取消略過）好幾個驗收單位：可以只略過某台設備的某個介面。"""
+    check_maintenance_access(user, maintenance_id)
+    report = await acceptance.evaluate(session, maintenance_id)
+    check = report["checks"].get(indicator_type)
+    if check is None:
+        raise HTTPException(status_code=400, detail=f"不認得的驗收項目：{indicator_type}")
+    everything = [*check["items"], *check["passed"]]
+    if body.units is None:
+        if body.tab not in acceptance.TABS:
+            raise HTTPException(status_code=400, detail="不認得的分頁")
+        _, _, targets = acceptance.select_units(check, body.tab, body.q)
+    else:
+        wanted = {(u.device_id, u.part) for u in body.units}
+        targets = [u for u in everything if (u["device_id"], u.get("part") or "") in wanted]
+    changed = await acceptance.set_ignored(
+        session, maintenance_id, indicator_type, targets, body.ignored, everything,
+    )
+    await session.commit()
+    if changed:
+        from app.services.system_log import audit
+
+        devices = len({u["device_id"] for u in targets})
+        await audit(
+            user,
+            f"「{check['title']}」{'略過' if body.ignored else '取消略過'} {changed} 項"
+            f"（{devices} 台設備）",
+            maintenance_id=maintenance_id, module="acceptance",
+        )
+    return {"changed": changed}
+
+
+class TrackUnitsIn(BaseModel):
+    tracked: bool
+    units: list[UnitRef] = Field(min_length=1, max_length=20000)
+
+
+@router.put("/maintenance/{maintenance_id}/indicator/{indicator_type}/track")
+async def put_unit_tracking(
+    maintenance_id: str,
+    indicator_type: str,
+    body: TrackUnitsIn,
+    user: Annotated[dict[str, Any], Depends(require_write())],
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, int]:
+    """關注（或取消關注）幾個驗收單位：關注的固定排在最上面，不影響判定。"""
+    check_maintenance_access(user, maintenance_id)
+    if indicator_type not in acceptance.CHECK_KEYS:
+        raise HTTPException(status_code=400, detail=f"不認得的驗收項目：{indicator_type}")
+    changed = await acceptance.set_tracked(
+        session, maintenance_id, indicator_type,
+        [{"device_id": u.device_id, "part": u.part} for u in body.units], body.tracked,
+    )
+    await session.commit()
+    return {"changed": changed}
 
 
 @router.put("/maintenance/{maintenance_id}/device/{device_ref}/toggle-ignore/{indicator_type}")

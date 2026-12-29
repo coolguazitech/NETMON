@@ -180,3 +180,18 @@ def test_among_plain_ports_the_lowest_layer_wins() -> None:
     # 看不出角色的排在最上面
     found = locate([Seen("core", "Gi1/0/1"), Seen(UPPER, "Gi1/0/2")], {})
     assert str(found.seen) == f"{UPPER} Gi1/0/2"
+
+
+def test_a_small_numbered_channel_is_the_clients_own_once_the_uplink_is_known():
+    """接入層的伺服器自己綁的 Port-Channel 編號很小：上行已經認出來時不當成上行。"""
+    from app.services.client_location import NOT_SWITCH
+
+    sightings = [Seen("agg", "BAGG120", 10), Seen("tor", "BAGG5", 10), Seen("tor", "BAGG1", 10)]
+    count = {("agg", "BAGG120"): 30, ("tor", "BAGG5"): 1, ("tor", "BAGG1"): 200}
+
+    def known(seen):
+        return {("agg", "BAGG120"): DOWN, ("tor", "BAGG1"): UP}.get(seen.port, NOT_SWITCH)
+
+    assert locate(sightings, count, kind_of=known).seen == Seen("tor", "BAGG5", 10)
+    # 沒有鄰居資料時還是照編號的慣例
+    assert locate(sightings, count).seen == Seen("agg", "BAGG120", 10)
