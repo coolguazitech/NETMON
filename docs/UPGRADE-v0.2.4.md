@@ -2,7 +2,7 @@
 
 > **請直接用 v0.2.5，不要用 v0.2.4。** v0.2.4 在很多台設備同時撈完時（例如全部登不進去）會把資料庫連線佔滿，畫面會卡住幾分鐘。v0.2.5 修掉了這個問題，另外多了用 Telnet 登入設備的選項，登入失敗時日誌也會寫出真正的原因。下面的步驟兩版相同，image 版本號換成 v0.2.5 即可。
 
-這一版最大的改變：**版本、ACL、光模組改由系統自己 SSH 登入設備下指令撈取**，不再透過設備 API 服務。所以升級不只是換 image，還要先準備 SSH 帳密和網路。
+這一版最大的改變：**版本、ACL、光模組改由系統自己登入設備（SSH 或 Telnet）下指令撈取**，不再透過設備 API 服務。所以升級不只是換 image，還要先準備登入設備的帳密、決定用 SSH 還是 Telnet、打通網路。
 
 指令以 Kubernetes 為準，`<namespace>` 換成實際的值。用 docker compose 的話見最後一節。
 
@@ -10,11 +10,11 @@
 
 | 要準備的 | 說明 |
 |------|------|
-| SSH 帳密 | 平常登入設備用的帳號密碼（TACACS 帳號也一樣），唯讀權限就夠。系統只下 `display` / `show` 指令 |
-| 網路 | app 的 Pod 要連得到設備的 **TCP 22**。有 NetworkPolicy 或防火牆要開；設備若限制可登入的來源位址，要放行 Pod 出去時用的位址（通常是節點的位址，不是 Pod 的） |
+| 登入設備的帳密 | 平常登入設備用的帳號密碼（TACACS 帳號也一樣），唯讀權限就夠。系統只下 `display` / `show` 指令 |
+| 網路 | app 的 Pod 要連得到設備的 **TCP 22（用 SSH）或 TCP 23（用 Telnet）**，看第 3 步選哪一種。有 NetworkPolicy 或防火牆要開；設備若限制可登入的來源位址，要放行 Pod 出去時用的位址（通常是節點的位址，不是 Pod 的） |
 | image | `netmon-base:v0.2.5` 送進內部 registry 並通過掃描。資料庫的 image 這次沒有變 |
 
-沒有 SSH 帳密就不要升級：版本、ACL、光模組會全部撈不到，系統不會退回舊的撈法。
+沒有登入設備的帳密就不要升級：版本、ACL、光模組會全部撈不到，系統不會退回舊的撈法。
 
 ## 步驟
 
@@ -44,9 +44,32 @@ kubectl -n <namespace> exec netmon-db-0 -- \
 | Cisco 設備登入後還要打 `enable` 才有權限 | `SSH__ENABLE_PASSWORD=<enable 密碼>` |
 | 設備登入時是用「一問一答」的方式問密碼，一般密碼登入被拒絕 | `SSH__KEYBOARD_INTERACTIVE=true` |
 | 想調整同時登入幾台設備（預設 50） | `SSH__MAX_SESSIONS=<數字>` |
-| 設備沒開 SSH、或不讓 Pod 用 SSH 登入，只能 Telnet（v0.2.5 起） | `SSH__PROTOCOL=telnet`；有些設備有 SSH、有些沒有就用 `SSH__PROTOCOL=auto`。Pod 要連得到設備的 TCP 23。Telnet 的帳號密碼在網路上是明碼 |
 
-### 3. 調整 app 的資源
+### 3. 設定登入方式（用 Telnet 的話一定要設）
+
+**預設是 SSH。設備只能用 Telnet 登入時，沒設這一項就全部撈不到。**
+
+在 ConfigMap `netmon-config` 加上 `SSH__PROTOCOL`：
+
+| 值 | 行為 | Pod 要連得到 |
+|------|------|------|
+| `ssh`（預設，不設就是這個） | 全部設備走 SSH | 設備的 TCP 22 |
+| `telnet` | 全部設備走 Telnet | 設備的 TCP 23 |
+| `auto` | 先試 SSH，連不上才改用 Telnet，並記住那台之後直接走 Telnet | 兩個都要 |
+
+```yaml
+# ConfigMap netmon-config
+SSH__PROTOCOL: "telnet"
+```
+
+帳密不用另外設：Telnet 用的也是第 2 步的 `SSH__USERNAME` 和 `SSH__PASSWORD`。
+
+用 Telnet 要知道的兩件事：
+
+- 帳號密碼在網路上是明碼，建議用唯讀的專用帳號。
+- 人工能用 Telnet 登入，不代表 Pod 也能：設備若限制了登入來源，要放行 Pod 出去時用的位址。第 7 步會實際驗證。
+
+### 4. 調整 app 的資源
 
 Deployment `netmon-app` 的 `resources` 改成：
 
@@ -58,13 +81,13 @@ resources:
 
 CPU 不要設上限。SSH 登入的加解密和畫面解析都在 app 的行程裡，CPU 不夠時撈取和畫面都會變慢。
 
-### 4. 換 image
+### 5. 換 image
 
 Deployment `netmon-app` 的 image 改成 `<內部 registry>/<路徑>/netmon-base:v0.2.5` 後套用。副本數維持 1、更新策略維持 `Recreate`。
 
 舊的 Pod 會先停、新的再起來，中間有一小段時間連不上是正常的。
 
-### 5. 確認啟動成功
+### 6. 確認啟動成功
 
 ```bash
 kubectl -n <namespace> get pods
@@ -73,7 +96,7 @@ kubectl -n <namespace> logs deploy/netmon-app | grep -iE "migration|alembic"
 
 日誌出現 `already at latest migration`（或 `Alembic migration completed`）才算成功。畫面左上角產品名稱旁邊的版本號應該是 0.2.5。
 
-### 6. 對真的設備試 SSH（不要跳過）
+### 7. 對真的設備試登入（不要跳過）
 
 HPE、Cisco IOS、Cisco NX-OS 各挑一台，在 Pod 裡跑：
 
@@ -82,7 +105,7 @@ kubectl -n <namespace> exec deploy/netmon-app -- \
   python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>
 ```
 
-它會登入、每個項目下一次指令、登出，每個項目印一行：
+它會照第 3 步設定的方式（SSH 或 Telnet）登入、每個項目下一次指令、登出，每個項目印一行：
 
 ```
 ✓ get_version（display install active）：12 行，0.8 秒
@@ -103,7 +126,7 @@ kubectl -n <namespace> exec deploy/netmon-app -- \
 
 加上 `--show` 會把設備回的畫面印出來，可以用來確認內容對不對。畫面裡有設備設定，不要帶出公司。
 
-### 7. 撈一次，看結果
+### 8. 撈一次，看結果
 
 在畫面上對一個專案按一次撈取，然後確認：
 
@@ -114,7 +137,7 @@ kubectl -n <namespace> exec deploy/netmon-app -- \
 
 500 台設備一次撈取預期在 2 分鐘內做完。明顯超過時，先看日誌裡是哪幾台設備慢或登不進去。
 
-### 8. 收尾
+### 9. 收尾
 
 - 請使用者重新整理瀏覽器（Ctrl+F5）。
 - ConfigMap / Secret 裡舊的 `FETCHER_SOURCE__FAPI__*` 可以移除。留著也不會被用到。
@@ -149,7 +172,8 @@ kubectl -n <namespace> exec -i netmon-db-0 -- \
 | 步驟 | 作法 |
 |------|------|
 | 備份 | 見部署手冊第 5 節 |
-| SSH 帳密 | `.env` 加 `SSH__USERNAME`、`SSH__PASSWORD` |
+| 帳密 | `.env` 加 `SSH__USERNAME`、`SSH__PASSWORD` |
+| 登入方式 | 用 Telnet 的話 `.env` 加 `SSH__PROTOCOL=telnet` |
 | 換 image | `.env` 的 `APP_IMAGE` 改成 v0.2.5，再 `docker compose -f docker-compose.production.yml up -d` |
 | 試 SSH | `docker exec netmon_app python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>` |
 
