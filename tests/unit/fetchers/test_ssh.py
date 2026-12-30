@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 import pytest
 
@@ -30,6 +31,7 @@ class FakeSwitch:
         self.logins = 0
         self.tries = 0             # 送來幾次帳密（對的錯的都算）
         self.slow_login = 0.0      # 登入後過多久才給提示字元
+        self.auth_delay = 0.0      # Telnet：送出密碼後，驗證要多久（TACACS 慢的時候）
         self.live = 0
         self.most_live = 0
         self.logouts = 0
@@ -116,6 +118,7 @@ async def switch(monkeypatch: pytest.MonkeyPatch):
     port = server.sockets[0].getsockname()[1]
     for name, value in {
         "enabled": True, "username": USER, "password": PASSWORD, "enable_password": "", "keyboard_interactive": False, "port": port,
+        "protocol": "ssh",
         "connect_timeout": 5.0, "command_timeout": 5.0, "max_sessions": 2,
         "idle_seconds": 0.2, "rest_seconds": 60.0, "auth_failure_limit": 2,
         "auth_cooldown_seconds": 300,
@@ -416,3 +419,218 @@ def test_every_item_has_a_command_for_every_vendor() -> None:
 def test_an_ssh_error_says_whether_the_device_is_worth_asking_again() -> None:
     assert SshError("x").unresponsive is False
     assert SshError("x", unresponsive=True).unresponsive is True
+
+
+def test_the_reason_keeps_what_comes_after_the_first_line() -> None:
+    from app.fetchers.ssh import _reason
+
+    error = RuntimeError("\nA paramiko SSHException occurred during connection creation:\n\nError reading SSH protocol banner\n\n")
+    assert _reason(error).endswith("connection creation: Error reading SSH protocol banner")
+    assert _reason(RuntimeError("")) == "RuntimeError"
+
+
+# ── Telnet ───────────────────────────────────────────────────────
+
+
+class _TelnetLines:
+    """把 Telnet 連線包成假交換器看得懂的樣子：一次讀一行、寫字串。"""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader, self._writer = reader, writer
+        self._buffer = ""
+        self._skip_lf = False
+        self.stdin = self
+        self.stdout = self
+
+    def write(self, text: str) -> None:
+        self._writer.write(text.encode())
+
+    async def readline(self) -> str:
+        while True:
+            for index, char in enumerate(self._buffer):
+                if char in "\r\n":
+                    line, self._buffer = self._buffer[:index], self._buffer[index + 1:]
+                    if char == "\r":
+                        if self._buffer[:1] in ("\n", "\x00"):
+                            self._buffer = self._buffer[1:]
+                        elif not self._buffer:
+                            self._skip_lf = True
+                    return line
+            data = await self._reader.read(4096)
+            if not data:
+                raise ConnectionError
+            # 客戶端回的 Telnet 協商（IAC 開頭的三個位元組）不是使用者打的字
+            data = re.sub(rb"\xff[\xfb-\xfe].", b"", data, flags=re.S)
+            chunk = data.decode(errors="ignore")
+            if self._skip_lf and chunk[:1] in ("\n", "\x00"):
+                chunk = chunk[1:]
+            self._skip_lf = False
+            self._buffer += chunk
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        try:
+            return await self.readline()
+        except ConnectionError:
+            raise StopAsyncIteration from None
+
+    def exit(self, code: int) -> None:
+        self._writer.close()
+
+
+@pytest.fixture
+async def telnet(switch, monkeypatch: pytest.MonkeyPatch):
+    """同一台假交換器，另外開一個 Telnet 的門：先問帳號密碼，對了才進去。"""
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        lines = _TelnetLines(reader, writer)
+        # 真的設備一連上就先送 Telnet 協商：WILL ECHO、WILL SGA、DO TERMINAL-TYPE
+        writer.write(b"\xff\xfb\x01\xff\xfb\x03\xff\xfd\x18")
+        try:
+            while True:
+                lines.write("\r\nlogin: ")
+                user = await lines.readline()
+                lines.write(user + "\r\nPassword: ")
+                password = await lines.readline()
+                switch.tries += 1
+                if (user, password) == (USER, PASSWORD):
+                    await asyncio.sleep(switch.auth_delay)
+                    break
+                lines.write("\r\nLogin failed\r\n")
+        except ConnectionError:
+            writer.close()
+            return
+        await switch.handle(lines)
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    monkeypatch.setattr(settings.ssh, "telnet_port", server.sockets[0].getsockname()[1])
+    monkeypatch.setattr(settings.ssh, "protocol", "telnet")
+    monkeypatch.setattr("app.fetchers.ssh._telnet_devices", set())
+    yield switch
+    await switch.pool.close_all()
+    server.close()
+
+
+async def test_telnet_logs_in_runs_the_command_and_logs_out(telnet):
+    version, optics = await asyncio.gather(
+        SshFetcher("get_version", telnet.pool).fetch(ctx()),
+        SshFetcher("get_gbic_details", telnet.pool).fetch(ctx()),
+    )
+
+    assert version.success, version.error
+    assert version.raw_output == (
+        "Active packages on slot 1:\n  flash:/boot-r6728.bin\n  flash:/system-r6728.bin"
+    )
+    assert optics.success and len(optics.raw_output.split("\n")) == 60
+    assert (telnet.logins, telnet.most_live) == (1, 1)
+    await telnet.pool.done_with("127.0.0.1")
+    await asyncio.sleep(0.3)
+    assert (telnet.pool.open_sessions, telnet.logouts, telnet.live) == (0, 1, 0)
+
+
+async def test_telnet_the_cisco_way(telnet):
+    telnet.prompt = "SW-1#"
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx(vendor=DeviceType.CISCO_NXOS))
+
+    assert result.success, result.error
+    assert result.raw_output == "Active Packages:\n  cat9k_iosxe.17.09.04a.SPA.bin"
+
+
+async def test_telnet_with_a_wrong_password_says_so(telnet, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings.ssh, "password", "wrong")
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+
+    assert not result.success
+    assert "Telnet 登入沒有成功" in result.error
+    assert telnet.logins == 0 and telnet.pool.open_sessions == 0
+    assert telnet.tries == 1        # 密碼只送一次，不會一直重試
+
+
+async def test_auto_falls_back_to_telnet_when_ssh_is_closed_and_remembers(
+    telnet, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from app.fetchers import ssh as module
+
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(settings.ssh, "port", closed.getsockname()[1])   # 沒人在聽
+    monkeypatch.setattr(settings.ssh, "protocol", "auto")
+
+    first = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+    await telnet.pool.done_with("127.0.0.1")
+    assert first.success, first.error
+    assert module._telnet_devices == {"127.0.0.1"}
+
+    tried: list[bool] = []
+    real = module._connect
+    monkeypatch.setattr(
+        module, "_connect", lambda ip, vendor, telnet: (tried.append(telnet), real(ip, vendor, telnet))[1],
+    )
+    second = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+    assert second.success and tried == [True]      # 第二次不再先試 SSH
+
+
+async def test_auto_uses_ssh_when_ssh_works(telnet, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.fetchers import ssh as module
+
+    monkeypatch.setattr(settings.ssh, "protocol", "auto")
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+
+    assert result.success and module._telnet_devices == set()
+
+
+async def test_auto_does_not_resend_a_refused_password_over_telnet(
+    telnet, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings.ssh, "protocol", "auto")
+    monkeypatch.setattr(settings.ssh, "password", "wrong")
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+
+    assert not result.success and "SSH 登入被拒絕" in result.error
+
+
+async def test_telnet_waits_for_a_slow_login_and_sends_the_password_once(telnet):
+    """驗證慢（TACACS 要幾秒）、登入後還有一段提到 password 和 login 的公告。"""
+    telnet.auth_delay = 2.5
+    telnet.banner = (
+        "\r\n******************************************\r\n"
+        "* Unauthorized login is prohibited.      *\r\n"
+        "* Your password will expire in 30 days.  *\r\n"
+        "******************************************\r\n"
+    )
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+
+    assert result.success, result.error
+    assert telnet.tries == 1
+    # 帳號密碼沒有被當成指令送進設備
+    assert USER not in telnet.commands and PASSWORD not in telnet.commands
+
+
+async def test_telnet_answers_the_comware_continue_question(telnet):
+    telnet.question = "Press Y or ENTER to continue, N to exit."
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+
+    assert result.success, result.error
+    assert telnet.answers == [""]
+
+
+async def test_telnet_hangs_up_on_a_question_it_does_not_know(telnet, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings.ssh, "connect_timeout", 1.5)
+    telnet.question = "Your password has expired. Enter new password: "
+
+    result = await SshFetcher("get_version", telnet.pool).fetch(ctx())
+
+    assert not result.success
+    assert telnet.answers == [] and telnet.commands == []     # 什麼都沒回答
+    await asyncio.sleep(0.2)
+    assert telnet.live == 0

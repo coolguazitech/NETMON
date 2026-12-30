@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from urllib.parse import quote
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -52,6 +52,10 @@ class SshConfig(BaseModel):
     # 設備只收問答式（keyboard-interactive）驗證、而且先試密碼會被它斷線時才開
     keyboard_interactive: bool = False
     port: int = 22
+    # 用什麼登入設備：ssh、telnet，或 auto（先試 SSH，連不上再用 Telnet，並記住這台走 Telnet）。
+    # Telnet 的帳號密碼在網路上是明碼，只在設備沒開 SSH 時用
+    protocol: Literal["ssh", "telnet", "auto"] = "ssh"
+    telnet_port: int = 23
     # 連線＋登入最多等幾秒；一個指令最多等幾秒
     connect_timeout: float = 10.0
     command_timeout: float = 60.0

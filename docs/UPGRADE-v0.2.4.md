@@ -1,4 +1,6 @@
-# 升級到 v0.2.4
+# 升級到 v0.2.4／v0.2.5
+
+> **請直接用 v0.2.5，不要用 v0.2.4。** v0.2.4 在很多台設備同時撈完時（例如全部登不進去）會把資料庫連線佔滿，畫面會卡住幾分鐘。v0.2.5 修掉了這個問題，另外多了用 Telnet 登入設備的選項，登入失敗時日誌也會寫出真正的原因。下面的步驟兩版相同，image 版本號換成 v0.2.5 即可。
 
 這一版最大的改變：**版本、ACL、光模組改由系統自己 SSH 登入設備下指令撈取**，不再透過設備 API 服務。所以升級不只是換 image，還要先準備 SSH 帳密和網路。
 
@@ -10,7 +12,7 @@
 |------|------|
 | SSH 帳密 | 平常登入設備用的帳號密碼（TACACS 帳號也一樣），唯讀權限就夠。系統只下 `display` / `show` 指令 |
 | 網路 | app 的 Pod 要連得到設備的 **TCP 22**。有 NetworkPolicy 或防火牆要開；設備若限制可登入的來源位址，要放行 Pod 出去時用的位址（通常是節點的位址，不是 Pod 的） |
-| image | `netmon-base:v0.2.4` 送進內部 registry 並通過掃描。資料庫的 image 這次沒有變 |
+| image | `netmon-base:v0.2.5` 送進內部 registry 並通過掃描。資料庫的 image 這次沒有變 |
 
 沒有 SSH 帳密就不要升級：版本、ACL、光模組會全部撈不到，系統不會退回舊的撈法。
 
@@ -42,6 +44,7 @@ kubectl -n <namespace> exec netmon-db-0 -- \
 | Cisco 設備登入後還要打 `enable` 才有權限 | `SSH__ENABLE_PASSWORD=<enable 密碼>` |
 | 設備登入時是用「一問一答」的方式問密碼，一般密碼登入被拒絕 | `SSH__KEYBOARD_INTERACTIVE=true` |
 | 想調整同時登入幾台設備（預設 50） | `SSH__MAX_SESSIONS=<數字>` |
+| 設備沒開 SSH、或不讓 Pod 用 SSH 登入，只能 Telnet（v0.2.5 起） | `SSH__PROTOCOL=telnet`；有些設備有 SSH、有些沒有就用 `SSH__PROTOCOL=auto`。Pod 要連得到設備的 TCP 23。Telnet 的帳號密碼在網路上是明碼 |
 
 ### 3. 調整 app 的資源
 
@@ -57,7 +60,7 @@ CPU 不要設上限。SSH 登入的加解密和畫面解析都在 app 的行程�
 
 ### 4. 換 image
 
-Deployment `netmon-app` 的 image 改成 `<內部 registry>/<路徑>/netmon-base:v0.2.4` 後套用。副本數維持 1、更新策略維持 `Recreate`。
+Deployment `netmon-app` 的 image 改成 `<內部 registry>/<路徑>/netmon-base:v0.2.5` 後套用。副本數維持 1、更新策略維持 `Recreate`。
 
 舊的 Pod 會先停、新的再起來，中間有一小段時間連不上是正常的。
 
@@ -68,7 +71,7 @@ kubectl -n <namespace> get pods
 kubectl -n <namespace> logs deploy/netmon-app | grep -iE "migration|alembic"
 ```
 
-日誌出現 `already at latest migration`（或 `Alembic migration completed`）才算成功。畫面左上角產品名稱旁邊的版本號應該是 0.2.4。
+日誌出現 `already at latest migration`（或 `Alembic migration completed`）才算成功。畫面左上角產品名稱旁邊的版本號應該是 0.2.5。
 
 ### 6. 對真的設備試 SSH（不要跳過）
 
@@ -93,7 +96,9 @@ kubectl -n <namespace> exec deploy/netmon-app -- \
 |------|------|
 | 沒有設定 SSH__USERNAME / SSH__PASSWORD | 第 2 步的 Secret 沒有套進 Pod；改完 Secret 要重啟 app |
 | SSH 登入被拒絕：帳號或密碼不對 | 帳密錯；或設備是用一問一答問密碼，試 `SSH__KEYBOARD_INTERACTIVE=true` |
-| SSH 連不上或登入後沒有拿到提示字元 | Pod 到設備的 TCP 22 不通、設備限制了登入來源，或設備登入後多問了系統不認得的問題（冒號後面有原因） |
+| Telnet 登入沒有成功 | 帳密錯；或設備登入時多問了系統不認得的問題。加 `--show` 看不到登入過程，請人工 Telnet 一次，把登入時的畫面記下來 |
+| Telnet 連不上 | Pod 到設備的 TCP 23 不通，或設備限制了登入來源 |
+| SSH 連不上或登入後沒有拿到提示字元 | Pod 到設備的 TCP 22 不通、設備沒開 SSH、設備限制了登入來源，或設備登入後多問了系統不認得的問題（冒號後面有原因）。人工可以 Telnet 的話改設 `SSH__PROTOCOL=telnet` |
 | 指令被設備拒絕 | 帳號權限不夠，或 Cisco 設備需要 `SSH__ENABLE_PASSWORD` |
 
 加上 `--show` 會把設備回的畫面印出來，可以用來確認內容對不對。畫面裡有設備設定，不要帶出公司。
@@ -145,7 +150,7 @@ kubectl -n <namespace> exec -i netmon-db-0 -- \
 |------|------|
 | 備份 | 見部署手冊第 5 節 |
 | SSH 帳密 | `.env` 加 `SSH__USERNAME`、`SSH__PASSWORD` |
-| 換 image | `.env` 的 `APP_IMAGE` 改成 v0.2.4，再 `docker compose -f docker-compose.production.yml up -d` |
+| 換 image | `.env` 的 `APP_IMAGE` 改成 v0.2.5，再 `docker compose -f docker-compose.production.yml up -d` |
 | 試 SSH | `docker exec netmon_app python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>` |
 
 其餘細節見[部署手冊](DEPLOYMENT.md)第 4 節和第 7 節的故障排查。

@@ -117,6 +117,8 @@ SNMP_MOCK=false
 SSH__USERNAME=<平常 SSH 登入設備的帳號（TACACS 帳號也一樣）>
 SSH__PASSWORD=<密碼>
 SSH__MAX_SESSIONS=<同時最多登入幾台設備，預設 50>
+# 設備沒開 SSH 時：telnet，或 auto（先試 SSH，連不上再用 Telnet）。Telnet 的帳密在網路上是明碼
+# SSH__PROTOCOL=telnet
 
 # Ping 服務（每個區域一個網址）
 NMSPING__TOKEN=<token>
@@ -481,6 +483,7 @@ docker compose -f docker-compose.production.yml down
 | AI 設定的測試連線說「看不懂 AI 服務的回應」 | 網址指到的不是發問用的位址（例如登入頁） | 確認網址；可以填到 `/v1` 或完整的 `/chat/completions` |
 | app 起不來，日誌寫模擬資料或資料庫密碼 | 正式環境不允許開模擬資料（`SNMP_MOCK=true`），也不允許資料庫密碼留空或沿用範例值 | 改 `.env` 後重啟 |
 | 版本、ACL、光模組一直沒有資料 | 這三項靠 SSH 登入設備撈：`SSH__USERNAME`／`SSH__PASSWORD` 沒填或不對，或連不到設備的 TCP 22 | 用 `python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>` 對一台設備試，它會說卡在哪一步 |
+| 版本、ACL、光模組寫「SSH 連不上」，但人工可以用 Telnet 登入設備 | 設備沒開 SSH，或不讓這個來源用 SSH | 設 `SSH__PROTOCOL=telnet`（全部走 Telnet）或 `auto`（SSH 連不上的才走 Telnet）後重啟；`ssh_check.py` 也會照這個設定登入 |
 | 某台設備的版本、ACL、光模組寫「先不再問」 | 那台設備沒回應或登不進去，系統 60 秒內不再登入它 | 先確認連得到那台設備的 SSH；下一輪撈取會再試 |
 | 版本、ACL、光模組全部寫「帳號或密碼不對」 | `SSH__USERNAME`／`SSH__PASSWORD` 不對 | 改對後重啟 |
 | 版本、ACL、光模組全部寫「先暫停 SSH」 | 設了 `SSH__AUTH_FAILURE_LIMIT`，而且連續幾台設備拒絕登入 | 確認帳密；不需要這個保護就把它設回 0 |

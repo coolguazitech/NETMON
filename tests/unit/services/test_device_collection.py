@@ -5,6 +5,7 @@ Database tests use a real SQLite database; only the network is faked.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
@@ -776,3 +777,43 @@ async def test_fetcher_does_not_retry_a_request_the_api_is_still_working_on(
 
     assert calls == 1
     assert (result.success, result.unresponsive) == (False, True)
+
+
+async def test_saving_never_takes_more_than_a_third_of_the_database_connections(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "db_pool_size", 3)
+    monkeypatch.setattr(settings, "db_max_overflow", 3)
+    for index in range(1, 13):
+        await add_device(
+            factory, f"10.0.0.{index}", hostname=f"SW-{index:02d}", serial=f"SN-{index}",
+        )
+
+    async def nothing(t: CollectTarget, name: str) -> list[BaseModel]:
+        raise ItemUnsupported(name)   # 每一台都馬上撈完，同時湧進存檔
+
+    inner = session_context(factory)
+    open_now = 0
+    most = 0
+
+    @contextlib.asynccontextmanager
+    async def counted():
+        nonlocal open_now, most
+        async with inner() as session:
+            open_now += 1
+            most = max(most, open_now)
+            try:
+                await asyncio.sleep(0.01)
+                yield session
+            finally:
+                open_now -= 1
+
+    svc = DeviceCollectionService(
+        session_factory=counted, snmp_factory=lambda: nothing, api_factory=lambda http: nothing,
+    )
+    summary = await svc.collect(MID, FAB, "client")
+
+    assert sum(summary.values()) == 12
+    assert most <= 2

@@ -798,6 +798,11 @@ class DeviceCollectionService:
         api_sem = asyncio.Semaphore(
             max(1, settings.ssh.max_sessions) if settings.ssh.enabled else self._api_concurrency
         )
+        # 同時存檔的台數要遠小於資料庫的連線數：很多台同時撈完（例如 SSH 全部馬上失敗）時，
+        # 存檔會把連線全部佔走，畫面和排程就都拿不到連線
+        save_sem = asyncio.Semaphore(
+            max(1, (settings.db_pool_size + settings.db_max_overflow) // 3)
+        )
         snmp = self._snmp_factory()
 
         async with httpx.AsyncClient(
@@ -853,7 +858,8 @@ class DeviceCollectionService:
 
                         await ssh_pool.done_with(target.ip)
                 # 存檔在名額之外，讓下一台可以先開始
-                await self._save(result)
+                async with save_sem:
+                    await self._save(result)
                 return result
 
             tasks = [asyncio.create_task(one(t)) for t in targets]

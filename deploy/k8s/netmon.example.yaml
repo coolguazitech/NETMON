@@ -38,6 +38,9 @@ data:
   # SSH 登入設備：版本、ACL、光模組由系統自己登入設備下指令（帳密在 Secret）。
   # 同時最多登入幾台設備；資源用量見部署文件 3.7
   SSH__MAX_SESSIONS: "50"
+  # 設備沒開 SSH 時改成 "telnet"，或 "auto"（先試 SSH，連不上再用 Telnet）。
+  # Telnet 的帳號密碼在網路上是明碼，Pod 要連得到設備的 TCP 23
+  SSH__PROTOCOL: "ssh"
 
   # Ping 服務：每個區域一行
   NMSPING__BASE_URLS__<區域代碼>: "http://<ping 服務位址>"

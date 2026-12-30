@@ -78,8 +78,80 @@ class SshError(Exception):
 _drivers: dict[str, Any] = {}
 
 
+def _hang_up(conn: Any) -> None:
+    """不說再見直接關連線。"""
+    if getattr(conn, "protocol", "ssh") == "telnet":
+        if conn.remote_conn is not None:
+            conn.remote_conn.close()
+    else:
+        conn.paramiko_cleanup()
+
+
+_ASKS_USER = re.compile(r"(?:user ?name|login|user)\s*:\s*$", re.I)
+_ASKS_PASSWORD = re.compile(r"password\s*:\s*$", re.I)
+_PROMPT = re.compile(r"[>#\]]\s*$")
+_ASKS_TO_CONTINUE = re.compile(r"to continue", re.I)
+
+
+def _telnet_login(conn: Any) -> str:
+    """Telnet 登入：只看畫面最後一行是不是在問帳號或密碼，各只回答一次。
+
+    Netmiko 內建的作法是整段畫面裡有 login、password 字樣就送，公告裡剛好有這些字時
+    會把帳號密碼當成指令送進設備，密碼錯的時候還會一直重試。
+    """
+    from netmiko.exceptions import NetmikoAuthenticationException, NetmikoTimeoutException
+
+    wait = max(1.0, settings.ssh.connect_timeout)
+    deadline = time.monotonic() + wait
+    seen = ""
+    sent_user = sent_password = False
+
+    def refuse(why: str) -> NetmikoAuthenticationException:
+        _hang_up(conn)
+        return NetmikoAuthenticationException(why)
+
+    while time.monotonic() < deadline:
+        try:
+            chunk = conn.read_channel()
+        except EOFError:
+            raise refuse("the device closed the connection during login") from None
+        if not chunk:
+            time.sleep(0.05)
+            continue
+        seen += chunk
+        last = seen.replace("\r", "\n").rsplit("\n", 1)[-1]
+        if _ASKS_PASSWORD.search(last):
+            if sent_password:
+                raise refuse("the device asked for the password again")
+            conn.write_channel(f"{conn.password}\r")
+            sent_password, seen, deadline = True, "", time.monotonic() + wait
+        elif _ASKS_USER.search(last):
+            if sent_user:
+                raise refuse("the device asked for the user name again")
+            conn.write_channel(f"{conn.username}\r")
+            sent_user, seen, deadline = True, "", time.monotonic() + wait
+        elif sent_password and _ASKS_TO_CONTINUE.search(last) and "comware" in conn.device_type:
+            # Comware 登入後可能先問「Press Y or ENTER to continue」
+            conn.write_channel(conn.RETURN)
+            seen, deadline = "", time.monotonic() + wait
+        elif sent_password and _PROMPT.search(last):
+            # 像提示字元：再等一下，確定後面沒有東西了（公告的框線也可能長這樣）
+            time.sleep(0.3)
+            try:
+                more = conn.read_channel()
+            except EOFError:
+                raise refuse("the device closed the connection during login") from None
+            if not more:
+                return seen
+            seen += more
+    _hang_up(conn)
+    if sent_password:
+        raise NetmikoTimeoutException("no prompt after the password was sent")
+    raise NetmikoTimeoutException("the device did not ask for a user name or password")
+
+
 def _driver(platform: str) -> Any:
-    """Netmiko 這個廠牌的驅動，改兩個登入時的行為。"""
+    """Netmiko 這個廠牌的驅動（名稱以 _telnet 結尾的走 Telnet），改兩個登入時的行為。"""
     if platform in _drivers:
         return _drivers[platform]
     import paramiko
@@ -99,6 +171,9 @@ def _driver(platform: str) -> Any:
         def _get_ssh_client_instance(self) -> Any:
             return Client()
 
+        def telnet_login(self, *args: Any, **kwargs: Any) -> str:
+            return _telnet_login(self)
+
         def _try_session_preparation(self, force_data: bool = True) -> None:
             # 登入後沒等到提示字元（例如設備要求先改密碼）：直接掛斷。
             # Netmiko 原本會先送登出指令，那等於對著一個不認得的問題亂回答
@@ -108,34 +183,69 @@ def _driver(platform: str) -> Any:
                     time.sleep(0.1)
                 self.session_preparation()
             except Exception:
-                self.paramiko_cleanup()
+                _hang_up(self)
                 raise
 
     _drivers[platform] = Driver
     return Driver
 
 
-def _login(ip: str, vendor: DeviceType) -> Any:
-    """登入一台交換器（會卡住，要在執行緒裡跑）：等提示字元、關分頁。"""
+def _reason(error: BaseException) -> str:
+    """錯誤訊息縮成一行。Netmiko 的訊息第一行常常只是標題，真正的原因在後面幾行。"""
+    text = " ".join(str(error).split())
+    return f"{type(error).__name__}: {text}"[:240] if text else type(error).__name__
+
+
+# auto 模式下，SSH 連不上、改用 Telnet 登入成功過的設備：之後直接走 Telnet
+_telnet_devices: set[str] = set()
+
+
+def _connect(ip: str, vendor: DeviceType, telnet: bool) -> Any:
     from netmiko.exceptions import NetmikoAuthenticationException
     from paramiko.ssh_exception import AuthenticationException
 
     cfg = settings.ssh
-    platform = _PLATFORM[vendor]
+    platform = _PLATFORM[vendor] + ("_telnet" if telnet else "")
+    how = "Telnet" if telnet else "SSH"
     try:
-        conn = _driver(platform)(
-            device_type=platform, host=ip, port=cfg.port,
+        return _driver(platform)(
+            device_type=platform, host=ip, port=cfg.telnet_port if telnet else cfg.port,
             username=cfg.username, password=cfg.password, secret=cfg.enable_password,
             use_keys=False, allow_agent=False, ssh_strict=False, system_host_keys=False,
             conn_timeout=cfg.connect_timeout, auth_timeout=cfg.connect_timeout,
             banner_timeout=cfg.connect_timeout, keepalive=0,
         )
     except (NetmikoAuthenticationException, AuthenticationException) as e:
+        if telnet:
+            raise SshError(
+                "Telnet 登入沒有成功：帳號或密碼不對，或設備登入時問了系統不認得的問題", refused=True,
+            ) from e
         raise SshError("SSH 登入被拒絕：帳號或密碼不對", refused=True) from e
     except Exception as e:
-        # 訊息只留第一行：Netmiko 的說明很長
-        reason = (str(e).strip().split("\n")[0] or type(e).__name__)[:160]
-        raise SshError(f"SSH 連不上或登入後沒有拿到提示字元：{reason}", unresponsive=True) from e
+        raise SshError(f"{how} 連不上或登入後沒有拿到提示字元：{_reason(e)}", unresponsive=True) from e
+
+
+def _login(ip: str, vendor: DeviceType) -> Any:
+    """登入一台交換器（會卡住，要在執行緒裡跑）：等提示字元、關分頁。"""
+    cfg = settings.ssh
+    if cfg.protocol == "telnet" or (cfg.protocol == "auto" and ip in _telnet_devices):
+        conn = _connect(ip, vendor, telnet=True)
+    elif cfg.protocol == "auto":
+        try:
+            conn = _connect(ip, vendor, telnet=False)
+        except SshError as ssh_error:
+            if ssh_error.refused:
+                raise       # 帳密不對：換一種連法也一樣，不要再送一次
+            try:
+                conn = _connect(ip, vendor, telnet=True)
+            except SshError as telnet_error:
+                raise SshError(
+                    f"{ssh_error}；{telnet_error}",
+                    unresponsive=telnet_error.unresponsive, refused=telnet_error.refused,
+                ) from telnet_error
+            _telnet_devices.add(ip)
+    else:
+        conn = _connect(ip, vendor, telnet=False)
     try:
         if cfg.enable_password and not conn.check_enable_mode():
             conn.enable()
@@ -153,8 +263,7 @@ def _ask(conn: Any, command: str, timeout: float) -> str:
     except ReadTimeout as e:
         raise SshError(f"等了 {timeout:g} 秒，設備沒有回到提示字元", unresponsive=True) from e
     except Exception as e:
-        reason = (str(e).strip().split("\n")[0] or type(e).__name__)[:160]
-        raise SshError(f"連線中斷：{reason}", unresponsive=True) from e
+        raise SshError(f"連線中斷：{_reason(e)}", unresponsive=True) from e
     screen = str(screen or "")
     if _REFUSED.search(screen[:300]):
         raise SshError(f"設備不接受這個指令：{command}（{screen.strip()[:120]}）")
@@ -163,6 +272,17 @@ def _ask(conn: Any, command: str, timeout: float) -> str:
 
 def _logout(conn: Any) -> None:
     """登出再關連線：不留 session 在交換器上。"""
+    if getattr(conn, "protocol", "ssh") == "telnet":
+        try:
+            conn.cleanup()      # 送出登出指令
+            time.sleep(0.2)     # 讓登出指令送到設備
+        except Exception:
+            pass
+        try:
+            _hang_up(conn)
+        except Exception:
+            pass
+        return
     try:
         conn.cleanup()      # 送出登出指令
         # 給設備一點時間自己把 session 收掉，再關連線
