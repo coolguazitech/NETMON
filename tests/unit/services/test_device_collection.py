@@ -817,3 +817,81 @@ async def test_saving_never_takes_more_than_a_third_of_the_database_connections(
 
     assert sum(summary.values()) == 12
     assert most <= 2
+
+
+# ── 登入設備下指令：畫面讀不懂 ─────────────────────────────────────
+
+
+def _direct(monkeypatch: pytest.MonkeyPatch, screen: str, parse) -> dc.CollectFn:  # type: ignore[no-untyped-def]
+    """登入設備下指令的撈法：設備回 screen，解析器是 parse。"""
+    from app.core.config import settings
+    from app.fetchers.base import FetchResult
+    from app.fetchers.registry import FetcherRegistry
+    from app.parsers import parser_registry
+
+    class Fetcher:
+        async def fetch(self, ctx):  # type: ignore[no-untyped-def]
+            return FetchResult(raw_output=screen)
+
+    class Parser:
+        def parse(self, raw):  # type: ignore[no-untyped-def]
+            return parse(raw)
+
+    monkeypatch.setattr(settings.ssh, "enabled", True)
+    monkeypatch.setattr(FetcherRegistry, "__contains__", lambda self, name: True)
+    monkeypatch.setattr(FetcherRegistry, "get_or_raise", lambda self, name: Fetcher())
+    monkeypatch.setattr(parser_registry, "get", lambda **kw: Parser())
+    return dc.make_api_collect(None)
+
+
+async def _unsupported(t: CollectTarget, name: str) -> list[BaseModel]:
+    raise ItemUnsupported(name)
+
+
+async def test_a_screen_the_parser_cannot_read_skips_the_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """登得進設備、指令也下了，回來的畫面讀不懂：跳過這個項目，不算撈取失敗。"""
+    def crash(raw: str) -> list[BaseModel]:
+        raise ValueError("讀不懂")
+
+    api = _direct(monkeypatch, "一些看不懂的字\n第二行", crash)
+    result = await collect_item(target(), "get_static_acl", snmp=_unsupported, api=api)
+
+    assert (result.status, result.error) == ("skipped", None)
+    # 畫面留給 AI 試
+    assert (result.raw, result.parse_problem) == ("一些看不懂的字\n第二行", "error")
+
+
+@pytest.mark.parametrize("screen", [
+    "                 ^\n % Unrecognized command found at '^' position.",
+    "% Invalid input detected at '^' marker.",
+    "Syntax error while parsing 'show something'",
+])
+async def test_a_device_that_rejects_the_command_is_not_saved_as_no_data(
+    monkeypatch: pytest.MonkeyPatch, screen: str,
+) -> None:
+    api = _direct(monkeypatch, screen, lambda raw: [])
+    result = await collect_item(target(), "get_static_acl", snmp=_unsupported, api=api)
+
+    assert (result.status, result.raw) == ("skipped", None)
+
+
+async def test_a_screen_that_is_not_an_answer_to_the_command_is_not_saved_as_no_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """靜態 ACL 的指令一定會列出介面：一行介面都沒有的畫面不是它的答案。"""
+    api = _direct(monkeypatch, "some output nobody has seen before\nline two", lambda raw: [])
+    result = await collect_item(target(), "get_static_acl", snmp=_unsupported, api=api)
+
+    assert result.status == "skipped"
+    assert result.raw and result.parse_problem == "error"      # 留給 AI 試
+
+
+async def test_a_device_that_really_has_nothing_is_still_saved_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _direct(monkeypatch, "interface GigabitEthernet1/0/1\n#", lambda raw: [])
+    result = await collect_item(target(), "get_static_acl", snmp=_unsupported, api=api)
+
+    assert (result.status, result.items) == ("ok", [])

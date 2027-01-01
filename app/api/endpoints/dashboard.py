@@ -96,7 +96,7 @@ async def get_indicator_details(
     其餘是一台設備。
     """
     check_maintenance_access(user, maintenance_id)
-    report = await acceptance.evaluate(session, maintenance_id)
+    report = await acceptance.shared_report(session, maintenance_id)
     check = report["checks"].get(indicator_type)
     if check is None:
         return {"error": f"Unknown indicator type: {indicator_type}"}

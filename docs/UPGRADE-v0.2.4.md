@@ -1,6 +1,13 @@
-# 升級到 v0.2.4／v0.2.5
+# 升級到 v0.2.4／v0.2.5／v0.2.6
 
-> **請直接用 v0.2.5，不要用 v0.2.4。** v0.2.4 在很多台設備同時撈完時（例如全部登不進去）會把資料庫連線佔滿，畫面會卡住幾分鐘。v0.2.5 修掉了這個問題，另外多了用 Telnet 登入設備的選項，登入失敗時日誌也會寫出真正的原因。下面的步驟兩版相同，image 版本號換成 v0.2.5 即可。
+> **請直接用 v0.2.6。** v0.2.4 在很多台設備同時撈完時（例如全部登不進去）會把資料庫連線佔滿，畫面會卡住幾分鐘。v0.2.5 修掉了這個問題，另外多了用 Telnet 登入設備的選項，登入失敗時日誌也會寫出真正的原因。下面的步驟三版相同，image 版本號換成 v0.2.6 即可。
+>
+> v0.2.6 再修了四件事，已經在 v0.2.5 的只要換 image，設定不用動：
+>
+> - 設備不認得某個指令、或回的畫面讀不懂時，只跳過那一項，繼續問下一個指令；不會把讀不懂的畫面存成「沒有資料」
+> - 登入和等指令回應的時間放寬（登入 30 秒、每個指令 120 秒），慢的設備也問得到
+> - 客戶端 Ping：第一輪沒通的再確認 3 個封包；Ping 服務沒回答的 IP 沿用上一輪的結果，連續 3 輪都沒回答才算沒有結果；服務忙不過來時不再一直重送
+> - 多個專案同時撈取、很多人開著畫面時不再變慢（建議資源見 [DEPLOYMENT.md](DEPLOYMENT.md) 3.7 節）
 
 這一版最大的改變：**版本、ACL、光模組改由系統自己登入設備（SSH 或 Telnet）下指令撈取**，不再透過設備 API 服務。所以升級不只是換 image，還要先準備登入設備的帳密、決定用 SSH 還是 Telnet、打通網路。
 
@@ -12,7 +19,7 @@
 |------|------|
 | 登入設備的帳密 | 平常登入設備用的帳號密碼（TACACS 帳號也一樣），唯讀權限就夠。系統只下 `display` / `show` 指令 |
 | 網路 | app 的 Pod 要連得到設備的 **TCP 22（用 SSH）或 TCP 23（用 Telnet）**，看第 3 步選哪一種。有 NetworkPolicy 或防火牆要開；設備若限制可登入的來源位址，要放行 Pod 出去時用的位址（通常是節點的位址，不是 Pod 的） |
-| image | `netmon-base:v0.2.5` 送進內部 registry 並通過掃描。資料庫的 image 這次沒有變 |
+| image | `netmon-base:v0.2.6` 送進內部 registry 並通過掃描。資料庫的 image 這次沒有變 |
 
 沒有登入設備的帳密就不要升級：版本、ACL、光模組會全部撈不到，系統不會退回舊的撈法。
 
@@ -83,7 +90,7 @@ CPU 不要設上限。SSH 登入的加解密和畫面解析都在 app 的行程�
 
 ### 5. 換 image
 
-Deployment `netmon-app` 的 image 改成 `<內部 registry>/<路徑>/netmon-base:v0.2.5` 後套用。副本數維持 1、更新策略維持 `Recreate`。
+Deployment `netmon-app` 的 image 改成 `<內部 registry>/<路徑>/netmon-base:v0.2.6` 後套用。副本數維持 1、更新策略維持 `Recreate`。
 
 舊的 Pod 會先停、新的再起來，中間有一小段時間連不上是正常的。
 
@@ -174,7 +181,7 @@ kubectl -n <namespace> exec -i netmon-db-0 -- \
 | 備份 | 見部署手冊第 5 節 |
 | 帳密 | `.env` 加 `SSH__USERNAME`、`SSH__PASSWORD` |
 | 登入方式 | 用 Telnet 的話 `.env` 加 `SSH__PROTOCOL=telnet` |
-| 換 image | `.env` 的 `APP_IMAGE` 改成 v0.2.5，再 `docker compose -f docker-compose.production.yml up -d` |
+| 換 image | `.env` 的 `APP_IMAGE` 改成 v0.2.6，再 `docker compose -f docker-compose.production.yml up -d` |
 | 試 SSH | `docker exec netmon_app python scripts/ssh_check.py <設備 IP> <hpe|ios|nxos>` |
 
 其餘細節見[部署手冊](DEPLOYMENT.md)第 4 節和第 7 節的故障排查。

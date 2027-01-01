@@ -21,13 +21,13 @@ pytest.importorskip("aiosqlite")
 @pytest.fixture
 def service(db, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     """A ping service that answers like the real one; `down` is what does not answer."""
-    state = {"down": set(), "status": 200, "requests": []}
+    state = {"down": set(), "silent": set(), "status": 200, "requests": []}
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         state["requests"].append(body)
-        if state["status"] != 200:
-            return httpx.Response(state["status"], text="rejected")
+        if state["status"] != 200 or set(body["addresses"]) & state["silent"]:
+            return httpx.Response(state["status"] if state["status"] != 200 else 504, text="rejected")
         return httpx.Response(200, json={"result": {
             ip: {"is_alive": ip not in state["down"]} for ip in body["addresses"]
         }})
@@ -47,6 +47,7 @@ def service(db, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
 
     monkeypatch.setattr("app.services.system_log.write_log", write_log)
     client_ping._last_outcome.clear()
+    client_ping._unanswered.clear()
     ping_service._failure_logged.clear()
     state["logged"] = logged
     return state
@@ -76,9 +77,9 @@ async def test_a_client_that_answers_shows_as_reachable(db, service) -> None:  #
 
     assert result[A] is True
     assert result[B] is None  # 沒有 IP 的不會被 Ping
-    # 一次快照每個 IP 打 20 個封包：收到九成五以上才算通
-    assert service["requests"][0]["count"] == 20
-    assert service["requests"][0]["timeout"] == 1.0
+    # 先快速問一次；通的再打 3 個封包確認
+    assert [r["count"] for r in service["requests"]] == [2, 3]
+    assert service["requests"][1]["timeout"] == 1.0
     assert service["logged"] == ["客戶端 Ping：送出 2 個 IP，Ping 服務回答 2 個，2 個通"]
 
 
@@ -294,3 +295,66 @@ def test_enough_packets_must_come_back_for_a_ping_to_count() -> None:
     }
     # 不要求比例（設備 Ping）：有回就算通
     assert alive(None) == {"1": True, "2": True, "3": True, "4": True, "5": True, "6": False}
+
+
+async def test_only_clients_that_answer_get_the_long_ping(db, service) -> None:  # noqa: F811
+    """不通的 IP 不打很多封包：那種請求要等很久，Ping 服務會逾時。"""
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    asked = lambda: [(r["count"], r["addresses"]) for r in service["requests"]]  # noqa: E731
+
+    await client_ping.ping_clients(MID)
+    first = asked()
+    everyone = first[0][1]
+    assert first == [(2, everyone), (client_ping.PACKETS, everyone)]
+
+    service["requests"].clear()
+    service["down"] = {everyone[0]}
+    await client_ping.ping_clients(MID)
+    assert asked() == [(2, everyone), (client_ping.PACKETS, everyone[1:])]
+
+
+async def test_a_long_ping_that_fails_falls_back_to_the_quick_answer(
+    db, service, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    real = ping_service.ping_addresses
+
+    async def flaky(group, addresses, **kw):
+        return {} if kw.get("count") else await real(group, addresses, **kw)
+
+    monkeypatch.setattr(ping_service, "ping_addresses", flaky)
+
+    assert await client_ping.ping_clients(MID) == 2
+    assert (await shown(db))[A] is True
+
+
+async def test_no_answer_from_the_ping_service_keeps_the_last_answer_for_a_few_rounds(
+    db, service, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    """請求逾時、這一輪沒有答案的 IP 不是不通：沿用上一輪的，連續太多輪才變成沒有結果。"""
+    monkeypatch.setattr(settings.nmsping, "chunk_size", 1)     # 一個 IP 一個請求
+    async with db() as s:
+        await before_maintenance(s)
+        await s.commit()
+    await assemble()
+    await client_ping.ping_clients(MID)
+    assert (await shown(db))[A] is True
+    everyone = sorted({r["addresses"][0] for r in service["requests"]})
+
+    service["silent"] = {everyone[0]}          # A 的 IP 這幾輪 Ping 服務都答不出來
+    for _ in range(client_ping.CARRY_ROUNDS):
+        await client_ping.ping_clients(MID)
+        assert (await shown(db))[A] is True
+    await client_ping.ping_clients(MID)
+    assert (await shown(db))[A] is None
+
+    service["silent"] = set()                  # 服務恢復：照實際的答案
+    service["down"] = {everyone[0]}
+    await client_ping.ping_clients(MID)
+    assert (await shown(db))[A] is False

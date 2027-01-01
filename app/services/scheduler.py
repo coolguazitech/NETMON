@@ -157,9 +157,12 @@ class SchedulerService:
             return
 
         t0 = _time.monotonic()
+        from app.core.shared import forget
+
         for maintenance_id in maintenance_ids:
             try:
                 await action(maintenance_id)
+                forget(maintenance_id)      # 這個專案的資料更新了：畫面不要再拿之前算好的
             except Exception as e:
                 logger.error("%s failed for %s: %s", job, maintenance_id, e)
                 await _log(

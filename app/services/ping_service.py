@@ -73,6 +73,9 @@ def pingable(address: str) -> bool:
     )
 
 
+# 一批 IP 裡失敗的請求到這麼多個、而且是成功的兩倍以上，就不再送剩下的
+GIVE_UP_AFTER = 8
+
 # 連線到 Ping 服務本身的逾時（秒）
 CONNECT_TIMEOUT = 5.0
 
@@ -205,9 +208,14 @@ async def ping_addresses(
     failures: list[str] = []
 
     budget = [SPLIT_BUDGET]
+    # [成功幾個請求, 失敗幾個]：失敗的比成功的多很多，表示服務答不出來了，剩下的不再送。
+    # 不然每個請求都等到逾時，幾百個請求排下來，一輪 Ping 要等幾十分鐘，後面的工作全卡住
+    score = [0, 0]
 
     async def one(chunk: list[str]) -> None:
         async with slots:
+            if score[1] >= GIVE_UP_AFTER and score[1] > 2 * score[0]:
+                return
             try:
                 resp = await client.post(
                     url,
@@ -230,9 +238,15 @@ async def ping_addresses(
                     tenant_group.value, len(chunk), e,
                 )
                 failures.append(_why(e))
-                rejected = isinstance(e, httpx.HTTPStatusError)
+                score[1] += 1
+                # 502／503／504 是 Ping 服務忙不過來，不是位址有問題：拆開再送只會更忙
+                rejected = (
+                    isinstance(e, httpx.HTTPStatusError)
+                    and e.response.status_code not in (502, 503, 504)
+                )
             else:
                 rejected = None
+                score[0] += 1
         if rejected is not None:
             # 被退回（不是連不上）：可能只是其中一個位址有問題，拆開再送，
             # 其他位址才不會跟著沒有結果

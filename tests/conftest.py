@@ -15,6 +15,8 @@ os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-testing")
 os.environ.setdefault("MOCK_SERVER_URL", "http://localhost:9999")
 # 測試不登入設備；要測 SSH 的測試自己打開
 os.environ.setdefault("SSH__ENABLED", "false")
+# 測試裡直接改資料庫再讀：不要拿到幾秒前算好的結果
+os.environ.setdefault("PAGE_SHARE_SECONDS", "0")
 
 RAW_DATA_DIR = Path(__file__).parent.parent / "test_data" / "raw"
 

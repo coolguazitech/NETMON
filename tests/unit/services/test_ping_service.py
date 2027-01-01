@@ -215,3 +215,84 @@ async def test_addresses_that_cannot_be_pinged_are_not_sent(fab_url: str) -> Non
 
     assert sent == ["10.0.0.1"]
     assert result == {"10.0.0.1": True}
+
+
+async def test_a_busy_service_is_not_sent_more_requests(
+    fab_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """504 是 Ping 服務忙不過來：拆開再送只會讓它更忙。"""
+    ping_service._failure_logged.clear()
+
+    async def write_log(**entry) -> None:
+        pass
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(504)
+
+    ips = [f"10.0.0.{i + 1}" for i in range(200)]
+    async with _client(handler) as http:
+        assert await ping_addresses(TenantGroup.F12, ips, http=http) == {}
+
+    assert 0 < calls <= -(-200 // settings.nmsping.chunk_size)     # 沒有拆開多送
+
+
+@pytest.mark.asyncio
+async def test_a_service_that_keeps_failing_is_not_sent_the_rest(
+    fab_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """服務答不出來時，剩下的幾百個請求不再一個一個等到逾時。"""
+    monkeypatch.setattr(settings.nmsping, "chunk_size", 1)
+    ping_service._failure_logged.clear()
+
+    async def write_log(**entry) -> None:
+        pass
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(504, text="Gateway Time-out")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        result = await ping_addresses(
+            TenantGroup.F12, [f"10.0.{n // 250}.{n % 250 + 1}" for n in range(400)], http=http,
+        )
+
+    assert result == {}
+    assert 0 < len(asked) <= ping_service.GIVE_UP_AFTER + settings.nmsping.chunk_concurrency
+
+
+@pytest.mark.asyncio
+async def test_a_few_failures_do_not_stop_the_rest(
+    fab_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings.nmsping, "chunk_size", 1)
+    ping_service._failure_logged.clear()
+
+    async def write_log(**entry) -> None:
+        pass
+
+    monkeypatch.setattr("app.services.system_log.write_log", write_log)
+    seen = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        seen[0] += 1
+        if seen[0] % 4 == 0:
+            return httpx.Response(504, text="Gateway Time-out")
+        ip = _json.loads(request.content)["addresses"][0]
+        return httpx.Response(200, json={"result": {ip: {"is_alive": True}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        result = await ping_addresses(
+            TenantGroup.F12, [f"10.0.0.{n + 1}" for n in range(200)], http=http,
+        )
+
+    assert seen[0] == 200 and len(result) == 150

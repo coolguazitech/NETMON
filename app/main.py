@@ -228,6 +228,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await setup_scheduled_jobs(fetcher_config.get("jobs", []))
     logger.info("Scheduler started")
 
+    # 一個專案幾千個客戶端，一次請求會產生幾十萬個物件；預設每 700 個就掃一次垃圾，
+    # 大半的 CPU 會花在反覆掃同一批還在用的物件上。啟動時載入的東西不會再變，不用再掃
+    import gc
+
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(20000, 20, 50)
+
     yield
 
     # Shutdown
@@ -314,6 +322,10 @@ def create_app() -> FastAPI:
             allow_methods=["*"],
             allow_headers=["*"],
         )
+
+    from app.core.shared import ForgetOnWrite
+
+    app.add_middleware(ForgetOnWrite)
 
     # Global exception handler for database integrity errors
     @app.exception_handler(IntegrityError)

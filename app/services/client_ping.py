@@ -1,9 +1,15 @@
 """
 Client Ping：每次快照時 Ping 專案 MAC 清單裡有 IP 的 Client，結果存入 ping 紀錄。
 
-不是一直在跑：一次快照 Ping 一輪，每個 IP 打好幾個封包，收到的比例夠高才算通
-（偶爾掉封包、網路抖一下不會被當成通，紅燈才有意義）。案件上的 Ping 狀態由
-Client 拼裝統一更新。要盯著某一個客戶端看，用明細裡的即時 Ping。
+不是一直在跑：一次快照 Ping 一輪，分兩段：
+
+1. 先每個 IP 打兩個封包，很快知道誰通誰不通。
+2. 通的再打三個封包確認，三個都收到才算通（剛好碰上一次回應的不會被當成通）。
+
+不通的 IP 不進第二段：對不通的 IP 每個封包都要等到逾時，請求一久 Ping 服務會逾時，
+同一個請求裡其他通的 IP 也跟著沒有結果。第二段沒有回答的 IP 用第一段
+的結果。整個請求失敗、這一輪完全沒有答案的 IP 沿用上一輪的答案（最多連續幾輪）：
+沒回答不等於不通。案件上的 Ping 狀態由 Client 拼裝統一更新。要盯著某一個客戶端看，用明細裡的即時 Ping。
 """
 from __future__ import annotations
 
@@ -16,11 +22,16 @@ from app.parsers.protocols import PingResultData
 
 logger = logging.getLogger(__name__)
 
-# 一次快照每個 IP 打幾個封包、每個等多久、收到幾成才算通
-PACKETS = 20
+# 第二段：每個 IP 再打幾個封包、每個等多久、收到幾成才算通（三個都要收到）
+PACKETS = 3
 PACKET_TIMEOUT = 1.0
-MIN_RATIO = 0.95
+MIN_RATIO = 1.0
 
+
+# Ping 服務這一輪沒回答的 IP（請求逾時、被退回）不是「不通」：沿用上一輪的答案。
+# 連續這麼多輪都沒回答才當成沒有結果，免得服務一直答不出來時，壞掉的客戶端永遠顯示成通的
+CARRY_ROUNDS = 3
+_unanswered: dict[tuple[str, str], int] = {}
 
 # 每個專案上一次的結果是哪一種；變了才寫一筆系統紀錄
 _last_outcome: dict[tuple[str, str], str] = {}
@@ -87,16 +98,32 @@ async def ping_clients(maintenance_id: str) -> int:
 
     answered = 0
     for tenant_group, ips in groups.items():
-        results = await ping_addresses(
-            tenant_group, sorted(ips),
-            count=PACKETS, timeout=PACKET_TIMEOUT, min_ratio=MIN_RATIO,
-        )
+        results = await ping_addresses(tenant_group, sorted(ips))
+        alive = sorted(ip for ip, ok in results.items() if ok)
+        if alive:
+            results.update(await ping_addresses(
+                tenant_group, alive,
+                count=PACKETS, timeout=PACKET_TIMEOUT, min_ratio=MIN_RATIO,
+            ))
         await _note(maintenance_id, tenant_group, len(ips), results)
         if not results:
             continue
         answered += len(results)
         async with get_session_context() as session:
-            await get_typed_repo("nms_ping", session).save_batch(
+            repo = get_typed_repo("nms_ping", session)
+            for ip in results:
+                _unanswered.pop((maintenance_id, ip), None)
+            silent = ips - results.keys()
+            if silent:
+                before = {
+                    r.target: r.is_reachable
+                    for r in await repo.get_latest_per_device(maintenance_id)
+                }
+                for ip in silent:
+                    rounds = _unanswered[maintenance_id, ip] = _unanswered.get((maintenance_id, ip), 0) + 1
+                    if rounds <= CARRY_ROUNDS and ip in before:
+                        results[ip] = before[ip]
+            await repo.save_batch(
                 switch_hostname=f"__CLIENT_PING_{tenant_group.value}__",
                 raw_data=None,
                 parsed_items=[

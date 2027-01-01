@@ -17,6 +17,8 @@ from app.api.endpoints.auth import (
     require_write,
 )
 from app.core import roles
+from app.core.config import settings
+from app.core.shared import shared
 from app.core.enums import TenantGroup
 from app.db.base import get_async_session
 from app.db.models import CollectionRun, Device
@@ -246,6 +248,14 @@ async def get_inventory(
 ) -> InventoryOut:
     """設備清冊 + 最近一次探索的進度。前端在探索進行中輪詢這一支即可。"""
     check_maintenance_access(user, maintenance_id)
+    # 撈取中每個開著這一頁的人每 2 秒問一次：同一秒內問的人共用同一份
+    return await shared(
+        ("inventory", maintenance_id), min(1.0, settings.page_share_seconds),
+        lambda: _inventory(session, maintenance_id),
+    )
+
+
+async def _inventory(session: AsyncSession, maintenance_id: str) -> InventoryOut:
     maintenance = await inventory.get_maintenance(session, maintenance_id)
     if maintenance is None:
         raise HTTPException(status_code=404, detail="專案不存在")
@@ -658,6 +668,13 @@ async def get_summary(
     比清冊本身重，所以獨立一支：前端在載入時和每次撈取結束後各抓一次即可。
     """
     check_maintenance_access(user, maintenance_id)
+    return await shared(
+        ("inventory-summary", maintenance_id), settings.page_share_seconds,
+        lambda: _summary(session, maintenance_id),
+    )
+
+
+async def _summary(session: AsyncSession, maintenance_id: str) -> dict[int, dict[str, Any]]:
     summary = await device_data.inventory_summary(session, maintenance_id)
 
     # 版本是否符合標準：規則能判的當場判，要問 AI 的在背景問，下次輪詢就有答案
@@ -681,7 +698,7 @@ async def get_summary(
             summary[device_id]["error_growing"] = len(grown)
 
     # 每台設備每個驗收項目的結果：這一頁的顏色照這個標，和「總覽」才會一致
-    report = await acceptance.evaluate(session, maintenance_id)
+    report = await acceptance.shared_report(session, maintenance_id)
     for entry in summary.values():
         entry["accept"] = {}   # 沒有列在某個項目裡 = 那個項目對這台沒有意見
     for key, check in (report.get("checks") or {}).items():

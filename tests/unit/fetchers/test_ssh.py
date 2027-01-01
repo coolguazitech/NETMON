@@ -32,6 +32,8 @@ class FakeSwitch:
         self.tries = 0             # 送來幾次帳密（對的錯的都算）
         self.slow_login = 0.0      # 登入後過多久才給提示字元
         self.auth_delay = 0.0      # Telnet：送出密碼後，驗證要多久（TACACS 慢的時候）
+        self.paging = False        # 關分頁的指令這台不認得：畫面一頁一頁給，要按鍵才有下一頁
+        self.pages = 0
         self.live = 0
         self.most_live = 0
         self.logouts = 0
@@ -42,6 +44,9 @@ class FakeSwitch:
                 f"Ten-GigabitEthernet1/0/{n} transceiver diagnostic information:" for n in range(1, 61)
             ),
         }
+
+    # 設備說沒有這個指令時的畫面：一行指著出錯位置的 ^，再一行說明
+    unknown = "                 ^\r\n % Unrecognized command found at '^' position.\r\n"
 
     async def handle(self, process) -> None:
         self.logins += 1
@@ -67,13 +72,27 @@ class FakeSwitch:
                     self.logouts += 1
                     break
                 if command.startswith(("screen-length", "terminal ")):
-                    process.stdout.write(self.prompt)
+                    if self.paging:
+                        process.stdout.write(self.unknown + self.prompt)
+                    else:
+                        process.stdout.write(self.prompt)
                     continue
                 if self.delay:
                     await asyncio.sleep(self.delay)
                 screen = self.screens.get(command)
                 if screen is None:
-                    process.stdout.write("% Unrecognized command found at '^' position.\r\n" + self.prompt)
+                    process.stdout.write(self.unknown + self.prompt)
+                    continue
+                if self.paging:
+                    lines = screen.split("\n")
+                    for start in range(0, len(lines), 20):
+                        if start:
+                            process.stdout.write("  ---- More ----")
+                            await process.stdin.read(1)
+                            self.pages += 1
+                            process.stdout.write("\x1b[16D                \x1b[16D")
+                        process.stdout.write("\r\n".join(lines[start:start + 20]) + "\r\n")
+                    process.stdout.write(self.prompt)
                     continue
                 process.stdout.write(screen.replace("\n", "\r\n") + "\r\n" + self.prompt)
         except (asyncssh.BreakReceived, asyncssh.TerminalSizeChanged, ConnectionError):
@@ -226,11 +245,10 @@ async def test_a_question_nobody_expected_fails_and_hangs_up_instead_of_waiting_
     assert switch.commands == []
 
 
-async def test_a_command_the_device_refuses_is_an_error_not_empty_data(switch):
+async def test_a_command_the_device_refuses_still_hands_back_the_screen(switch):
     result = await SshFetcher("get_dynamic_acl", switch.pool).fetch(ctx())
 
-    assert not result.success and not result.unresponsive
-    assert "設備不接受這個指令：display mac-authentication connection" in result.error
+    assert result.success and "Unrecognized command" in result.raw_output
 
 
 async def test_a_device_that_does_not_answer_is_left_alone_for_a_while(switch, monkeypatch):
@@ -467,6 +485,15 @@ class _TelnetLines:
             self._skip_lf = False
             self._buffer += chunk
 
+    async def read(self, n: int) -> str:
+        while not self._buffer:
+            data = await self._reader.read(4096)
+            if not data:
+                raise ConnectionError
+            self._buffer += re.sub(rb"\xff[\xfb-\xfe].", b"", data, flags=re.S).decode(errors="ignore")
+        text, self._buffer = self._buffer[:n], self._buffer[n:]
+        return text
+
     def __aiter__(self):
         return self
 
@@ -634,3 +661,41 @@ async def test_telnet_hangs_up_on_a_question_it_does_not_know(telnet, monkeypatc
     assert telnet.answers == [] and telnet.commands == []     # 什麼都沒回答
     await asyncio.sleep(0.2)
     assert telnet.live == 0
+
+
+# ── 設備回的不是預期的畫面 ───────────────────────────────────────
+
+
+async def test_a_device_that_pages_its_output_is_paged_through(switch):
+    """關分頁的指令這台不認得：畫面停在 More，要自己按下一頁，不能等到逾時。"""
+    switch.paging = True
+    started = asyncio.get_running_loop().time()
+
+    result = await SshFetcher("get_gbic_details", switch.pool).fetch(ctx())
+
+    assert result.success, result.error
+    lines = result.raw_output.split("\n")
+    assert len(lines) == 60 and switch.pages == 2
+    # More 那一行和擦掉它的控制碼都不留在畫面裡，每一行都從第一個字開始
+    assert all(line.startswith("Ten-GigabitEthernet1/0/") for line in lines)
+    assert asyncio.get_running_loop().time() - started < 4
+
+
+async def test_telnet_pages_through_too(telnet):
+    telnet.paging = True
+
+    result = await SshFetcher("get_gbic_details", telnet.pool).fetch(ctx())
+
+    assert result.success, result.error
+    assert len(result.raw_output.split("\n")) == 60
+
+
+async def test_an_unknown_command_comes_back_at_once_and_the_next_one_still_works(switch):
+    started = asyncio.get_running_loop().time()
+
+    acl = await SshFetcher("get_dynamic_acl", switch.pool).fetch(ctx())
+    version = await SshFetcher("get_version", switch.pool).fetch(ctx())
+
+    assert acl.success and version.success
+    assert switch.logins == 1                       # 同一條連線繼續用
+    assert asyncio.get_running_loop().time() - started < 4

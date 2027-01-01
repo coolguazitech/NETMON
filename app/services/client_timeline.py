@@ -908,12 +908,24 @@ async def list_clients(
     filters: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Client 清單：最嚴重的排最前，每列帶最近幾次快照的 Ping 燈號。"""
-    facets: dict[str, int] = {}
-    rows, counts = await _ranked(session, maintenance_id, search, status, filters, facets)
+    from app.core.config import settings
+    from app.core.shared import shared
+
+    async def ranked() -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int]]:
+        found: dict[str, int] = {}
+        rows, counts = await _ranked(session, maintenance_id, search, status, filters, found)
+        return rows, counts, found
+
+    # 排序要把整個專案的 Client 都算過一遍：同樣條件的人共用同一份
+    rows, counts, facets = await shared(
+        ("clients", maintenance_id, search, status, tuple(sorted((filters or {}).items()))),
+        settings.page_share_seconds, ranked,
+    )
     total = len(rows)
     limit = max(1, min(limit, 200))
     page = max(1, page)
-    visible = rows[(page - 1) * limit: page * limit]
+    # 下面會往每一列加欄位，共用的那一份不能動
+    visible = [dict(row) for row in rows[(page - 1) * limit: page * limit]]
 
     all_times = await snapshot_times(session, maintenance_id)
     times = all_times[-max(1, columns):]

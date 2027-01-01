@@ -37,7 +37,8 @@ bash scripts/security_scan.sh tree
 
 echo ""
 echo "=== Step 2/4: Build ${FULL_TAG} (linux/amd64) ==="
-docker buildx build --platform linux/amd64 --pull \
+# NO_CACHE=1：不用舊的 layer。系統套件出了修補版、掃描卻還掃到舊版時用
+docker buildx build --platform linux/amd64 --pull ${NO_CACHE:+--no-cache} \
     -f "${DOCKERFILE}" \
     --build-arg "APP_VERSION=${VERSION}" \
     -t "${FULL_TAG}" \

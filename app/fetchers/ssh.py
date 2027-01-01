@@ -66,10 +66,30 @@ _REFUSED = re.compile(
 )
 
 
+# 這個指令的答案裡一定會有的字（指令本身就是篩出這些行）：一個都沒有，就表示這個畫面
+# 不是在回答這個指令，不能當成「這台沒有資料」
+_ANSWER: dict[str, re.Pattern[str]] = {
+    "get_static_acl": re.compile(r"^\s*interface\s", re.I | re.M),
+}
+
+
+def answers(item: str, screen: str) -> bool:
+    """畫面像不像這個項目的答案。沒有辦法判斷的項目一律當成像。"""
+    expected = _ANSWER.get(item)
+    return expected is None or bool(expected.search(screen))
+
+
+def rejected(screen: str) -> bool:
+    """畫面開頭像是設備在說「這個指令不能下」。只在解析不出資料時拿來參考。"""
+    return bool(_REFUSED.search(screen[:300]))
+
+
 class SshError(Exception):
     """SSH 撈取失敗。unresponsive：這台短時間內再問也一樣。refused：設備不讓這個帳號登入。"""
 
-    def __init__(self, message: str, unresponsive: bool = False, refused: bool = False) -> None:
+    def __init__(
+        self, message: str, unresponsive: bool = False, refused: bool = False,
+    ) -> None:
         super().__init__(message)
         self.unresponsive = unresponsive
         self.refused = refused
@@ -255,18 +275,56 @@ def _login(ip: str, vendor: DeviceType) -> Any:
     return conn
 
 
-def _ask(conn: Any, command: str, timeout: float) -> str:
-    from netmiko.exceptions import ReadTimeout
+# 設備一頁一頁給、等人按鍵才給下一頁（關分頁的指令這台不支援或沒權限時會這樣）
+_MORE = re.compile(r"[ \t]*(?:-{2,} ?More ?-{2,}|<--- More --->)[ \t]*", re.I)
+# 按了鍵之後，設備把「More」那一行擦掉用的控制碼
+_ERASE = re.compile(r"\x1b\[\d*D *\x1b\[\d*D|\x08+ *\x08+|\r +\r")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
+
+def _prompt_line(conn: Any) -> re.Pattern[str]:
+    return re.compile(rf"^[<\[]?{re.escape(conn.base_prompt)}[^\r\n]{{0,40}}[>#\]]\s*$")
+
+
+def _ask(conn: Any, command: str, timeout: float) -> str:
+    """下一個指令，讀到提示字元回來為止。設備一頁一頁給的話自己按下一頁。
+
+    不管設備回什麼（正常畫面、說沒有這個指令、分頁）都要在時限內結束，不能卡住。
+    畫面讀不讀得懂不在這裡判斷：有回到提示字元就把畫面交出去。
+    """
+    prompt = _prompt_line(conn)
+    echo = command[:20]
+    deadline = time.monotonic() + timeout
+    seen = ""
     try:
-        screen = conn.send_command(command, read_timeout=timeout, strip_prompt=True, strip_command=True)
-    except ReadTimeout as e:
-        raise SshError(f"等了 {timeout:g} 秒，設備沒有回到提示字元", unresponsive=True) from e
+        conn.clear_buffer()
+        conn.write_channel(conn.normalize_cmd(command))
+        while True:
+            if time.monotonic() >= deadline:
+                raise SshError(f"等了 {timeout:g} 秒，設備沒有回到提示字元", unresponsive=True)
+            chunk = conn.read_channel()
+            if not chunk:
+                time.sleep(0.02)
+                continue
+            seen += chunk
+            tail = seen[-80:]
+            if _MORE.search(tail):
+                seen = seen[:-80] + _MORE.sub("", tail)
+                conn.write_channel(" ")
+                continue
+            last = seen.replace("\r", "\n").rsplit("\n", 1)[-1]
+            # 要先看到自己下的指令被回顯，才認提示字元：上一個指令留下來的提示字元不算
+            if echo in seen and "\n" in seen[seen.index(echo):] and prompt.match(_ANSI.sub("", last)):
+                break
+    except SshError:
+        raise
     except Exception as e:
         raise SshError(f"連線中斷：{_reason(e)}", unresponsive=True) from e
-    screen = str(screen or "")
-    if _REFUSED.search(screen[:300]):
-        raise SshError(f"設備不接受這個指令：{command}（{screen.strip()[:120]}）")
+    screen = _ANSI.sub("", _ERASE.sub("", seen)).replace("\r\n", "\n").replace("\r", "\n")
+    # 第一行是回顯的指令、最後一行是提示字元
+    screen = screen[screen.index(echo):]
+    screen = screen.split("\n", 1)[1] if "\n" in screen else ""
+    screen = screen.rsplit("\n", 1)[0] if "\n" in screen else ""
     return screen
 
 

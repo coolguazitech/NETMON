@@ -178,7 +178,14 @@ class DeviceCollectResult:
 
 
 class ItemUnsupported(Exception):
-    """這個項目無法用這種方式撈（沒有採集器 / 沒設定端點 / 沒有解析器）。"""
+    """這個項目無法用這種方式撈（沒有採集器 / 沒設定端點 / 沒有解析器 / 設備回的畫面讀不懂）。
+
+    raw：讀不懂的那份畫面，留給 AI 試。
+    """
+
+    def __init__(self, message: str, raw: str | None = None) -> None:
+        super().__init__(message)
+        self.raw = raw
 
 
 class ParseFailed(Exception):
@@ -258,9 +265,10 @@ def make_api_collect(http: Any) -> CollectFn:
     from app.parsers import parser_registry
 
     async def collect(target: CollectTarget, api_name: str) -> list[BaseModel]:
-        from app.fetchers.ssh import uses_ssh
+        from app.fetchers.ssh import answers, rejected, uses_ssh
 
-        if not uses_ssh(api_name) and not getattr(settings.fetcher_endpoint, api_name, ""):
+        direct = uses_ssh(api_name)
+        if not direct and not getattr(settings.fetcher_endpoint, api_name, ""):
             raise ItemUnsupported(f"{api_name}: 未設定 API 端點")
         if api_name not in fetcher_registry:
             raise ItemUnsupported(f"{api_name}: fetcher 未註冊")
@@ -292,9 +300,22 @@ def make_api_collect(http: Any) -> CollectFn:
         try:
             items = ApiItems(unique_items(parser.parse(result.raw_output)))
         except Exception as e:
+            if direct:
+                # 登得進設備、指令也下了，只是回來的畫面讀不懂（多半是這台不支援這個指令）：
+                # 這台就當沒有這個項目，不算撈取失敗，其他項目照問
+                logger.info("%s %s: 畫面讀不懂，跳過（%s: %s）", target.ip, api_name, type(e).__name__, e)
+                raise ItemUnsupported(f"{api_name}: 畫面讀不懂", raw=raw) from e
             if raw:
                 raise ParseFailed(raw, e) from e
             raise
+        if direct and not items and raw and rejected(raw):
+            # 沒讀出資料，而且畫面是設備在說指令不能下：不能當成「這台沒有資料」存起來
+            logger.info("%s %s: 設備不接受這個指令，跳過", target.ip, api_name)
+            raise ItemUnsupported(f"{api_name}: 設備不接受這個指令")
+        if direct and not items and raw and raw.strip() and not answers(api_name, raw):
+            # 沒讀出資料，畫面也不像這個指令的答案：一樣不能當成「這台沒有資料」
+            logger.info("%s %s: 畫面不像這個指令的答案，跳過", target.ip, api_name)
+            raise ItemUnsupported(f"{api_name}: 畫面不像這個指令的答案", raw=raw)
         items.raw = raw
         return items
 
@@ -338,7 +359,8 @@ async def collect_item(
         fn = snmp if method == "snmp" else api
         try:
             items = await fn(target, api_name)
-        except ItemUnsupported:
+        except ItemUnsupported as e:
+            unparsed = e.raw or unparsed
             continue
         except Exception as e:
             if isinstance(e, ParseFailed):
@@ -370,7 +392,10 @@ async def collect_item(
             empty.parse_problem = "empty"
         return empty
     if not errors:  # 沒有任何方式可以撈這個項目
-        return ItemResult(api_name=api_name, status="skipped")
+        return ItemResult(
+            api_name=api_name, status="skipped",
+            raw=unparsed, parse_problem="error" if unparsed else None,
+        )
     return ItemResult(
         api_name=api_name, status="failed", error="；".join(errors)[:1000],
         raw=unparsed, parse_problem="error" if unparsed else None,

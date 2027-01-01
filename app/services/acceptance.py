@@ -1128,6 +1128,17 @@ def _summary_text(check: dict[str, Any]) -> str:
     return text
 
 
+async def shared_report(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
+    """給畫面用的驗收結果：幾秒內大家共用同一份（見 app.core.shared）。只能讀，不能改它的內容。"""
+    from app.core.config import settings
+    from app.core.shared import shared
+
+    return await shared(
+        ("report", maintenance_id), settings.page_share_seconds,
+        lambda: evaluate(session, maintenance_id),
+    )
+
+
 def summary_of(report: dict[str, Any]) -> dict[str, Any]:
     """首頁摘要：設備驗收各項目、Client 驗收、還沒完成的設定。"""
     indicators = {
@@ -1157,4 +1168,4 @@ def summary_of(report: dict[str, Any]) -> dict[str, Any]:
 
 
 async def dashboard_summary(session: AsyncSession, maintenance_id: str) -> dict[str, Any]:
-    return summary_of(await evaluate(session, maintenance_id))
+    return summary_of(await shared_report(session, maintenance_id))

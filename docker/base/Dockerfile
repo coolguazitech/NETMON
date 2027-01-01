@@ -170,4 +170,6 @@ EXPOSE 8000
 ENTRYPOINT ["/sbin/tini", "--", "/app/entrypoint.sh"]
 
 # 啟動指令
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 閒置連線留 75 秒（預設 5 秒）：前面的 Ingress／負載平衡器會重複用同一條連線，
+# 這邊先關掉的話，它下一個請求剛好送到已關的連線上，使用者就會看到 502
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "75"]

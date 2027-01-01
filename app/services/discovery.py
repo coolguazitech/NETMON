@@ -795,6 +795,9 @@ class DiscoveryService:
                 )
         except Exception:
             logger.exception("Could not record final state of run %d", run_id)
+        from app.core.shared import forget
+
+        forget()      # 撈完一輪：畫面不要再拿之前算好的
 
 
 async def mark_interrupted_runs(

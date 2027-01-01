@@ -57,8 +57,8 @@ class SshConfig(BaseModel):
     protocol: Literal["ssh", "telnet", "auto"] = "ssh"
     telnet_port: int = 23
     # 連線＋登入最多等幾秒；一個指令最多等幾秒
-    connect_timeout: float = 10.0
-    command_timeout: float = 60.0
+    connect_timeout: float = 30.0
+    command_timeout: float = 120.0
     # 全部設備加起來同時最多幾條連線（一台設備永遠只有一條）
     max_sessions: int = 50
     # 連線閒置幾秒就登出：同一輪的幾個項目共用一條，用完不留 session 在設備上
@@ -322,6 +322,10 @@ class Settings(BaseSettings):
         default=24,
         description="JWT token expiration time in hours",
     )
+    page_share_seconds: float = Field(
+        default=15.0, ge=0,
+        description="儀表板、清冊統計、客戶端清單算好的結果留幾秒給其他人共用（0 = 只共用同時進來的）。",
+    )
     max_maintenances: int = Field(
         default=3, ge=1,
         description="最多同時幾個專案（每個專案都會定時撈設備、Ping 客戶端）。",
@@ -411,7 +415,7 @@ class Settings(BaseSettings):
         description="Max concurrent FAPI/DAPI requests across all devices.",
     )
     collection_device_timeout: float = Field(
-        default=180.0,
+        default=300.0,
         description="Hard limit (seconds) for collecting everything from one device.",
     )
     auto_collect_interval_seconds: int = Field(
